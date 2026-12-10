@@ -1,6 +1,7 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { motion } from 'motion/react';
 import { Calendar, AlertTriangle, Filter, Clock, TrendingUp, Info, Wifi, WifiOff, RefreshCw, Loader2 } from 'lucide-react';
+import { fetchLiveEconomicEvents } from '../services/economicEventService';
 
 interface EconomicEvent {
     id: string;
@@ -243,22 +244,51 @@ export const UpcomingEventsPanel: React.FC = () => {
         ];
     }, []);
 
-    const fetchLiveCalendar = async (showLoading = true) => {
+    const fetchLiveCalendar = useCallback(async (showLoading = true) => {
         if (showLoading) setIsLoading(true);
         setFetchError(null);
         try {
-            const response = await fetch(`/api/economic-calendar?clientDate=${encodeURIComponent(new Date().toISOString())}`);
-            if (!response.ok) {
-                throw new Error(`Server responded with ${response.status}`);
+            const liveEvents = await fetchLiveEconomicEvents('USD,EUR,GBP,JPY,AUD,CAD,NZD,CHF,CNY', 'high,medium,low', 4);
+            if (liveEvents.length > 0) {
+                const now = new Date();
+                const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+                const msPerDay = 24 * 60 * 60 * 1000;
+
+                const mapped: EconomicEvent[] = liveEvents
+                    .map((evt) => {
+                        const evtDate = new Date(evt.time);
+                        const evtDayStart = new Date(evtDate.getFullYear(), evtDate.getMonth(), evtDate.getDate()).getTime();
+                        const dayOffset = Math.round((evtDayStart - startOfToday) / msPerDay);
+                        if (dayOffset < 0 || dayOffset > 3) return null;
+                        const hh = evtDate.getHours().toString().padStart(2, '0');
+                        const mm = evtDate.getMinutes().toString().padStart(2, '0');
+                        const impUpper = evt.impact.toUpperCase();
+                        const importance: 'HIGH' | 'MEDIUM' | 'LOW' =
+                            impUpper === 'HIGH' ? 'HIGH' : impUpper === 'LOW' ? 'LOW' : 'MEDIUM';
+
+                        return {
+                            id: evt.id,
+                            dayOffset,
+                            time: isNaN(evtDate.getTime()) ? evt.time : `${hh}:${mm}`,
+                            currency: evt.currency,
+                            event: evt.title,
+                            importance,
+                            previous: evt.previous || '-',
+                            forecast: evt.forecast || '-',
+                            actual: evt.actual || 'Pending',
+                            notes: evt.period ? `Period: ${evt.period}` : `Scheduled ${evt.currency} macroeconomic release.`,
+                        };
+                    })
+                    .filter((item): item is EconomicEvent => item !== null);
+
+                if (mapped.length > 0) {
+                    setEvents(mapped);
+                    setIsLive(true);
+                    return;
+                }
             }
-            const resData = await response.json();
-            if (resData.isLive && resData.data && resData.data.length > 0) {
-                setEvents(resData.data);
-                setIsLive(true);
-            } else {
-                setEvents(rawFallbackEvents);
-                setIsLive(false);
-            }
+            setEvents(rawFallbackEvents);
+            setIsLive(false);
         } catch (err: any) {
             console.error("Failed to fetch live economic calendar, falling back to static:", err);
             setEvents(rawFallbackEvents);
@@ -267,11 +297,11 @@ export const UpcomingEventsPanel: React.FC = () => {
         } finally {
             if (showLoading) setIsLoading(false);
         }
-    };
+    }, [rawFallbackEvents]);
 
     useEffect(() => {
         fetchLiveCalendar(true);
-    }, [rawFallbackEvents]);
+    }, [fetchLiveCalendar]);
 
     // Filtered events
     const filteredEvents = useMemo(() => {
@@ -308,7 +338,7 @@ export const UpcomingEventsPanel: React.FC = () => {
                     <div className="flex items-center gap-2">
                         {isLive ? (
                             <span className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-                                <Wifi size={10} /> Live (Gemini Grounded)
+                                <Wifi size={10} /> Live Grounded Feed
                             </span>
                         ) : (
                             <span className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-amber-500/10 text-amber-500 border border-amber-500/20">

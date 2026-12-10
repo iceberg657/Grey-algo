@@ -22,20 +22,20 @@
     --color-blue-600: #1d4ed8;
     --color-blue-700: #1e40af;
 
-    --color-dark-bg: #070b14;
+    --color-dark-bg: #080b11;
     --color-midnight-bg: #000000;
-    --color-dark-card: rgba(15, 23, 42, 0.45);
-    --color-midnight-card: #000000;
-    --color-dark-text: #f8fafc;
+    --color-dark-card: rgba(13, 17, 28, 0.65);
+    --color-midnight-card: #050608;
+    --color-dark-text: #f1f5f9;
     --color-dark-text-secondary: #94a3b8;
 
-    --light-bg: #f4f6fa;
-    --dark-bg: #070b14;
+    --light-bg: #dfe4ec;
+    --dark-bg: #080b11;
     --midnight-bg: #000000;
     --text-dark: #0f172a;
-    --text-light: #f8fafc;
+    --text-light: #f1f5f9;
 
-    --font-sans: "Inter", sans-serif;
+    --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", monospace;
 
     --animate-fade-in: fadeIn 0.2s ease-out;
@@ -141,6 +141,7 @@
 
 html {
     scrollbar-gutter: stable;
+    scroll-behavior: smooth;
 }
 
 body {
@@ -167,176 +168,107 @@ body.midnight {
     background-attachment: fixed;
     position: relative;
 }
-/* Default glowing edge for all themes */
+/* Clean, lightweight border vignette without heavy repaint loops */
 body::after {
     content: '';
     position: fixed;
     inset: 0;
     pointer-events: none;
-    z-index: 99; /* Lowered from 999 to not interfere with everything */
-    animation: glowingEdge 12s ease-in-out infinite alternate;
-    box-shadow: inset 0 0 100px rgba(59, 130, 246, 0.1);
-    transition: opacity 1s ease;
+    z-index: 10;
+    box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.04);
 }
 
 .dark body::after {
-    box-shadow: inset 0 0 100px rgba(30, 58, 138, 0.3);
+    box-shadow: inset 0 0 40px rgba(0, 0, 0, 0.35);
 }
 
 .midnight body::after,
 body.midnight::after {
-    box-shadow: inset 0 0 160px rgba(0, 0, 0, 0.98), inset 0 0 1px rgba(226, 232, 240, 0.12);
+    box-shadow: inset 0 0 50px rgba(0, 0, 0, 0.7);
 }
 
-/* Machine Learning Active State - Green/Emerald Glow (Prioritized) */
+/* Machine Learning Active State - Green/Emerald Glow */
 body.learning-mode::after {
-    animation: glowingEdgeLearning 2s ease-in-out infinite alternate !important;
-    box-shadow: inset 0 0 120px rgba(34, 197, 94, 0.4);
+    box-shadow: inset 0 0 60px rgba(34, 197, 94, 0.2) !important;
 }
 
 .animated-gradient-text {
-    background: linear-gradient(to right, #4ade80, #06b6d4, #3b82f6, #9333ea); /* green-400, cyan-500, blue-500, purple-600 */
-    background-size: 300% auto;
+    background: linear-gradient(to right, #4ade80, #06b6d4, #3b82f6, #9333ea);
+    background-size: 200% auto;
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
     color: transparent;
     background-clip: text;
 }
 
-/* Liquid Glass Effect */
+/* 30% Glassmorphism Card System - Dimmed Soft Slate (Light) & Frosted Dark */
 .liquid-glass {
-    background: rgba(255, 255, 255, 0.4) !important;
-    backdrop-filter: blur(20px) saturate(180%) !important;
-    -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
-    border: 1px solid rgba(255, 255, 255, 0.4) !important;
-    box-shadow: 
-        0 8px 32px 0 rgba(15, 23, 42, 0.05),
-        inset 0 1px 1px 0 rgba(255, 255, 255, 0.8) !important;
-    will-change: transform, opacity;
+    background: rgba(232, 238, 246, 0.72);
+    backdrop-filter: blur(12px) saturate(130%);
+    -webkit-backdrop-filter: blur(12px) saturate(130%);
+    border: 1px solid rgba(148, 163, 184, 0.34);
+    box-shadow: 0 6px 24px -6px rgba(15, 23, 42, 0.08), inset 0 1px 0 0 rgba(255, 255, 255, 0.45);
 }
 
 .dark .liquid-glass {
-    background: rgba(10, 15, 30, 0.45) !important;
-    border: 1px solid rgba(255, 255, 255, 0.08) !important;
-    box-shadow: 
-        0 12px 40px 0 rgba(0, 0, 0, 0.45),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.05) !important;
-}
-
-.liquid-glass-accent {
-    position: relative;
-    overflow: hidden;
-}
-
-.liquid-glass-accent::before {
-    content: '';
-    position: absolute;
-    top: -50%;
-    left: -50%;
-    width: 200%;
-    height: 200%;
-    background: radial-gradient(circle at center, rgba(16, 185, 129, 0.12) 0%, transparent 70%);
-    animation: liquid 15s ease-in-out infinite;
-    pointer-events: none;
-    z-index: -1;
+    background: rgba(15, 23, 42, 0.68);
+    backdrop-filter: blur(12px) saturate(135%);
+    -webkit-backdrop-filter: blur(12px) saturate(135%);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.45), inset 0 1px 0 0 rgba(255, 255, 255, 0.07);
 }
 
 /* ==========================================
-   GLOBAL FINTECH GLASSMORPHISM DESIGN SYSTEM
+   GLOBAL FINTECH CLEAN & FAST COMPONENT SYSTEM
    ========================================== */
 
-/* Glass Cards & Panels Overrides */
-.bg-white,
-.bg-white\/80,
-.bg-white\/50,
-.bg-white\/40,
-.bg-slate-50,
-.bg-slate-50\/70,
-.bg-slate-100,
-.bg-slate-100\/40,
-.bg-slate-900,
-.bg-slate-900\/30,
-.bg-slate-900\/40,
-.bg-slate-900\/50,
-.bg-slate-900\/60,
-.bg-slate-950,
-.bg-slate-950\/30,
-.bg-slate-950\/40,
-.bg-slate-950\/60,
-.bg-slate-950\/80 {
-    backdrop-filter: blur(18px) saturate(180%) !important;
-    -webkit-backdrop-filter: blur(18px) saturate(180%) !important;
-    transition: background-color 0.4s cubic-bezier(0.16, 1, 0.3, 1), 
-                border-color 0.4s cubic-bezier(0.16, 1, 0.3, 1), 
-                box-shadow 0.4s cubic-bezier(0.16, 1, 0.3, 1), 
-                transform 0.4s cubic-bezier(0.16, 1, 0.3, 1) !important;
+/* Light Theme Card Defaults - Dimmed Soft Slate + 30% Glassmorphism */
+body:not(.dark):not(.midnight) .bg-white,
+body:not(.dark):not(.midnight) .bg-white\/95,
+body:not(.dark):not(.midnight) .bg-white\/90,
+body:not(.dark):not(.midnight) .bg-white\/85,
+body:not(.dark):not(.midnight) .bg-white\/80,
+body:not(.dark):not(.midnight) .bg-white\/70,
+body:not(.dark):not(.midnight) .bg-white\/60 {
+    background-color: rgba(232, 238, 246, 0.74);
+    backdrop-filter: blur(10px) saturate(125%);
+    -webkit-backdrop-filter: blur(10px) saturate(125%);
+    border-color: rgba(148, 163, 184, 0.32);
 }
 
-/* Light Theme Card Overrides */
-body:not(.dark) .bg-white,
-body:not(.dark) .bg-white\/80,
-body:not(.dark) .bg-white\/50,
-body:not(.dark) .bg-white\/40,
-body:not(.dark) .bg-slate-50,
-body:not(.dark) .bg-slate-50\/70,
-body:not(.dark) .bg-slate-100,
-body:not(.dark) .bg-slate-100\/40 {
-    background-color: rgba(255, 255, 255, 0.45) !important;
-    border-color: rgba(15, 23, 42, 0.06) !important;
-    box-shadow: 
-        0 10px 30px -5px rgba(15, 23, 42, 0.04),
-        0 1px 3px -1px rgba(15, 23, 42, 0.02),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.75) !important;
+body:not(.dark):not(.midnight) .bg-slate-50,
+body:not(.dark):not(.midnight) .bg-slate-50\/90,
+body:not(.dark):not(.midnight) .bg-slate-50\/80,
+body:not(.dark):not(.midnight) .bg-slate-50\/70,
+body:not(.dark):not(.midnight) .bg-slate-50\/50 {
+    background-color: rgba(224, 230, 240, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
 }
 
-/* Light Theme Hover Elevations */
-body:not(.dark) .hover\:bg-white\/80:hover,
-body:not(.dark) .hover\:bg-white:hover,
-body:not(.dark) .hover\:bg-slate-50:hover,
-body:not(.dark) .group:hover .bg-white\/50,
-body:not(.dark) .group:hover .bg-white {
-    background-color: rgba(255, 255, 255, 0.65) !important;
-    box-shadow: 
-        0 20px 40px -15px rgba(15, 23, 42, 0.08),
-        0 4px 6px -2px rgba(15, 23, 42, 0.03),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.9) !important;
-    border-color: rgba(15, 23, 42, 0.1) !important;
+body:not(.dark):not(.midnight) .bg-slate-50\/20,
+body:not(.dark):not(.midnight) .bg-slate-50\/15,
+body:not(.dark):not(.midnight) .bg-slate-50\/10 {
+    background-color: rgba(218, 224, 234, 0.32);
 }
 
-/* Dark Theme Card Overrides */
+/* Dark Theme Card Defaults - 30% Glassmorphism */
 body.dark .bg-white,
-body.dark .bg-white\/80,
-body.dark .bg-white\/50,
-body.dark .bg-white\/40,
 body.dark .bg-slate-900,
-body.dark .bg-slate-900\/30,
-body.dark .bg-slate-900\/40,
-body.dark .bg-slate-900\/50,
+body.dark .bg-slate-900\/80,
 body.dark .bg-slate-900\/60,
+body.dark .bg-slate-900\/50,
 body.dark .bg-slate-950,
-body.dark .bg-slate-950\/30,
-body.dark .bg-slate-950\/40,
-body.dark .bg-slate-950\/60,
 body.dark .bg-slate-950\/80 {
-    background-color: rgba(10, 15, 30, 0.45) !important;
-    border-color: rgba(255, 255, 255, 0.06) !important;
-    box-shadow: 
-        0 12px 40px -10px rgba(0, 0, 0, 0.5),
-        0 2px 4px -2px rgba(0, 0, 0, 0.3),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.05) !important;
+    background-color: rgba(15, 23, 42, 0.68);
+    backdrop-filter: blur(12px) saturate(130%);
+    -webkit-backdrop-filter: blur(12px) saturate(130%);
+    border-color: rgba(255, 255, 255, 0.1);
 }
 
-/* Dark Theme Hover Elevations */
-body.dark .hover\:bg-slate-800\/40:hover,
-body.dark .hover\:bg-slate-900\/60:hover,
-body.dark .group:hover .bg-slate-900\/40,
-body.dark .group:hover .bg-slate-950\/40 {
-    background-color: rgba(15, 23, 42, 0.6) !important;
-    box-shadow: 
-        0 25px 50px -12px rgba(0, 0, 0, 0.7),
-        0 8px 16px -8px rgba(0, 0, 0, 0.5),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.08) !important;
-    border-color: rgba(255, 255, 255, 0.1) !important;
+/* Smooth Touch Scrolling */
+main, .overflow-y-auto, .overflow-x-auto {
+    -webkit-overflow-scrolling: touch;
 }
 
 /* Midnight Theme Card Overrides (Pitch Black Objects with Subtle Silver Lining) */
@@ -441,7 +373,7 @@ body.midnight nav {
     box-shadow: 0 4px 25px rgba(0, 0, 0, 0.9) !important;
 }
 
-/* Glassmorphic Form Controls */
+/* Fast, High-Performance Form Controls (Zero Layout Jank on Touch) */
 input[type="text"],
 input[type="number"],
 input[type="email"],
@@ -449,10 +381,8 @@ input[type="password"],
 input[type="search"],
 textarea,
 select {
-    backdrop-filter: blur(12px) saturate(160%) !important;
-    -webkit-backdrop-filter: blur(12px) saturate(160%) !important;
     border-radius: 1rem !important;
-    transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1) !important;
+    transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease !important;
 }
 
 /* Light Mode Inputs */
@@ -463,8 +393,8 @@ body:not(.dark) input[type="password"],
 body:not(.dark) input[type="search"],
 body:not(.dark) textarea,
 body:not(.dark) select {
-    background-color: rgba(255, 255, 255, 0.5) !important;
-    border: 1px solid rgba(15, 23, 42, 0.08) !important;
+    background-color: #ffffff !important;
+    border: 1px solid rgba(15, 23, 42, 0.12) !important;
     color: #0f172a !important;
     box-shadow: inset 0 1px 2px 0 rgba(15, 23, 42, 0.02) !important;
 }
@@ -476,7 +406,7 @@ body:not(.dark) input[type="password"]:focus,
 body:not(.dark) input[type="search"]:focus,
 body:not(.dark) textarea:focus,
 body:not(.dark) select:focus {
-    background-color: rgba(255, 255, 255, 0.85) !important;
+    background-color: #ffffff !important;
     border-color: #10b981 !important;
     box-shadow: 
         0 0 0 3px rgba(16, 185, 129, 0.12),
@@ -492,8 +422,8 @@ body.dark input[type="password"],
 body.dark input[type="search"],
 body.dark textarea,
 body.dark select {
-    background-color: rgba(10, 15, 30, 0.6) !important;
-    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background-color: #0d1527 !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
     color: #f8fafc !important;
     box-shadow: inset 0 1px 2px 0 rgba(0, 0, 0, 0.2) !important;
 }
@@ -582,71 +512,77 @@ body.midnight select:focus {
     outline: none !important;
 }
 
-/* Glass Buttons with Fine Reflections */
+/* High-Performance Modern Buttons */
 .btn-glass {
-    backdrop-filter: blur(12px) saturate(160%);
-    -webkit-backdrop-filter: blur(12px) saturate(160%);
     border-radius: 1rem;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: transform 0.2s ease, background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 body:not(.dark) .btn-glass {
-    background: rgba(255, 255, 255, 0.5);
-    border: 1px solid rgba(15, 23, 42, 0.08);
+    background: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.1);
     color: #0f172a;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 body:not(.dark) .btn-glass:hover {
-    background: rgba(255, 255, 255, 0.8);
-    border-color: rgba(15, 23, 42, 0.15);
+    background: #f8fafc;
+    border-color: rgba(15, 23, 42, 0.2);
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
 }
 
 body.dark .btn-glass {
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: #0f172a;
+    border: 1px solid rgba(255, 255, 255, 0.1);
     color: #f8fafc;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 }
 body.dark .btn-glass:hover {
-    background: rgba(255, 255, 255, 0.12);
-    border-color: rgba(255, 255, 255, 0.15);
+    background: #1e293b;
+    border-color: rgba(255, 255, 255, 0.2);
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
 }
 
 body.midnight .btn-glass {
-    background: rgba(14, 14, 18, 0.9) !important;
-    border: 1px solid rgba(226, 232, 240, 0.14) !important;
+    background: #0a0a0e !important;
+    border: 1px solid rgba(226, 232, 240, 0.18) !important;
     color: #f8fafc !important;
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), inset 0 1px 0 0 rgba(255, 255, 255, 0.1) !important;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06) !important;
 }
 body.midnight .btn-glass:hover {
-    background: rgba(26, 26, 32, 0.95) !important;
-    border-color: rgba(255, 255, 255, 0.3) !important;
+    background: #16161c !important;
+    border-color: rgba(255, 255, 255, 0.35) !important;
     transform: translateY(-1px);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.16), inset 0 1px 0 0 rgba(255, 255, 255, 0.2) !important;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.2) !important;
 }
 
-/* Header/Navigation Frost Panel */
+/* Header/Navigation Lightweight Panel */
 header,
 nav {
-    backdrop-filter: blur(20px) saturate(180%) !important;
-    -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
+    transform: translateZ(0);
+}
+
+@media (min-width: 769px) {
+    header, nav {
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+    }
 }
 
 body:not(.dark) header,
 body:not(.dark) nav {
-    background-color: rgba(244, 246, 250, 0.7) !important;
-    border-bottom: 1px solid rgba(15, 23, 42, 0.05) !important;
+    background-color: rgba(244, 246, 250, 0.96) !important;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.06) !important;
 }
 
 body.dark header,
 body.dark nav {
-    background-color: rgba(7, 11, 20, 0.75) !important;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+    background-color: rgba(7, 11, 20, 0.95) !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
 }
 
 /* Smooth Custom Scrollbar */
@@ -678,36 +614,30 @@ body.dark nav {
 }
 
 /* ==========================================
-   iOS 27 BETA LIQUID GLASS & AMBIENT AURA
+   FINTECH CLEAN CARDS & LIGHTWEIGHT AURA
    ========================================== */
 
-/* Translucent Smoked Glass Plates for Cards, Panels, and Banners */
+/* Crisp, zero-jank plates for Cards, Panels, and Banners */
 .notification-card, .info-banner, .active-poi-monitor, .premium-glass-card {
-    backdrop-filter: blur(14px) saturate(180%) !important;
-    -webkit-backdrop-filter: blur(14px) saturate(180%) !important;
-    transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1) !important;
+    transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease !important;
 }
 
 body:not(.dark) .notification-card, 
 body:not(.dark) .info-banner, 
 body:not(.dark) .active-poi-monitor,
 body:not(.dark) .premium-glass-card {
-    background: rgba(255, 255, 255, 0.45) !important;
-    border: 1px solid rgba(15, 23, 42, 0.06) !important;
-    box-shadow: 
-        0 10px 30px -5px rgba(15, 23, 42, 0.04),
-        inset 0 1px 1px 0 rgba(255, 255, 255, 0.75) !important;
+    background: #ffffff !important;
+    border: 1px solid rgba(15, 23, 42, 0.08) !important;
+    box-shadow: 0 4px 16px -2px rgba(15, 23, 42, 0.04) !important;
 }
 
 body.dark .notification-card, 
 body.dark .info-banner, 
 body.dark .active-poi-monitor,
 body.dark .premium-glass-card {
-    background: rgba(15, 23, 42, 0.45) !important;
-    border: 1px solid rgba(255, 255, 255, 0.06) !important;
-    box-shadow: 
-        0 20px 50px -15px rgba(0, 0, 0, 0.5),
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.05) !important;
+    background: #0f172a !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.4) !important;
 }
 
 /* Glowing, Colored Gem Badge Overlays (Subtle, High Contrast) */
@@ -715,45 +645,102 @@ body.dark .premium-glass-card {
     background: rgba(239, 68, 68, 0.15) !important;
     border: 1px solid rgba(239, 68, 68, 0.3) !important;
     color: #f87171 !important;
-    text-shadow: 0 0 8px rgba(239, 68, 68, 0.2);
 }
 
 .badge-amber, .premium-badge-amber {
     background: rgba(245, 158, 11, 0.15) !important;
     border: 1px solid rgba(245, 158, 11, 0.3) !important;
     color: #fbbf24 !important;
-    text-shadow: 0 0 8px rgba(245, 158, 11, 0.2);
 }
 
 .badge-emerald, .premium-badge-emerald {
     background: rgba(16, 185, 129, 0.15) !important;
     border: 1px solid rgba(16, 185, 129, 0.3) !important;
     color: #34d399 !important;
-    text-shadow: 0 0 8px rgba(16, 185, 129, 0.2);
 }
 
 .badge-indigo, .premium-badge-indigo {
     background: rgba(99, 102, 241, 0.15) !important;
     border: 1px solid rgba(99, 102, 241, 0.3) !important;
     color: #818cf8 !important;
-    text-shadow: 0 0 8px rgba(99, 102, 241, 0.2);
 }
 
-/* Live Broadcast Ambient Background Aura */
+/* Live Broadcast Ambient Background Aura - GPU Lightweight Radial Gradient */
 .live-broadcast-aura {
     position: absolute;
-    width: 450px;
-    height: 450px;
+    width: 380px;
+    height: 380px;
     border-radius: 50%;
-    background: radial-gradient(circle, rgba(16, 185, 129, 0.12) 0%, rgba(99, 102, 241, 0.08) 45%, rgba(139, 92, 246, 0.02) 70%, transparent 100%);
-    filter: blur(80px);
+    background: radial-gradient(circle, rgba(16, 185, 129, 0.10) 0%, rgba(99, 102, 241, 0.05) 45%, transparent 70%);
     pointer-events: none;
     z-index: 0;
-    animation: float-broadcast 16s ease-in-out infinite alternate;
+    transform: translateZ(0);
 }
 
-@keyframes float-broadcast {
-    0% { transform: translate(-20px, -20px) scale(1) rotate(0deg); }
-    50% { transform: translate(40px, 30px) scale(1.1) rotate(180deg); }
-    100% { transform: translate(-10px, 50px) scale(0.95) rotate(360deg); }
+/* Smooth Scrolling & Mobile Touch Acceleration */
+@media (max-width: 768px) {
+    * {
+        -webkit-tap-highlight-color: transparent;
+    }
+    body::after {
+        display: none !important;
+    }
+}
+
+/* Mobile Safe Areas */
+.pb-safe {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0.75rem));
+}
+.pt-safe {
+    padding-top: max(0.75rem, env(safe-area-inset-top, 0.75rem));
+}
+
+/* Modern Tech Glass Surface */
+.tech-glass-card {
+    background: rgba(13, 17, 28, 0.68);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    backdrop-filter: blur(14px) saturate(130%);
+    -webkit-backdrop-filter: blur(14px) saturate(130%);
+}
+
+/* 30% Subtle Scroll Reveal Animations */
+.scroll-reveal-pending {
+    opacity: 0.72;
+    transform: translateY(14px) scale(0.985);
+    transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+    will-change: transform, opacity;
+}
+
+.scroll-reveal-active {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+    .scroll-reveal-pending,
+    .scroll-reveal-active {
+        opacity: 1 !important;
+        transform: none !important;
+        transition: none !important;
+    }
+}
+
+/* Thin High-Tech Scrollbar */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.2);
+    border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.35);
 }

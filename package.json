@@ -8,10 +8,12 @@
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --sourcemap --log-override:empty-import-meta=silent --outfile=dist/server.js",
     "start": "node dist/server.js",
     "preview": "vite preview",
-    "lint": "tsc"
+    "lint": "tsc",
+    "check-deriv-token": "node scripts/check_deriv_token.js"
   },
   "dependencies": {
-    "@google/genai": "^2.10.0",
+    "@google/genai": "^3.3.0",
+    "@microsoft/signalr": "^11.0.0",
     "@tailwindcss/typography": "^0.5.19",
     "chart.js": "^4.5.1",
     "ctrader-ts": "^1.0.1",

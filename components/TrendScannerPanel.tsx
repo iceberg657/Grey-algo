@@ -2,11 +2,10 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
     TrendingUp, TrendingDown, RefreshCw, Search, AlertCircle, Info, CheckCircle2, 
-    Compass, Award, Cpu, BookOpen, Activity, ArrowRight, Server, ChevronRight,
-    FileText
+    Compass, Cpu, Activity, FileText
 } from 'lucide-react';
-import { GoogleGenAI } from "@google/genai";
 import { initializeApiKey, getSniperKey } from '../services/retryUtils';
+import { computeFullTechnicalFoundation, CandleLike } from '../utils/analyticsFoundation';
 
 interface Candle {
     epoch: number;
@@ -14,6 +13,8 @@ interface Candle {
     high: number;
     low: number;
     close: number;
+    volume?: number;
+    tick_volume?: number;
 }
 
 interface MarketAsset {
@@ -111,7 +112,15 @@ interface TechnicalAnalysisResult {
     priceChangePercent: number;
     ema20: number;
     ema50: number;
+    ema200: number;
+    ema200Slope: 'RISING' | 'FALLING' | 'FLAT';
+    ema200Bias: 'BULLISH' | 'BEARISH' | 'RANGING';
+    isTrue200EMA: boolean;
     rsi: number;
+    rsiState: string;
+    atr14: number;
+    atrPct: number;
+    volatilityRegime: string;
     trend: 'STRONG_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONG_BEARISH';
     confluenceScore: number;
     support: number;
@@ -120,6 +129,11 @@ interface TechnicalAnalysisResult {
     candles: Candle[];
     fvg?: 'BULLISH' | 'BEARISH' | 'NONE';
     liquidityPool?: 'EQUAL_HIGHS' | 'EQUAL_LOWS' | 'NONE';
+    bos?: string;
+    choch?: string;
+    liquiditySweep?: string;
+    volumeAvailable: boolean;
+    volumeSummary: string;
 }
 
 export const TrendScannerPanel: React.FC = () => {
@@ -217,96 +231,119 @@ export const TrendScannerPanel: React.FC = () => {
 
     // Technical indicator analysis pipeline
     const analyzeCandles = (symbol: string, candles: Candle[]): TechnicalAnalysisResult => {
-        const closes = candles.map(c => c.close);
-        const highs = candles.map(c => c.high);
-        const lows = candles.map(c => c.low);
+        const closes = candles.map(c => Number(c.close));
+        const highs = candles.map(c => Number(c.high));
+        const lows = candles.map(c => Number(c.low));
         
         const lastPrice = closes[closes.length - 1] || 0;
         const previousClose = closes[closes.length - 2] || lastPrice;
-        const initialClose = closes[Math.max(0, closes.length - 24)] || closes[0] || lastPrice; // 24 periods ago change
         
         const priceChange = lastPrice - previousClose;
         const priceChangePercent = previousClose ? (priceChange / previousClose) * 100 : 0;
 
-        // EMAs
-        const ema20List = calculateEMA(closes, 20);
-        const ema50List = calculateEMA(closes, 50);
-        
-        const lastEma20 = ema20List[ema20List.length - 1] || lastPrice;
-        const lastEma50 = ema50List[ema50List.length - 1] || lastPrice;
+        // Canonical Multi-Pillar Technical Foundation
+        const foundation = computeFullTechnicalFoundation(candles as unknown as CandleLike[]);
+        const lastEma20 = foundation.ema200.ema20 ?? lastPrice;
+        const lastEma50 = foundation.ema200.ema50 ?? lastPrice;
+        const lastEma200 = foundation.ema200.ema200 ?? lastPrice;
+        const ema200Slope = foundation.ema200.slopeDirection;
+        const ema200Bias = foundation.ema200.trendBias;
+        const isTrue200EMA = foundation.ema200.isTrue200EMA;
 
-        // RSI
-        const rsiValue = calculateRSI(closes, 14);
+        const rsiValue = foundation.momentum.rsi14;
+        const rsiState = foundation.momentum.rsiState;
+        const atr14 = foundation.momentum.atr14;
+        const atrPct = foundation.momentum.atrPct;
+        const volatilityRegime = foundation.momentum.volatilityRegime;
+
+        const bosLabel = foundation.structure.bos.detected ? foundation.structure.bos.label : 'None';
+        const chochLabel = foundation.structure.choch.detected ? foundation.structure.choch.label : 'None';
+        const liquiditySweepLabel = foundation.structure.liquiditySweep.detected ? foundation.structure.liquiditySweep.label : 'None';
+
+        const volumeAvailable = foundation.volume.available;
+        const volumeSummary = foundation.volume.reason;
 
         // Support and Resistance (last 30 periods local swing extremes)
         const recentHighs = highs.slice(-30);
         const recentLows = lows.slice(-30);
-        const resistance = recentHighs.length > 0 ? Math.max(...recentHighs) : lastPrice;
-        const support = recentLows.length > 0 ? Math.min(...recentLows) : lastPrice;
+        const resistance = foundation.structure.lastSwingHigh ?? (recentHighs.length > 0 ? Math.max(...recentHighs) : lastPrice);
+        const support = foundation.structure.lastSwingLow ?? (recentLows.length > 0 ? Math.min(...recentLows) : lastPrice);
 
-        // Confluence Scoring Algorithm (0 - 100 Bullish strength score)
+        // Confluence Scoring Algorithm (0 - 100 Bullish strength score anchored on 200 EMA)
         let score = 50; // Base Neutral
 
-        // 1. Moving Averages crossover filter (Max 25 pts)
-        if (lastEma20 > lastEma50) {
+        // 1. Primary Trend Anchor: 200 EMA Position & Slope (Max 35 pts)
+        if (lastPrice > lastEma200) {
             score += 15;
-            // Stronger cross definition
-            if (lastEma20 > lastEma50 * 1.001) score += 10;
-        } else {
+            if (ema200Slope === 'RISING') score += 10;
+            if (lastPrice > lastEma200 * 1.002) score += 5;
+        } else if (lastPrice < lastEma200) {
             score -= 15;
-            if (lastEma20 < lastEma50 * 0.999) score -= 10;
+            if (ema200Slope === 'FALLING') score -= 10;
+            if (lastPrice < lastEma200 * 0.998) score -= 5;
         }
 
-        // 2. Location relative to EMA filters (Max 20 pts)
-        if (lastPrice > lastEma20) score += 10;
-        else score -= 10;
-
-        if (lastPrice > lastEma50) score += 10;
-        else score -= 10;
-
-        // 3. Momentum indicators (RSI) (Max 25 pts)
-        if (rsiValue > 50) {
+        // 2. Intermediate EMAs Alignment (20 vs 50 EMA) (Max 15 pts)
+        if (lastEma20 > lastEma50) {
             score += 10;
-            if (rsiValue > 60 && rsiValue < 75) {
-                // Perfect Bullish acceleration
-                score += 15;
-            } else if (rsiValue >= 75) {
-                // Overbought cautious
-                score += 5;
-            }
+            if (lastPrice > lastEma20) score += 5;
         } else {
             score -= 10;
+            if (lastPrice < lastEma20) score -= 5;
+        }
+
+        // 3. Momentum indicators (RSI 14) (Max 20 pts)
+        if (rsiValue > 55) {
+            score += 10;
+            if (rsiValue > 60 && rsiValue < 75) {
+                score += 10; // Perfect Bullish acceleration
+            } else if (rsiValue >= 75) {
+                score += 2; // Overbought cautious
+            }
+        } else if (rsiValue < 45) {
+            score -= 10;
             if (rsiValue < 40 && rsiValue > 25) {
-                // Perfect Bearish acceleration
-                score -= 15;
+                score -= 10; // Perfect Bearish acceleration
             } else if (rsiValue <= 25) {
-                // Oversold cautious
-                score -= 5;
+                score -= 2; // Oversold cautious
             }
         }
 
-        // 4. Trend Slope (Price 10 periods ago vs now) (Max 30 pts)
-        const midPeriodClose = closes[closes.length - 10] || lastPrice;
-        if (lastPrice > midPeriodClose) {
-            score += 15;
-        } else {
-            score -= 15;
+        // 4. Market Structure (BOS, CHoCH, Liquidity Sweeps) (Max 25 pts)
+        if (foundation.structure.bos.detected) {
+            if (foundation.structure.bos.direction === 'BULLISH') score += 15;
+            else if (foundation.structure.bos.direction === 'BEARISH') score -= 15;
+        }
+        if (foundation.structure.choch.detected) {
+            if (foundation.structure.choch.direction === 'BULLISH') score += 10;
+            else if (foundation.structure.choch.direction === 'BEARISH') score -= 10;
+        }
+        if (foundation.structure.liquiditySweep.detected) {
+            if (foundation.structure.liquiditySweep.type === 'SSL_SWEEP') score += 12; // Bullish reversal sweep
+            else if (foundation.structure.liquiditySweep.type === 'BSL_SWEEP') score -= 12; // Bearish reversal sweep
+        }
+
+        // 5. Conditional Volume Bonus (only when real volume telemetry exists)
+        if (volumeAvailable && foundation.volume.rvol) {
+            if (foundation.volume.rvol >= 1.2) {
+                if (score >= 50) score += 5;
+                else score -= 5;
+            }
         }
 
         // Bound score [0, 100]
-        const finalScore = Math.max(0, Math.min(100, score));
+        const finalScore = Math.max(0, Math.min(100, Math.round(score)));
 
-        // Determine trend state
+        // Determine trend state anchored on 200 EMA & Confluence
         let trend: TechnicalAnalysisResult['trend'] = 'NEUTRAL';
-        if (finalScore >= 80) trend = 'STRONG_BULLISH';
-        else if (finalScore >= 60) trend = 'BULLISH';
-        else if (finalScore <= 20) trend = 'STRONG_BEARISH';
-        else if (finalScore <= 40) trend = 'BEARISH';
+        if (finalScore >= 78 && ema200Bias === 'BULLISH') trend = 'STRONG_BULLISH';
+        else if (finalScore >= 58) trend = 'BULLISH';
+        else if (finalScore <= 22 && ema200Bias === 'BEARISH') trend = 'STRONG_BEARISH';
+        else if (finalScore <= 42) trend = 'BEARISH';
 
         // Check staleness (Last candle timestamp vs client time)
         const lastCandle = candles[candles.length - 1];
         const isStale = lastCandle ? (Math.floor(Date.now() / 1000) - lastCandle.epoch > parseInt(selectedTimeframe) * 3) : false;
-
 
         // Check for FVG in the last 10 candles
         let fvgStatus: 'BULLISH' | 'BEARISH' | 'NONE' = 'NONE';
@@ -341,7 +378,15 @@ export const TrendScannerPanel: React.FC = () => {
             priceChangePercent,
             ema20: lastEma20,
             ema50: lastEma50,
+            ema200: lastEma200,
+            ema200Slope,
+            ema200Bias,
+            isTrue200EMA,
             rsi: rsiValue,
+            rsiState,
+            atr14,
+            atrPct,
+            volatilityRegime,
             trend,
             confluenceScore: finalScore,
             support,
@@ -349,7 +394,12 @@ export const TrendScannerPanel: React.FC = () => {
             isStale,
             candles,
             fvg: fvgStatus,
-            liquidityPool
+            liquidityPool,
+            bos: bosLabel,
+            choch: chochLabel,
+            liquiditySweep: liquiditySweepLabel,
+            volumeAvailable,
+            volumeSummary
         };
     };
 
@@ -360,8 +410,8 @@ export const TrendScannerPanel: React.FC = () => {
         }
         
         try {
-            // Count = 100 for proper indicators smoothing (especially 50 EMA and RSI)
-            const query = `/api/derivData?symbol=${symbol}&history=true&granularity=${selectedTimeframe}&count=100`;
+            // Count = 600 for converged 100 & 200 EMA smoothing and accurate RSI/ATR/ADX calculations
+            const query = `/api/derivData?symbol=${symbol}&history=true&granularity=${selectedTimeframe}&count=600`;
             const res = await fetch(query);
             if (!res.ok) throw new Error(`HTTP status ${res.status}`);
             
@@ -419,17 +469,21 @@ export const TrendScannerPanel: React.FC = () => {
             let prompt = `You are GreyAlpha, an elite algorithmic, institutional quantitative trading advisor.
 Analyze the following technical snapshot and recent market OHLC data retrieved via Deriv for ${selectedSymbol} on the ${timeFrameLabel} timeframe:
 
-MARKET METRICS:
+MARKET METRICS & QUANT FOUNDATION:
 - Current Price: ${activeAnalysis.lastPrice.toFixed(4)}
 - Session Price Change: ${activeAnalysis.priceChangePercent.toFixed(3)}%
-- EMA 20: ${activeAnalysis.ema20.toFixed(4)}
-- EMA 50: ${activeAnalysis.ema50.toFixed(4)}
-- Relative Strength Index (RSI 14): ${activeAnalysis.rsi.toFixed(1)} (Bias: ${activeAnalysis.rsi > 70 ? 'Overbought' : activeAnalysis.rsi < 30 ? 'Oversold' : 'Neutral Momentum'})
-- Swing Support: ${activeAnalysis.support.toFixed(4)}
-- Swing Resistance: ${activeAnalysis.resistance.toFixed(4)}
-- Math-Model Trend Bias: ${activeAnalysis.trend} (Confluence: ${activeAnalysis.confluenceScore}/100)
-- Institutional Liquidity Pools: ${activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? 'EQUAL HIGHS DETECTED' : activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? 'EQUAL LOWS DETECTED' : 'None Detected'}
-- Institutional Imbalances (FVG): ${activeAnalysis.fvg === 'BULLISH' ? 'BULLISH FVG DETECTED' : activeAnalysis.fvg === 'BEARISH' ? 'BEARISH FVG DETECTED' : 'None Detected'}
+- Primary Trend (200 EMA): ${activeAnalysis.ema200.toFixed(4)} (${activeAnalysis.ema200Bias}, Slope: ${activeAnalysis.ema200Slope}, ${activeAnalysis.lastPrice >= activeAnalysis.ema200 ? 'Above 200 EMA' : 'Below 200 EMA'})
+- Intermediate EMAs: EMA 20 = ${activeAnalysis.ema20.toFixed(4)} | EMA 50 = ${activeAnalysis.ema50.toFixed(4)}
+- Momentum & Volatility: RSI(14) = ${activeAnalysis.rsi.toFixed(1)} (${activeAnalysis.rsiState}) | ATR(14) = ${activeAnalysis.atr14.toFixed(4)} (${activeAnalysis.atrPct.toFixed(3)}%, Regime: ${activeAnalysis.volatilityRegime})
+- Volume Telemetry: ${activeAnalysis.volumeAvailable ? `AVAILABLE (${activeAnalysis.volumeSummary})` : 'UNAVAILABLE on current feed (evaluate pure price action, 200 EMA trend, RSI, ATR, and structure without fabricating volume)'}
+- Market Structure (Price Action):
+  * BOS: ${activeAnalysis.bos}
+  * CHoCH: ${activeAnalysis.choch}
+  * Liquidity Sweeps: ${activeAnalysis.liquiditySweep}
+  * Institutional Pools: ${activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? 'EQUAL HIGHS DETECTED (Buy Stops)' : activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? 'EQUAL LOWS DETECTED (Sell Stops)' : 'None Detected'}
+  * Imbalances (FVG): ${activeAnalysis.fvg === 'BULLISH' ? 'BULLISH FVG DETECTED' : activeAnalysis.fvg === 'BEARISH' ? 'BEARISH FVG DETECTED' : 'None Detected'}
+- Math-Model Confluence: ${activeAnalysis.trend} (${activeAnalysis.confluenceScore}/100)
+- Swing Support: ${activeAnalysis.support.toFixed(4)} | Swing Resistance: ${activeAnalysis.resistance.toFixed(4)}
 
 RECENT OHLC HISTORICAL CANDLES:
 ${recentCandlesDesc}`;
@@ -450,21 +504,25 @@ Provide a highly professional, highly in-depth, and precise strategic trading pl
 Be objective, authoritative, and direct. Do not include any standard financial disclaimers or flowery introductions. Use elegant Markdown.`;
 
             // Server-side Gemini API call proxy for premium secure processing
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 36000);
             const response = await fetch('/api/gemini/antigravity', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     contents: [{ role: 'user', parts: [{ text: prompt }] }],
                     apiKey: sniperKey,
-                })
-            });
+                }),
+                signal: controller.signal
+            }).finally(() => clearTimeout(timeoutId));
 
             if (!response.ok) {
                 throw new Error(`Proxy error: ${response.status}`);
             }
 
             const data = await response.json();
-            const textResult = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No tactical analysis received.';
+            const { extractNonThoughtText } = await import('../utils/jsonSanitizer.js');
+            const textResult = extractNonThoughtText(data) || 'No tactical analysis received.';
             setAiAdvisorText(textResult);
         } catch (err: any) {
             console.error('Failed to fetch AI advise:', err);
@@ -554,7 +612,7 @@ Be objective, authoritative, and direct. Do not include any standard financial d
     };
 
     // Technical Chart Drawing
-    const renderFullChart = (candles: Candle[], ema20Val: number, ema50Val: number) => {
+    const renderFullChart = (candles: Candle[], ema20Val: number, ema50Val: number, ema200Val: number) => {
         if (!candles || candles.length < 10) return null;
         
         // Take last 30 candles for clean presentation
@@ -576,10 +634,10 @@ Be objective, authoritative, and direct. Do not include any standard financial d
         const getX = (index: number) => (index / (visibleCandles.length - 1)) * (chartWidth - 40) + 20;
         const getY = (val: number) => chartHeight - ((val - absoluteMin) / range) * usableHeight - paddingY;
 
-        // Generate line path for EMA 20 and EMA 50
-        // To draw overlay, we calculate EMA list over the visible elements
+        // Generate line path for EMA 20, EMA 50, and EMA 200
         const ema20Coords: string[] = [];
         const ema50Coords: string[] = [];
+        const ema200Coords: string[] = [];
         
         visibleCandles.forEach((candle, idx) => {
             // Re-calculate local EMA point mapping
@@ -589,20 +647,24 @@ Be objective, authoritative, and direct. Do not include any standard financial d
             const localCloses = candles.slice(0, globalIndex + 1).map(c => c.close);
             const ema20Arr = calculateEMA(localCloses, 20);
             const ema50Arr = calculateEMA(localCloses, 50);
+            const ema200Arr = calculateEMA(localCloses, 200);
             
             const currentEma20 = ema20Arr[ema20Arr.length - 1];
             const currentEma50 = ema50Arr[ema50Arr.length - 1];
+            const currentEma200 = ema200Arr[ema200Arr.length - 1] || currentEma50;
             
             if (currentEma20) ema20Coords.push(`${getX(idx)},${getY(currentEma20)}`);
             if (currentEma50) ema50Coords.push(`${getX(idx)},${getY(currentEma50)}`);
+            if (currentEma200) ema200Coords.push(`${getX(idx)},${getY(currentEma200)}`);
         });
 
         return (
             <div className="relative w-full overflow-hidden bg-slate-950 p-6 rounded-3xl border border-slate-850">
-                <div className="absolute top-4 left-4 flex gap-4 text-[10px] font-black tracking-widest text-slate-500 uppercase">
+                <div className="absolute top-4 left-4 flex flex-wrap gap-3 text-[10px] font-black tracking-widest text-slate-500 uppercase">
                     <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500"/> Price</span>
                     <span className="flex items-center gap-1"><span className="w-2 h-0.5 bg-blue-500"/> EMA 20</span>
                     <span className="flex items-center gap-1"><span className="w-2 h-0.5 bg-amber-500"/> EMA 50</span>
+                    <span className="flex items-center gap-1"><span className="w-2 h-0.5 bg-purple-500"/> 200 EMA</span>
                 </div>
                 
                 <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} className="w-full h-auto overflow-visible">
@@ -622,6 +684,18 @@ Be objective, authoritative, and direct. Do not include any standard financial d
                             </g>
                         );
                     })}
+
+                    {/* 200 EMA Anchor Line */}
+                    {ema200Coords.length > 1 && (
+                        <polyline
+                            fill="none"
+                            stroke="#a855f7"
+                            strokeWidth="1.5"
+                            strokeOpacity="0.85"
+                            strokeDasharray="4,2"
+                            points={ema200Coords.join(' ')}
+                        />
+                    )}
 
                     {/* EMA 50 Line */}
                     {ema50Coords.length > 1 && (
@@ -830,77 +904,124 @@ Be objective, authoritative, and direct. Do not include any standard financial d
                         <div className="flex flex-col gap-6">
                             
                             {/* Big Stats Ribbon */}
-                            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 bg-white dark:bg-slate-900/40 p-6 rounded-3xl border border-slate-200/60 dark:border-slate-800">
-                                <div className="flex flex-col gap-1.5">
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-3 bg-white dark:bg-slate-900/40 p-5 rounded-3xl border border-slate-200/60 dark:border-slate-800">
+                                <div className="flex flex-col gap-1">
                                     <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Current Quote</span>
-                                    <span className="font-mono text-xl font-black text-slate-950 dark:text-white">
+                                    <span className="font-mono text-lg font-black text-slate-950 dark:text-white">
                                         {activeAnalysis.lastPrice.toFixed(selectedSymbol.includes('JPY') || selectedSymbol.includes('BTC') ? 2 : 4)}
                                     </span>
+                                    <span className="text-[10px] text-slate-400 font-mono">
+                                        {activeAnalysis.priceChangePercent >= 0 ? '+' : ''}{activeAnalysis.priceChangePercent.toFixed(2)}% session
+                                    </span>
                                 </div>
-                                <div className="flex flex-col gap-1.5">
-                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Trend Bias</span>
-                                    <div className="flex items-center gap-1.5">
-                                        {getTrendBadge(activeAnalysis.trend)}
+                                <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">200 EMA Trend</span>
+                                    <div className="flex items-center gap-1">
+                                        <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider ${
+                                            activeAnalysis.ema200Bias === 'BULLISH'
+                                                ? 'bg-emerald-500/15 text-emerald-500'
+                                                : activeAnalysis.ema200Bias === 'BEARISH'
+                                                ? 'bg-rose-500/15 text-rose-500'
+                                                : 'bg-slate-500/15 text-slate-400'
+                                        }`}>
+                                            {activeAnalysis.ema200Bias}
+                                        </span>
                                     </div>
+                                    <span className="text-[10px] text-slate-400 font-mono">
+                                        {activeAnalysis.ema200.toFixed(selectedSymbol.includes('JPY') ? 2 : 4)} ({activeAnalysis.ema200Slope})
+                                    </span>
                                 </div>
-                                <div className="flex flex-col gap-1.5">
-                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Confluence Strength</span>
+                                <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Confluence</span>
                                     <span className={`font-mono text-lg font-black ${
                                         activeAnalysis.confluenceScore >= 60 ? 'text-emerald-500' :
                                         activeAnalysis.confluenceScore <= 40 ? 'text-rose-500' : 'text-slate-500'
                                     }`}>
                                         {activeAnalysis.confluenceScore}%
                                     </span>
+                                    <span className="text-[10px] text-slate-400">
+                                        {activeAnalysis.trend.replace('_', ' ')}
+                                    </span>
                                 </div>
-                                <div className="flex flex-col gap-1.5">
-                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Current RSI(14)</span>
+                                <div className="flex flex-col gap-1">
+                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">RSI (14)</span>
                                     <span className={`font-mono text-lg font-bold ${
                                         activeAnalysis.rsi > 70 ? 'text-rose-500' :
                                         activeAnalysis.rsi < 30 ? 'text-emerald-500' : 'text-slate-600 dark:text-slate-300'
                                     }`}>
                                         {activeAnalysis.rsi.toFixed(1)}
                                     </span>
+                                    <span className="text-[10px] text-slate-400">
+                                        {activeAnalysis.rsiState.replace('_', ' ')}
+                                    </span>
+                                </div>
+                                <div className="flex flex-col gap-1 col-span-2 md:col-span-1">
+                                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">ATR (14) Volatility</span>
+                                    <span className="font-mono text-lg font-bold text-slate-800 dark:text-slate-200">
+                                        {activeAnalysis.atrPct.toFixed(2)}%
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 font-mono">
+                                        {activeAnalysis.volatilityRegime.replace('_', ' ')}
+                                    </span>
                                 </div>
                             </div>
 
-
-                            {/* Structural Trap Analysis */}
-                            <div className="flex flex-col gap-3 mt-2">
+                            {/* Market Structure & Institutional Liquidity */}
+                            <div className="flex flex-col gap-3 mt-1">
                                 <div className="flex justify-between items-center px-1">
                                     <h4 className="text-xs font-black uppercase tracking-widest text-slate-500">
-                                        Institutional Liquidity & Structure
+                                        Market Structure & Price Action (SMC)
                                     </h4>
                                 </div>
-                                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                                    <div className="flex flex-col gap-1.5 p-3 rounded-lg border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
-                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Liquidity Pools</span>
-                                        <span className={`font-mono text-sm font-bold ${
-                                            activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? 'text-amber-500' :
-                                            activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? 'text-indigo-400' : 'text-slate-500'
-                                        }`}>
-                                            {activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? '🚨 EQUAL HIGHS (Buy Stops)' : 
-                                             activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? '🚨 EQUAL LOWS (Sell Stops)' : 'None Detected'}
+                                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Break of Structure (BOS)</span>
+                                        <span className={`font-mono text-xs font-bold ${activeAnalysis.bos && activeAnalysis.bos !== 'None' ? 'text-emerald-500' : 'text-slate-400'}`}>
+                                            {activeAnalysis.bos || 'None Detected'}
                                         </span>
                                     </div>
-                                    <div className="flex flex-col gap-1.5 p-3 rounded-lg border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Change of Character (CHoCH)</span>
+                                        <span className={`font-mono text-xs font-bold ${activeAnalysis.choch && activeAnalysis.choch !== 'None' ? 'text-indigo-400' : 'text-slate-400'}`}>
+                                            {activeAnalysis.choch || 'None Detected'}
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Liquidity Sweeps</span>
+                                        <span className={`font-mono text-xs font-bold ${activeAnalysis.liquiditySweep && activeAnalysis.liquiditySweep !== 'None' ? 'text-amber-500' : 'text-slate-400'}`}>
+                                            {activeAnalysis.liquiditySweep || 'No Active Sweep'}
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Liquidity Pools</span>
+                                        <span className={`font-mono text-xs font-bold ${
+                                            activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? 'text-amber-500' :
+                                            activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? 'text-indigo-400' : 'text-slate-400'
+                                        }`}>
+                                            {activeAnalysis.liquidityPool === 'EQUAL_HIGHS' ? '🚨 EQUAL HIGHS (BSL)' : 
+                                             activeAnalysis.liquidityPool === 'EQUAL_LOWS' ? '🚨 EQUAL LOWS (SSL)' : 'None Detected'}
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
                                         <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Imbalances (FVG)</span>
-                                        <span className={`font-mono text-sm font-bold ${
+                                        <span className={`font-mono text-xs font-bold ${
                                             activeAnalysis.fvg === 'BULLISH' ? 'text-emerald-500' :
-                                            activeAnalysis.fvg === 'BEARISH' ? 'text-rose-500' : 'text-slate-500'
+                                            activeAnalysis.fvg === 'BEARISH' ? 'text-rose-500' : 'text-slate-400'
                                         }`}>
                                             {activeAnalysis.fvg === 'BULLISH' ? '📈 BULLISH FVG' : 
                                              activeAnalysis.fvg === 'BEARISH' ? '📉 BEARISH FVG' : 'None Detected'}
                                         </span>
                                     </div>
-                                    <div className="flex flex-col gap-1.5 p-3 rounded-lg border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
-                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">LTF Confirmation</span>
-                                        <span className="font-mono text-sm font-bold text-slate-400">
-                                            {activeAnalysis.fvg !== 'NONE' || activeAnalysis.liquidityPool !== 'NONE' ? '⏳ WAIT FOR CHoCH' : 'N/A'}
+                                    <div className="flex flex-col gap-1 p-3 rounded-xl border border-slate-200 dark:border-white/5 bg-slate-50/50 dark:bg-slate-800/30">
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Volume Telemetry</span>
+                                        <span className={`font-mono text-xs font-bold ${activeAnalysis.volumeAvailable ? 'text-emerald-500' : 'text-slate-400'}`}>
+                                            {activeAnalysis.volumeAvailable ? 'Active Feed Telemetry' : 'Unavailable on Feed'}
                                         </span>
                                     </div>
                                 </div>
                             </div>
-\n                            {/* Chart Overlay */}
+
+                            {/* Chart Overlay */}
                             <div className="flex flex-col gap-3">
                                 <div className="flex justify-between items-center px-1">
                                     <h4 className="text-xs font-black uppercase tracking-widest text-slate-500">
@@ -912,7 +1033,7 @@ Be objective, authoritative, and direct. Do not include any standard financial d
                                         </span>
                                     )}
                                 </div>
-                                {renderFullChart(activeAnalysis.candles, activeAnalysis.ema20, activeAnalysis.ema50)}
+                                {renderFullChart(activeAnalysis.candles, activeAnalysis.ema20, activeAnalysis.ema50, activeAnalysis.ema200)}
                             </div>
 
                             {/* Indicators Bento Grid */}
@@ -925,31 +1046,43 @@ Be objective, authoritative, and direct. Do not include any standard financial d
 
                                     <div className="flex flex-col gap-3.5">
                                         <div className="flex justify-between text-xs font-semibold">
+                                            <span className="text-slate-400">200 EMA Primary Trend</span>
+                                            <span className={activeAnalysis.ema200Bias === 'BULLISH' ? "text-emerald-500" : activeAnalysis.ema200Bias === 'BEARISH' ? "text-rose-500" : "text-slate-400"}>
+                                                {activeAnalysis.ema200Bias} ({activeAnalysis.lastPrice >= activeAnalysis.ema200 ? "Above" : "Below"} 200 EMA)
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between text-xs font-semibold">
+                                            <span className="text-slate-400">200 EMA Slope Direction</span>
+                                            <span className="font-mono text-slate-700 dark:text-slate-200">
+                                                {activeAnalysis.ema200Slope} (Anchor: {activeAnalysis.ema200.toFixed(selectedSymbol.includes('JPY') ? 2 : 4)})
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between text-xs font-semibold">
                                             <span className="text-slate-400">EMA Crossover (20 / 50)</span>
                                             <span className={activeAnalysis.ema20 > activeAnalysis.ema50 ? "text-emerald-500" : "text-rose-500"}>
                                                 {activeAnalysis.ema20 > activeAnalysis.ema50 ? "Bullish Alignment (Golden)" : "Bearish Alignment (Death)"}
                                             </span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold">
-                                            <span className="text-slate-400">Location Relative to EMA 20</span>
-                                            <span className={activeAnalysis.lastPrice > activeAnalysis.ema20 ? "text-emerald-500" : "text-rose-500"}>
-                                                {activeAnalysis.lastPrice > activeAnalysis.ema20 ? "Above EMA 20 (Support)" : "Below EMA 20 (Resistance)"}
+                                            <span className="text-slate-400">ATR(14) Volatility Regime</span>
+                                            <span className="font-mono text-slate-700 dark:text-slate-200">
+                                                {activeAnalysis.atr14.toFixed(4)} ({activeAnalysis.atrPct.toFixed(2)}% · {activeAnalysis.volatilityRegime.replace('_', ' ')})
                                             </span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold">
-                                            <span className="text-slate-400">Location Relative to EMA 50</span>
-                                            <span className={activeAnalysis.lastPrice > activeAnalysis.ema50 ? "text-emerald-500" : "text-rose-500"}>
-                                                {activeAnalysis.lastPrice > activeAnalysis.ema50 ? "Above EMA 50 (Strong Anchor)" : "Below EMA 50 (Bearing Down)"}
+                                            <span className="text-slate-400">Volume Telemetry Status</span>
+                                            <span className={activeAnalysis.volumeAvailable ? "text-emerald-500" : "text-slate-400"}>
+                                                {activeAnalysis.volumeAvailable ? "Verified Active" : "Omitted (Price Action Gated)"}
                                             </span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold">
-                                            <span className="text-slate-400">Calculated Local Resistance</span>
+                                            <span className="text-slate-400">Nearest Swing Resistance</span>
                                             <span className="font-mono text-slate-700 dark:text-slate-200">
                                                 {activeAnalysis.resistance.toFixed(selectedSymbol.includes('JPY') || selectedSymbol.includes('BTC') ? 2 : 4)}
                                             </span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold">
-                                            <span className="text-slate-400">Calculated Local Support</span>
+                                            <span className="text-slate-400">Nearest Swing Support</span>
                                             <span className="font-mono text-slate-700 dark:text-slate-200">
                                                 {activeAnalysis.support.toFixed(selectedSymbol.includes('JPY') || selectedSymbol.includes('BTC') ? 2 : 4)}
                                             </span>
@@ -1048,7 +1181,7 @@ Be objective, authoritative, and direct. Do not include any standard financial d
                                         className="w-full bg-slate-950/80 border border-slate-850 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/35 transition-all resize-none min-h-[75px]"
                                     />
                                     <div className="flex justify-between items-center text-[10px] text-slate-500 font-medium">
-                                        <span>Custom instructions are appended to GreyAlpha's secure Gemini analysis query.</span>
+                                        <span>Custom instructions are appended to GreyAlpha's secure neural analysis query.</span>
                                         {customInstructions && (
                                             <button 
                                                 onClick={() => setCustomInstructions('')}
@@ -1089,7 +1222,7 @@ Be objective, authoritative, and direct. Do not include any standard financial d
                                     ) : (
                                         <div className="text-center py-8 text-slate-500 italic flex flex-col items-center gap-2">
                                             <Cpu size={24} className="text-slate-600" />
-                                            <span>Click 'Formulate Plan' to deploy GreyAlpha's secure Gemini network, audit real-time order flow, and map key execution zones.</span>
+                                            <span>Click 'Formulate Plan' to deploy GreyAlpha's quantitative neural engine, audit real-time order flow, and map key execution zones.</span>
                                         </div>
                                     )}
                                 </div>

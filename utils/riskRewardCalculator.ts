@@ -52,41 +52,41 @@ export function calculateTPSL(
       while (validEntries.length < 3) validEntries.push(validEntries[0]);
   }
 
-  // 2. Validate Stop Loss (TIGHT & SURGICAL PRECISION)
+  // 2. Validate Stop Loss (BALANCED & BREATHING ROOM CALIBRATION - NEVER OVERLY TIGHT)
   let stopLoss = existingStopLoss || 0;
   const baseEntry = validEntries[0];
   
   // Use ATR from Twelve Data if available for a "Volatility Buffer"
   const atr = twelveDataQuote?.atr ? parseFloat(twelveDataQuote.atr) : null;
-  const genericMinDist = Math.max(baseEntry * 0.0003, 0.0003); // Calibrated tight safety floor (e.g. 3-4 pips on Forex)
+  const genericMinDist = Math.max(baseEntry * 0.0010, 0.0010); // Healthy breathing floor (10-12 pips on Forex)
   
-  // Use a tight default for config minimums
+  // Use a healthy default for config minimums
   let configMinDist = marketConfig ? Math.max(marketConfig.minStopLoss, genericMinDist) : genericMinDist;
   
-  // If ATR is available, use it for tight, close scalp protection (0.8x - 1.0x ATR)
+  // If ATR is available, use healthy multiplier (1.25x - 1.5x ATR) to avoid noise stop-outs
   if (atr && !isNaN(atr)) {
-      const atrMultiplier = isScalping ? 0.8 : 1.0;
+      const atrMultiplier = isScalping ? 1.25 : 1.5;
       configMinDist = Math.max(configMinDist, atr * atrMultiplier);
   }
 
-  // TIGHT CALIBRATED SURGICAL FLOORS FOR ASSETS TO PREVENT OVERLY WIDE STOPS
+  // HEALTHY CALIBRATED FLOORS FOR ASSETS TO PREVENT OVERLY TIGHT STOPS
   const upperAsset = asset.toUpperCase();
   if (upperAsset.includes('JPY')) {
-      configMinDist = Math.max(configMinDist, 0.04); // Tight 4-6 pips on JPY pairs
+      configMinDist = Math.max(configMinDist, 0.12); // At least 12-15 pips on JPY pairs
   } else if (upperAsset.includes('XAU') || upperAsset.includes('GOLD')) {
-      configMinDist = Math.max(configMinDist, 1.0); // Close $1.00 move for Gold
+      configMinDist = Math.max(configMinDist, 3.5); // Healthy $3.50-$4.50 move for Gold
   } else if (upperAsset.includes('BTC')) {
-      configMinDist = Math.max(configMinDist, 75.0); // Close $75 move for BTC
+      configMinDist = Math.max(configMinDist, 250.0); // At least $250 move for BTC
   } else if (upperAsset.includes('ETH')) {
-      configMinDist = Math.max(configMinDist, 5.0);
+      configMinDist = Math.max(configMinDist, 15.0);
   } else if (upperAsset.includes('US30') || upperAsset.includes('DJI') || upperAsset.includes('DOW')) {
-      configMinDist = Math.max(configMinDist, 12.0); // 12-15 points on US30
+      configMinDist = Math.max(configMinDist, 38.0); // At least 38-45 points on US30
   } else if (upperAsset.includes('NAS') || upperAsset.includes('NDX') || upperAsset.includes('US100')) {
-      configMinDist = Math.max(configMinDist, 8.0); // 8-10 points on NAS100
+      configMinDist = Math.max(configMinDist, 22.0); // At least 22 points on NAS100
   } else if (upperAsset.includes('SPX') || upperAsset.includes('US500')) {
-      configMinDist = Math.max(configMinDist, 2.0);
+      configMinDist = Math.max(configMinDist, 5.5);
   } else if (upperAsset.includes('BOOM') || upperAsset.includes('CRASH')) {
-      configMinDist = Math.max(configMinDist, 1.5);
+      configMinDist = Math.max(configMinDist, 3.5);
   }
   
   let currentSlDist = Math.abs(baseEntry - stopLoss);

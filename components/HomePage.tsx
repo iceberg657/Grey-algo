@@ -20,7 +20,9 @@ import {
     ChevronRight,
     TrendingUp,
     ArrowUpRight,
-    ArrowDownRight
+    ArrowDownRight,
+    Layers,
+    Globe
 } from 'lucide-react';
 import { SignalGeneratorForm } from './SignalGeneratorForm';
 import { AgentAnalysisLoader } from './AgentAnalysisLoader';
@@ -29,12 +31,12 @@ import { ErrorMessage } from './ErrorMessage';
 import { generateTradingSignal } from '../services/geminiService';
 import type { SignalData, AnalysisRequest, UserSettings, UserMetadata, Broadcast } from '../types';
 import { ThemeToggleButton } from './ThemeToggleButton';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { MarketOverview } from './MarketOverview';
 import { getAnalysisCount, incrementAnalysisCount, resetAnalysisCount } from '../services/analysisCountService';
 import { RiskCalculator } from './RiskCalculator';
 import { CheatSheet } from './CheatSheet';
 import { SettingsModal } from './SettingsModal';
-import { PacificTimeClock } from './PacificTimeClock';
 import { ServiceStatusIndicator } from './ServiceStatusIndicator';
 import { resetNeuralLanes } from '../services/retryUtils';
 import { getLearnedStrategies } from '../services/learningService';
@@ -54,8 +56,9 @@ interface HomePageProps {
     onNavigateToAdmin: () => void;
     onNavigateToAutoTrade: () => void;
     onNavigateToSniper: () => void;
+    onNavigateToSetups?: () => void;
     onNavigateToBlueprint: () => void;
-    onNavigateToNotifications: () => void;
+    onNavigateToEvent?: () => void;
     onOpenSettings?: () => void;
     onAssetSelect?: (asset: string) => void;
     userMetadata: UserMetadata | null;
@@ -109,8 +112,9 @@ export const HomePage: React.FC<HomePageProps> = ({
     onNavigateToAdmin, 
     onNavigateToAutoTrade,
     onNavigateToSniper,
+    onNavigateToSetups,
     onNavigateToBlueprint,
-    onNavigateToNotifications,
+    onNavigateToEvent,
     onOpenSettings,
     onAssetSelect,
     userMetadata,
@@ -121,7 +125,6 @@ export const HomePage: React.FC<HomePageProps> = ({
     const [criticalError, setCriticalError] = useState<Error | null>(null);
     const [analysisCount, setAnalysisCount] = useState<number>(0);
     const [broadcasts, setBroadcasts] = useState<Broadcast[]>([]);
-    const [liveSignals, setLiveSignals] = useState<any[]>([]);
     const [bullishSuggestions, setBullishSuggestions] = useState<MomentumAsset[]>(() => {
         const cached = localStorage.getItem('greyquant_asset_suggestions_v3');
         if (cached) {
@@ -239,26 +242,6 @@ export const HomePage: React.FC<HomePageProps> = ({
         return () => clearInterval(interval);
     }, [broadcasts]);
 
-    // Fetch Active Trade Notifications for Dashboard Display
-    useEffect(() => {
-        if (!userMetadata?.uid) return;
-        
-        const q = query(
-            collection(db, 'users', userMetadata.uid, 'trade_notifications'),
-            where('status', '==', 'ACTIVE'),
-            orderBy('timestamp', 'desc')
-        );
-
-        const unsubscribe = onSnapshot(q, (snapshot) => {
-            const activeNotifs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-            setLiveSignals(activeNotifs);
-        }, (err) => {
-            console.error('[HomePage] Live Signals fetch failed:', err);
-        });
-
-        return () => unsubscribe();
-    }, [userMetadata?.uid]);
-
     const handleResetAnalysisCount = useCallback(() => {
         resetAnalysisCount();
         setAnalysisCount(0);
@@ -358,7 +341,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     else if (derivSymbol === 'FTSE100' || derivSymbol === 'FTSE' || derivSymbol === 'UK100') derivSymbol = 'OTC_FTSE'; // Deriv notation for FTSE
                     
                     const tokenParam = userSettings?.derivApiToken ? `&token=${encodeURIComponent(userSettings.derivApiToken)}` : '';
-                    const derivRes = await fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${derivGranularity}&count=200${tokenParam}`);
+                    const derivRes = await fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${derivGranularity}&count=260${tokenParam}`);
                     if (derivRes.ok) {
                         const d = await derivRes.json();
                         if (d && d.candles && d.candles.length >= 50) {
@@ -368,7 +351,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                                 const pipeline = new QuantEnginePipeline();
                                 const mSeries: MarketSeries = {
                                     symbol: derivSymbol,
-                                    bars: d.candles.map((c: any) => ({ open: c.open, high: c.high, low: c.low, close: c.close, volume: 1, timestamp: new Date(c.epoch * 1000) }))
+                                    bars: d.candles.map((c: any) => ({ open: c.open, high: c.high, low: c.low, close: c.close, volume: Number(c.volume ?? c.tick_volume ?? 0), timestamp: new Date(c.epoch * 1000) }))
                                 };
                                 const isForex = !['US30', 'NAS100', 'SPX500', 'CRASH', 'BOOM', 'OTC_'].some(s => derivSymbol.toUpperCase().includes(s));
                                 const assetClass = isForex ? 'FOREX' : 'INDICES';
@@ -499,12 +482,20 @@ export const HomePage: React.FC<HomePageProps> = ({
             isLocked: (systemSettings?.sniperLocked || userMetadata?.access?.sniperLiveTrade === 'locked') && !isAdmin,
             icon: <Target size={20} />
         },
-        {
-            onClick: onNavigateToNotifications,
-            label: 'Signals',
-            ariaLabel: 'Open Trade Notifications',
-            icon: <Bell size={20} />
-        },
+        ...(onNavigateToSetups ? [{
+            onClick: onNavigateToSetups,
+            label: 'Setups',
+            ariaLabel: 'Open Structural Setup Desk',
+            highlight: true,
+            icon: <Layers size={20} />
+        }] : []),
+        ...(onNavigateToEvent ? [{
+            onClick: onNavigateToEvent,
+            label: 'Event',
+            ariaLabel: 'Open Economic Events Terminal',
+            highlight: true,
+            icon: <Globe size={20} />
+        }] : []),
         ...(isAdmin ? [{
             onClick: onNavigateToAdmin,
             label: 'Admin',
@@ -545,8 +536,7 @@ export const HomePage: React.FC<HomePageProps> = ({
     ];
 
     return (
-        <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-800 dark:text-slate-200 font-sans flex flex-col transition-colors duration-500 pb-20 overflow-x-hidden backdrop-blur-xl">
-            <PacificTimeClock />
+        <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-800 dark:text-slate-200 font-sans flex flex-col transition-colors duration-500 pb-28 md:pb-16 overflow-y-auto overflow-x-hidden backdrop-blur-xl">
             
             {/* Broadcast Banner */}
             <AnimatePresence>
@@ -565,58 +555,85 @@ export const HomePage: React.FC<HomePageProps> = ({
                 )}
             </AnimatePresence>
 
+            {/* Neural Agent Analysis Loader Floating Layer */}
             <AnimatePresence>
                 {isLoading && (
                     <motion.div 
                         initial={{ opacity: 0 }}
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
-                        className="fixed inset-0 z-[100]"
+                        className="fixed inset-0 z-[100] pointer-events-none"
                     >
                         <AgentAnalysisLoader />
                     </motion.div>
                 )}
             </AnimatePresence>
-            
-            <AnimatePresence>
-            </AnimatePresence>
 
             <motion.div 
-                initial={{ opacity: 0, y: 15 }}
+                initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.5, ease: [0.23, 1, 0.32, 1] }}
-                className={`w-full max-w-6xl mx-auto p-3 sm:p-5 lg:p-6 flex-grow flex flex-col ${broadcasts.length > 0 ? 'pt-16' : ''}`}
+                transition={{ duration: 0.4, ease: [0.23, 1, 0.32, 1] }}
+                className={`w-full max-w-7xl mx-auto px-2.5 py-2 sm:p-5 lg:px-8 lg:py-5 flex-grow flex flex-col transition-all duration-500 ${
+                    isLoading ? 'filter blur-md pointer-events-none select-none opacity-75' : ''
+                } ${broadcasts.length > 0 ? 'pt-14' : ''}`}
             >
-                <header className="flex flex-col items-center mb-8 sm:mb-10 relative">
-                    <div className="relative sm:absolute sm:top-0 sm:right-0 flex items-center justify-end gap-2.5 w-full sm:w-auto mb-4 sm:mb-0">
-                        <ServiceStatusIndicator onOpenSettings={handleOpenSettings} />
-                        <ThemeToggleButton />
-                    </div>
-
+                <header className="flex flex-row items-center justify-between md:justify-center mb-3 sm:mb-7 relative z-50 gap-2">
                     <motion.div 
                         whileHover={{ scale: 1.01 }}
-                        className="relative cursor-pointer group"
+                        className="relative cursor-pointer group text-left md:text-center"
                         onClick={handleOpenSettings}
                     >
-                        <div className="absolute inset-0 bg-emerald-500/10 dark:bg-emerald-500/5 blur-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-500" />
-                        <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tightest text-slate-900 dark:text-white transition-all duration-300 italic uppercase">
+                        <div className="hidden md:block absolute inset-0 bg-emerald-500/10 dark:bg-emerald-500/5 blur-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-500" />
+                        <h1 className="text-xl sm:text-4xl md:text-5xl font-black tracking-tightest text-slate-900 dark:text-white transition-all duration-300 italic uppercase">
                             Grey<span className="text-emerald-500">Alpha</span>
                         </h1>
+                        <div className="hidden sm:flex items-center justify-center gap-3 text-slate-400 dark:text-slate-500 mt-1.5">
+                            <div className="h-px w-6 bg-slate-200 dark:bg-slate-800" />
+                            <p 
+                                className="text-[9px] font-bold uppercase tracking-[0.4em] whitespace-nowrap"
+                                style={{ fontFamily: 'system-ui', fontStyle: 'normal', textDecorationLine: 'none' }}
+                            >
+                                Retail Trading Workspace
+                            </p>
+                            <div className="h-px w-6 bg-slate-200 dark:bg-slate-800" />
+                        </div>
                     </motion.div>
-                    
-                    <div className="mt-2.5 flex items-center gap-3 text-slate-400 dark:text-slate-500">
-                        <div className="h-px w-6 bg-slate-200 dark:bg-slate-800" />
-                        <p 
-                            className="text-[8px] sm:text-[9px] font-bold uppercase tracking-[0.4em] whitespace-nowrap"
-                            style={{ fontFamily: 'system-ui', fontStyle: 'normal', textDecorationLine: 'none' }}
-                        >
-                            Autonomous Trading Hub
-                        </p>
-                        <div className="h-px w-6 bg-slate-200 dark:bg-slate-800" />
+
+                    <div className="relative md:absolute md:top-0 md:right-0 flex items-center justify-end gap-1.5 sm:gap-2.5 z-50 shrink-0">
+                        <ServiceStatusIndicator onOpenSettings={handleOpenSettings} />
+                        <FullscreenToggleButton />
+                        <ThemeToggleButton />
                     </div>
                 </header>
 
-                <nav className="mb-8 sm:mb-10 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-10 gap-2 sm:gap-2.5">
+                {/* Mobile Quick Action Strip (Compact Thumb-Friendly Navigation) */}
+                <div className="md:hidden mb-3 -mx-1 px-1 relative z-10">
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+                        {navItems.map((item) => (
+                            <button
+                                key={item.label}
+                                onClick={item.onClick}
+                                aria-label={item.ariaLabel}
+                                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 border transition-all active:scale-95 cursor-pointer min-h-[40px] ${
+                                    item.highlight
+                                        ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm shadow-emerald-500/30'
+                                        : 'bg-white/75 dark:bg-slate-800/60 midnight:bg-white/[0.04] text-slate-700 dark:text-slate-200 border-slate-300/60 dark:border-white/[0.08]'
+                                }`}
+                            >
+                                <span className={item.highlight ? 'text-white' : 'text-slate-500 dark:text-slate-400'}>
+                                    {item.icon}
+                                </span>
+                                <span>{item.label}</span>
+                                {item.isLocked && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                )}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+
+                {/* Desktop Full Navigation Grid */}
+                <nav className="hidden md:grid md:grid-cols-5 lg:grid-cols-10 gap-2 sm:gap-2.5 mb-6 relative z-10">
                     {navItems.map((item, idx) => (
                         <NavButton
                             key={item.label}
@@ -631,160 +648,55 @@ export const HomePage: React.FC<HomePageProps> = ({
                     ))}
                 </nav>
 
-                <main className="grid grid-cols-1 gap-8 sm:gap-10">
-                   <motion.div
-                        initial={{ opacity: 0, x: -15 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: 0.15 }}
-                   >
-                       <MarketOverview 
-                            analysisCount={analysisCount} 
-                            onResetCount={handleResetAnalysisCount} 
-                            onAssetSelect={onAssetSelect}
-                            bullishSuggestions={bullishSuggestions}
-                            bearishSuggestions={bearishSuggestions}
-                            onSuggestionsUpdate={(bull, bear) => {
-                                setBullishSuggestions(bull);
-                                setBearishSuggestions(bear);
-                            }}
-                       />
-                   </motion.div>
-
-
-
-                   {userSettings.showDashboardSignals !== false && (
-                   <motion.div
-                        initial={{ opacity: 0, y: 15 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: 0.2 }}
-                        className="relative group w-full animate-fade-in"
-                   >
-                        <div className="absolute -top-5 left-1/2 -translate-x-1/2 flex items-center gap-2">
-                            <Bell size={13} className="text-emerald-500 animate-pulse" />
-                            <span className="text-[9px] font-black uppercase tracking-widest text-slate-400">Live Signals Scanner</span>
-                        </div>
-
-                        <div className="bg-white dark:bg-slate-950 p-4 sm:p-6 rounded-3xl border border-slate-200 dark:border-white/5 shadow-xl relative overflow-hidden transition-all duration-500 hover:shadow-emerald-500/5">
-                            <div className="absolute top-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-emerald-500/50 to-transparent opacity-30" />
-                            
-                            <div className="flex flex-col md:flex-row items-start md:items-center justify-between mb-4 gap-3">
-                                <div>
-                                    <h3 className="text-base font-black text-slate-900 dark:text-white uppercase tracking-tight">
-                                        Live Setup Alerts
-                                    </h3>
-                                    <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
-                                        Continuous mechanical scans searching for high-probability market setups.
-                                    </p>
-                                </div>
-                                <button
-                                    onClick={onNavigateToNotifications}
-                                    className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[9px] font-black uppercase tracking-widest rounded-xl transition-all hover:scale-105 active:scale-95"
-                                >
-                                    Manage Scanner Console
-                                    <ChevronRight size={13} />
-                                </button>
-                            </div>
-
-                            {liveSignals.length === 0 ? (
-                                <div className="flex flex-col items-center justify-center py-6 sm:py-8 bg-slate-50/50 dark:bg-slate-900/40 rounded-2xl border border-dashed border-slate-200 dark:border-white/5">
-                                    <div className="w-10 h-10 rounded-full bg-emerald-500/10 flex items-center justify-center text-emerald-500 relative mb-2.5">
-                                        <span className="absolute inset-0 rounded-full bg-emerald-500/20 animate-ping" />
-                                        <Activity size={18} />
+                <main className="relative z-10 flex-grow">
+                    <MarketOverview 
+                        analysisCount={analysisCount} 
+                        onResetCount={handleResetAnalysisCount} 
+                        onAssetSelect={onAssetSelect}
+                        bullishSuggestions={bullishSuggestions}
+                        bearishSuggestions={bearishSuggestions}
+                        onSuggestionsUpdate={(bull, bear) => {
+                            setBullishSuggestions(bull);
+                            setBearishSuggestions(bear);
+                        }}
+                        analysisCoreSlot={
+                            <motion.div
+                                initial={{ opacity: 0, y: 14 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                transition={{ delay: 0.14 }}
+                                className="relative group w-full h-full flex flex-col"
+                            >
+                                <div className="liquid-glass p-3.5 sm:p-5 lg:p-6 rounded-2xl sm:rounded-3xl relative overflow-hidden transition-all duration-500 hover:shadow-emerald-500/5 flex-grow flex flex-col justify-between">
+                                    <div className="absolute top-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-emerald-500/50 to-transparent opacity-30" />
+                                    <div className="flex items-center gap-2 mb-3">
+                                        <TrendingUp size={14} className="text-emerald-500" />
+                                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-500 dark:text-slate-400">Analysis Core</span>
                                     </div>
-                                    <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
-                                        Scanner Active
-                                    </p>
-                                    <p className="text-[9px] text-slate-400 mt-0.5">
-                                        Sifting liquidity pools & trend structure... No active signals found yet.
-                                    </p>
+                                    
+                                    {error ? (
+                                        <div className="min-h-[260px] flex flex-col items-center justify-center relative z-10 flex-grow">
+                                            <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl mb-6">
+                                                <ErrorMessage message={error} />
+                                            </div>
+                                            <button
+                                                onClick={handleReconnect}
+                                                className="px-6 py-3 bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-black uppercase tracking-widest rounded-xl transition-all shadow-lg shadow-rose-500/20 active:scale-95"
+                                            >
+                                                Restore Neural Link
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <div className="relative z-10 flex-grow">
+                                            <SignalGeneratorForm 
+                                                onSubmit={(req, file) => handleGenerateSignal(req, file!)} 
+                                                isLoading={isLoading}
+                                            />
+                                        </div>
+                                    )}
                                 </div>
-                            ) : (
-                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                                    {liveSignals.slice(0, 6).map((sig) => (
-                                        <div 
-                                            key={sig.id}
-                                            className="p-3 bg-slate-50/50 dark:bg-slate-900/40 rounded-2xl border border-slate-100 dark:border-white/5 hover:border-emerald-500/20 transition-all flex flex-col justify-between"
-                                        >
-                                            <div className="flex items-center justify-between">
-                                                 <div className="flex items-center gap-2">
-                                                     <div className={`p-1.5 rounded-lg ${sig.direction === 'BUY' ? 'bg-emerald-500/10 text-emerald-500' : 'bg-rose-500/10 text-rose-500'}`}>
-                                                         {sig.direction === 'BUY' ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}
-                                                     </div>
-                                                     <div>
-                                                         <h4 className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1">
-                                                             {sig.asset}
-                                                             <span className="text-[8px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-white/5 px-1 py-0.5 rounded">
-                                                                 {sig.timeframe}
-                                                             </span>
-                                                         </h4>
-                                                         <span className="text-[9px] text-slate-400 font-medium">
-                                                             {sig.pattern || 'SMC Setup'}
-                                                         </span>
-                                                     </div>
-                                                 </div>
-                                                 <span className={`text-[8px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${sig.direction === 'BUY' ? 'bg-emerald-500/10 text-emerald-500 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-500 border border-rose-500/20'}`}>
-                                                     {sig.direction}
-                                                 </span>
-                                             </div>
-
-                                             <div className="mt-3 grid grid-cols-2 gap-2 bg-slate-100/50 dark:bg-white/5 rounded-xl p-2 font-mono text-[11px]">
-                                                 <div>
-                                                     <span className="block text-[8px] font-black text-slate-400 uppercase tracking-wider mb-0.5">Entry</span>
-                                                     <span className="font-bold text-slate-800 dark:text-slate-200">
-                                                         {sig.entry?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 5 })}
-                                                     </span>
-                                                 </div>
-                                                 <div>
-                                                     <span className="block text-[8px] font-black text-slate-400 uppercase tracking-wider mb-0.5">Take Profit</span>
-                                                     <span className={`font-bold ${sig.direction === 'BUY' ? 'text-emerald-500' : 'text-rose-500'}`}>
-                                                         {sig.takeProfit?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 5 })}
-                                                     </span>
-                                                 </div>
-                                             </div>
-                                         </div>
-                                     ))}
-                                 </div>
-                             )}
-                         </div>
-                    </motion.div>
-                    )}
-
-                    <motion.div
-                        initial={{ opacity: 0, y: 20 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: 0.25 }}
-                        className="relative group lg:max-w-4xl lg:mx-auto w-full"
-                    >
-                        <div className="absolute -top-5 left-1/2 -translate-x-1/2 flex items-center gap-2">
-                            <TrendingUp size={13} className="text-emerald-500" />
-                            <span className="text-[9px] font-black uppercase tracking-widest text-slate-400">Analysis Core</span>
-                        </div>
-
-                        <div className="bg-white dark:bg-slate-950 p-4 sm:p-6 lg:p-8 rounded-3xl border border-slate-200 dark:border-white/5 shadow-xl relative overflow-hidden transition-all duration-500 hover:shadow-emerald-500/5">
-                             <div className="absolute top-0 inset-x-0 h-px bg-gradient-to-r from-transparent via-emerald-500/50 to-transparent opacity-30" />
-                             
-                            {error ? (
-                                 <div className="min-h-[300px] flex flex-col items-center justify-center relative z-10">
-                                    <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl mb-6">
-                                        <ErrorMessage message={error} />
-                                    </div>
-                                    <button
-                                        onClick={handleReconnect}
-                                        className="px-6 py-3 bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-black uppercase tracking-widest rounded-xl transition-all shadow-lg shadow-rose-500/20 active:scale-95"
-                                    >
-                                        Restore Neural Link
-                                    </button>
-                                </div>
-                            ) : (
-                                <div className="relative z-10">
-                                    <SignalGeneratorForm 
-                                        onSubmit={(req, file) => handleGenerateSignal(req, file!)} 
-                                        isLoading={isLoading}
-                                    />
-                                </div>
-                            )}
-                        </div>
-                   </motion.div>
+                            </motion.div>
+                        }
+                    />
                 </main>
             </motion.div>
             

@@ -8,12 +8,17 @@
 
 import { processRawL1Tick, Level1Tick, getPipMultiplier } from './level1DataProcessor';
 import { calculateL2OrderbookMetrics, detectAbsorptions, L2Metrics, AbsorptionLevel } from '../utils/orderflowEngine';
+import { detectRealVolumeAvailability } from '../utils/analyticsFoundation';
 import { derivStream } from './derivStreamService';
+import { getMarketFallbackPrice } from './marketDataConstants';
+import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
+import { fetchBiQuoteOhlc, fetchBiQuoteQuote } from './biquoteService';
+import { AppPageRoute, providerRouting } from './providerRoutingService';
 
 export interface Level1StreamData {
   symbol: string;
   displaySymbol: string;
-  source: 'Deriv' | 'Yahoo' | 'cTrader Spot' | 'Direct WebSocket';
+  source: 'Deriv' | 'Yahoo' | 'cTrader Spot' | 'Direct WebSocket' | 'BiQuote';
   price: number;
   bid: number;
   ask: number;
@@ -30,6 +35,8 @@ export interface Level1StreamData {
     htf: number;
   };
   candles?: any[];
+  volumeAvailable?: boolean;
+  volumeSource?: 'EXCHANGE_VOLUME' | 'TICK_VOLUME' | 'L2_DEPTH' | 'NONE';
   multiTimeframe?: {
     entry: { granularity: number | string; candles: any[] };
     confirm: { granularity: number | string; candles: any[] };
@@ -101,13 +108,18 @@ export function getDerivStreamSymbol(asset: string): string {
   if (normalized === 'US30' || normalized === 'OTCDJI' || normalized.includes('DJI') || normalized.includes('DOW')) return 'OTC_DJI';
   if (normalized === 'NAS100' || normalized === 'US100' || normalized === 'NDX' || normalized.includes('USTEC')) return 'OTC_NDX';
   if (normalized === 'SPX500' || normalized === 'US500' || normalized === 'SP500') return 'OTC_SPC';
+  if (normalized === 'EUROPE50' || normalized === 'STOXX50' || normalized.includes('STOXX50E')) return 'OTC_STOXX50E';
   if (normalized === 'UK100' || normalized === 'FTSE') return 'OTC_FTSE';
-  if (normalized === 'GER40' || normalized === 'DAX') return 'OTC_GDAXI';
-  if (normalized === 'JP225' || normalized === 'N225') return 'OTC_N225';
+  if (normalized === 'GER40' || normalized === 'GERMANY40' || normalized === 'DAX') return 'OTC_GDAXI';
+  if (normalized === 'FRANCE40' || normalized === 'CAC' || normalized.includes('FCHI')) return 'OTC_FCHI';
+  if (normalized === 'JP225' || normalized === 'JAPAN225' || normalized === 'JPN225' || normalized === 'N225') return 'OTC_N225';
+  if (normalized === 'AUSTRALIA200' || normalized === 'AS51') return 'OTC_AS51';
   if (normalized === 'XAUUSD' || normalized === 'GOLD') return 'frxXAUUSD';
   if (normalized === 'XAGUSD' || normalized === 'SILVER') return 'frxXAGUSD';
+  if (normalized === 'BRENT' || normalized === 'WTI') return normalized;
   if (normalized === 'BTCUSD' || normalized === 'BTC') return 'cryBTCUSD';
   if (normalized === 'ETHUSD' || normalized === 'ETH') return 'cryETHUSD';
+  if (normalized === 'LTCUSD' || normalized === 'LTC') return 'cryLTCUSD';
 
   // Volatilities & Synthetics
   if (normalized === 'V10' || normalized === 'VOLATILITY10') return 'R_10';
@@ -140,8 +152,133 @@ export function getCTraderStreamSymbol(asset: string): string {
 }
 
 /**
+ * Retrieves BiQuote backup L1 + multi-timeframe OHLC dataset when primary Deriv is unavailable/unusable.
+ * Preserves strictly single-source candles without fabricating missing history.
+ */
+export async function fetchBiQuoteLevel1Backup(
+  asset: string,
+  options?: {
+    entryCount?: number;
+    confirmCount?: number;
+    htfCount?: number;
+    granularityEntry?: number | string;
+    granularityConfirm?: number | string;
+    granularityHtf?: number | string;
+  },
+  pageRoute: AppPageRoute = 'SNIPER_PAGE'
+): Promise<Level1StreamData | null> {
+  const startTime = performance.now();
+  const normalized = normalizeStreamAsset(asset);
+  const mapping = resolveBiQuoteInstrument(asset) || resolveBiQuoteInstrument(normalized);
+  if (!mapping || !mapping.supportsBiQuote || !mapping.biquoteSymbol) {
+    return null;
+  }
+
+  const entryCount = options?.entryCount || 300;
+  const confirmCount = options?.confirmCount || 250;
+  const htfCount = options?.htfCount || 250;
+  const entryGran = options?.granularityEntry || 300;
+  const confirmGran = options?.granularityConfirm || 900;
+  const htfGran = options?.granularityHtf || 3600;
+
+  try {
+    const [quoteRes, entryRes, confirmRes, htfRes] = await Promise.all([
+      fetchBiQuoteQuote(mapping.biquoteSymbol, true),
+      fetchBiQuoteOhlc(mapping.biquoteSymbol, entryGran, { limit: Math.min(1000, entryCount) }),
+      fetchBiQuoteOhlc(mapping.biquoteSymbol, confirmGran, { limit: Math.min(1000, confirmCount) }),
+      fetchBiQuoteOhlc(mapping.biquoteSymbol, htfGran, { limit: Math.min(1000, htfCount) }),
+    ]);
+
+    const toLegacyCandles = (series: typeof entryRes.series) => {
+      if (!series || series.candles.length === 0) return [];
+      return series.candles.map((c) => ({
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        epoch: c.epoch,
+        datetime: c.openTimeIso,
+        volume: c.volume,
+        tick_volume: c.tickVolume,
+        isOpen: c.isOpen,
+      }));
+    };
+
+    const entryCandles = toLegacyCandles(entryRes.series);
+    const confirmCandles = toLegacyCandles(confirmRes.series);
+    const htfCandles = toLegacyCandles(htfRes.series);
+
+    const lastBar = entryCandles.length > 0 ? entryCandles[entryCandles.length - 1] : null;
+    const price = Number(quoteRes?.mid ?? lastBar?.close ?? 0);
+    if (!Number.isFinite(price) || price <= 0 || entryCandles.length === 0) {
+      return null;
+    }
+
+    const volTelemetry = detectRealVolumeAvailability(entryCandles);
+    const l1Tick: Level1Tick = processRawL1Tick({
+      symbol: mapping.biquoteSymbol,
+      displaySymbol: normalized,
+      provider: 'BiQuote',
+      timestampIso: quoteRes?.timestampIso,
+      price,
+      bid: quoteRes?.bid,
+      ask: quoteRes?.ask,
+      high: quoteRes?.high,
+      low: quoteRes?.low,
+      epoch: lastBar?.epoch,
+    });
+
+    const latencyMs = Math.round(performance.now() - startTime);
+    console.info(`[SniperDataStreamService:${pageRoute}] BiQuote BACKUP supplied ${entryCandles.length} entry candles for ${mapping.biquoteSymbol}.`);
+
+    return {
+      symbol: mapping.biquoteSymbol,
+      displaySymbol: normalized,
+      source: 'BiQuote',
+      price: l1Tick.lastPrice || price,
+      bid: l1Tick.bid,
+      ask: l1Tick.ask,
+      spreadPips: l1Tick.spreadPips,
+      spreadBps: l1Tick.spreadBps,
+      tickVelocity: l1Tick.tickVelocity,
+      microImbalance: l1Tick.microImbalance,
+      liquidityState: l1Tick.liquidityState,
+      flushedAt: Date.now(),
+      latencyMs,
+      candlesCount: {
+        entry: entryCandles.length,
+        confirm: confirmCandles.length,
+        htf: htfCandles.length,
+      },
+      candles: entryCandles,
+      volumeAvailable: volTelemetry.available,
+      volumeSource: volTelemetry.source,
+      multiTimeframe: {
+        entry: { granularity: entryGran, candles: entryCandles },
+        confirm: { granularity: confirmGran, candles: confirmCandles },
+        htf: { granularity: htfGran, candles: htfCandles },
+      },
+      raw: {
+        provider: 'BiQuote',
+        quote: quoteRes?.raw,
+        biquoteMeta: {
+          insufficientHistory: entryRes.series?.insufficientHistory ?? false,
+          insufficientForEma200: entryRes.series?.insufficientForEma200 ?? false,
+          rollingWindowMax: entryRes.series?.rollingWindowMax,
+          actualCount: entryRes.series?.actualCount ?? entryCandles.length,
+          requestedCount: entryCount,
+        },
+      },
+    };
+  } catch (err) {
+    console.warn(`[SniperDataStreamService:${pageRoute}] BiQuote backup fetch error for ${asset}:`, err);
+    return null;
+  }
+}
+
+/**
  * Flushes Level 1 Market Data Stream:
- * Forces a fresh pull of high-frequency OHLCV candles, BBO spreads, tick velocity, and micro-imbalance.
+ * Keeps Deriv L1 as primary; activates BiQuote as controlled backup ONLY when Deriv fails or returns unusable/algorithmic data.
  */
 export async function flushLevel1Stream(
   asset: string,
@@ -152,15 +289,16 @@ export async function flushLevel1Stream(
     granularityEntry?: number | string;
     granularityConfirm?: number | string;
     granularityHtf?: number | string;
-  }
+  },
+  pageRoute: AppPageRoute = 'SNIPER_PAGE'
 ): Promise<Level1StreamData> {
   const startTime = performance.now();
   const normalized = normalizeStreamAsset(asset);
   const derivSymbol = getDerivStreamSymbol(normalized);
 
-  const entryCount = options?.entryCount || 1000;
-  const confirmCount = options?.confirmCount || 500;
-  const htfCount = options?.htfCount || 250;
+  const entryCount = options?.entryCount || 1500;
+  const confirmCount = options?.confirmCount || 1000;
+  const htfCount = options?.htfCount || 600;
 
   const entryGran = options?.granularityEntry || 300; // 5 min default
   const confirmGran = options?.granularityConfirm || 900; // 15 min default
@@ -181,111 +319,150 @@ export async function flushLevel1Stream(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort('timeout'), 15000);
 
-  try {
-    const [entryRes, confirmRes, htfRes] = await Promise.all([
-      fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${entryGran}&count=${entryCount}${tokenParam}${cacheBuster}`, {
-        signal: controller.signal,
-        cache: 'no-store'
-      }),
-      fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${confirmGran}&count=${confirmCount}${tokenParam}${cacheBuster}`, {
-        signal: controller.signal,
-        cache: 'no-store'
-      }),
-      fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${htfGran}&count=${htfCount}${tokenParam}${cacheBuster}`, {
-        signal: controller.signal,
-        cache: 'no-store'
-      })
-    ]);
+  let primaryFailureReason: string | null = null;
 
+  if (providerRouting.shouldAttemptPrimary(pageRoute)) {
+    try {
+      const [entryRes, confirmRes, htfRes] = await Promise.all([
+        fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${entryGran}&count=${entryCount}${tokenParam}${cacheBuster}`, {
+          signal: controller.signal,
+          cache: 'no-store'
+        }),
+        fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${confirmGran}&count=${confirmCount}${tokenParam}${cacheBuster}`, {
+          signal: controller.signal,
+          cache: 'no-store'
+        }),
+        fetch(`/api/derivData?symbol=${derivSymbol}&history=true&granularity=${htfGran}&count=${htfCount}${tokenParam}${cacheBuster}`, {
+          signal: controller.signal,
+          cache: 'no-store'
+        })
+      ]);
+
+      clearTimeout(timeoutId);
+
+      const [eData, cData, hData] = await Promise.all([
+        entryRes.json(),
+        confirmRes.json(),
+        htfRes.json()
+      ]);
+
+      const normalizeCandles = (arr: any[]) => {
+        if (!Array.isArray(arr)) return [];
+        return arr
+          .map(c => ({
+            open: Number(c.open ?? c.close ?? 0),
+            high: Number(c.high ?? Math.max(c.open ?? 0, c.close ?? 0)),
+            low: Number(c.low ?? Math.min(c.open ?? 0, c.close ?? 0)),
+            close: Number(c.close ?? c.open ?? 0),
+            epoch: Number(c.epoch ?? Math.floor(Date.now() / 1000)),
+            volume: Number(c.volume ?? c.tick_volume ?? c.tickVolume ?? 0),
+            tick_volume: Number(c.tick_volume ?? c.tickVolume ?? c.volume ?? 0)
+          }))
+          .filter(c => Number.isFinite(c.close) && c.close > 0)
+          .sort((a, b) => a.epoch - b.epoch);
+      };
+
+      const entryCandles = normalizeCandles(eData?.candles || []);
+      const confirmCandles = normalizeCandles(cData?.candles || []);
+      const htfCandles = normalizeCandles(hData?.candles || []);
+      const lastCandle = entryCandles.length > 0 ? entryCandles[entryCandles.length - 1] : null;
+      const currentPrice = Number(eData?.price ?? lastCandle?.close ?? 0);
+
+      const isUnusablePrimary =
+        !entryRes.ok ||
+        eData?.isAlgorithmicFallback === true ||
+        entryCandles.length === 0 ||
+        !Number.isFinite(currentPrice) ||
+        currentPrice <= 0;
+
+      if (!isUnusablePrimary) {
+        providerRouting.recordPrimarySuccess(pageRoute);
+        const volTelemetry = detectRealVolumeAvailability(entryCandles);
+        const l1Tick: Level1Tick = processRawL1Tick({
+          symbol: derivSymbol,
+          displaySymbol: normalized,
+          provider: 'Deriv',
+          price: currentPrice,
+          bid: eData?.bid,
+          ask: eData?.ask,
+          epoch: lastCandle?.epoch
+        });
+
+        const latencyMs = Math.round(performance.now() - startTime);
+
+        return {
+          symbol: derivSymbol,
+          displaySymbol: normalized,
+          source: 'Deriv',
+          price: l1Tick.lastPrice || currentPrice,
+          bid: l1Tick.bid,
+          ask: l1Tick.ask,
+          spreadPips: l1Tick.spreadPips,
+          spreadBps: l1Tick.spreadBps,
+          tickVelocity: l1Tick.tickVelocity,
+          microImbalance: l1Tick.microImbalance,
+          liquidityState: l1Tick.liquidityState,
+          flushedAt: Date.now(),
+          latencyMs,
+          candlesCount: {
+            entry: entryCandles.length,
+            confirm: confirmCandles.length,
+            htf: htfCandles.length
+          },
+          candles: entryCandles,
+          volumeAvailable: volTelemetry.available,
+          volumeSource: volTelemetry.source,
+          multiTimeframe: {
+            entry: { granularity: entryGran, candles: entryCandles },
+            confirm: { granularity: confirmGran, candles: confirmCandles },
+            htf: { granularity: htfGran, candles: htfCandles }
+          },
+          raw: eData
+        };
+      }
+
+      primaryFailureReason = eData?.isAlgorithmicFallback
+        ? 'Primary Deriv/Yahoo unavailable (backend algorithmic fallback triggered)'
+        : `Empty or invalid primary candles (HTTP ${entryRes.status})`;
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      primaryFailureReason = err?.message || 'Primary Deriv L1 request failed';
+    }
+  } else {
     clearTimeout(timeoutId);
-
-    const [eData, cData, hData] = await Promise.all([
-      entryRes.json(),
-      confirmRes.json(),
-      htfRes.json()
-    ]);
-
-    const normalizeCandles = (arr: any[]) => {
-      if (!Array.isArray(arr)) return [];
-      return arr.map(c => ({
-        open: Number(c.open ?? c.close ?? 0),
-        high: Number(c.high ?? Math.max(c.open ?? 0, c.close ?? 0)),
-        low: Number(c.low ?? Math.min(c.open ?? 0, c.close ?? 0)),
-        close: Number(c.close ?? c.open ?? 0),
-        epoch: Number(c.epoch ?? Math.floor(Date.now() / 1000)),
-        volume: Number(c.volume ?? c.tick_volume ?? 10)
-      }));
-    };
-
-    const entryCandles = normalizeCandles(eData?.candles || []);
-    const confirmCandles = normalizeCandles(cData?.candles || []);
-    const htfCandles = normalizeCandles(hData?.candles || []);
-
-    const lastCandle = entryCandles.length > 0 ? entryCandles[entryCandles.length - 1] : null;
-    const currentPrice = Number(eData?.price ?? lastCandle?.close ?? 0);
-
-    const l1Tick: Level1Tick = processRawL1Tick({
-      symbol: derivSymbol,
-      displaySymbol: normalized,
-      price: currentPrice,
-      bid: eData?.bid,
-      ask: eData?.ask,
-      epoch: lastCandle?.epoch
-    });
-
-    const latencyMs = Math.round(performance.now() - startTime);
-
-    return {
-      symbol: derivSymbol,
-      displaySymbol: normalized,
-      source: 'Deriv',
-      price: l1Tick.lastPrice || currentPrice,
-      bid: l1Tick.bid,
-      ask: l1Tick.ask,
-      spreadPips: l1Tick.spreadPips,
-      spreadBps: l1Tick.spreadBps,
-      tickVelocity: l1Tick.tickVelocity,
-      microImbalance: l1Tick.microImbalance,
-      liquidityState: l1Tick.liquidityState,
-      flushedAt: Date.now(),
-      latencyMs,
-      candlesCount: {
-        entry: entryCandles.length,
-        confirm: confirmCandles.length,
-        htf: htfCandles.length
-      },
-      candles: entryCandles,
-      multiTimeframe: {
-        entry: { granularity: entryGran, candles: entryCandles },
-        confirm: { granularity: confirmGran, candles: confirmCandles },
-        htf: { granularity: htfGran, candles: htfCandles }
-      },
-      raw: eData
-    };
-  } catch (err: any) {
-    clearTimeout(timeoutId);
-    console.warn(`[SniperDataStreamService] L1 Deriv flush failed for ${asset}, falling back to direct tick:`, err);
-
-    // Fallback: direct tick retrieval
-    const latencyMs = Math.round(performance.now() - startTime);
-    const mockPrice = 1.0;
-    return {
-      symbol: derivSymbol,
-      displaySymbol: normalized,
-      source: 'Direct WebSocket',
-      price: mockPrice,
-      bid: mockPrice * 0.9999,
-      ask: mockPrice * 1.0001,
-      spreadPips: 1.0,
-      spreadBps: 1.0,
-      tickVelocity: 1.2,
-      microImbalance: 0.05,
-      liquidityState: 'NORMAL',
-      flushedAt: Date.now(),
-      latencyMs,
-      candlesCount: { entry: 0, confirm: 0, htf: 0 }
-    };
+    primaryFailureReason = 'Primary Deriv in backup cooldown window';
   }
+
+  // Controlled Backup: BiQuote (activates strictly when Primary Deriv failed or returned unusable data)
+  console.warn(`[SniperDataStreamService:${pageRoute}] Primary unavailable (${primaryFailureReason}). Activating BiQuote backup for ${asset}...`);
+  providerRouting.recordPrimaryFailure(pageRoute, primaryFailureReason || 'Primary unavailable', true);
+
+  const bqBackup = await fetchBiQuoteLevel1Backup(asset, options, pageRoute);
+  if (bqBackup) {
+    return bqBackup;
+  }
+
+  // Last-resort safe return if BOTH Deriv and BiQuote are unavailable (e.g. Deriv synthetic offline)
+  const latencyMs = Math.round(performance.now() - startTime);
+  const fallbackPrice = getMarketFallbackPrice(normalized) || 1.0;
+  return {
+    symbol: derivSymbol,
+    displaySymbol: normalized,
+    source: 'Direct WebSocket',
+    price: fallbackPrice,
+    bid: fallbackPrice * 0.9999,
+    ask: fallbackPrice * 1.0001,
+    spreadPips: 1.0,
+    spreadBps: 1.0,
+    tickVelocity: 0,
+    microImbalance: 0,
+    liquidityState: 'NORMAL',
+    flushedAt: Date.now(),
+    latencyMs,
+    volumeAvailable: false,
+    volumeSource: 'NONE',
+    candlesCount: { entry: 0, confirm: 0, htf: 0 }
+  };
 }
 
 /**
@@ -335,14 +512,16 @@ export async function flushLevel2Stream(
       const [trendData, tickData] = await Promise.all([trendRes.json(), tickRes.json()]);
 
       let absorptions: AbsorptionLevel[] = [];
-      if (trendData && Array.isArray(trendData.candles)) {
+      if (trendData && Array.isArray(trendData.candles) && detectRealVolumeAvailability(trendData.candles).available) {
         absorptions = detectAbsorptions(trendData.candles);
       }
 
       // If tick data includes recent bid/ask spread
       const ticks = tickData?.ticks || [];
-      const latestTick = ticks[ticks.length - 1];
-      const spotPrice = latestTick?.price || latestTick?.bid || options?.currentPrice || 100;
+      const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
+      const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
+      const latestTick = derivStream.getLatestPrice(normalized);
+      const spotPrice = latestTick?.price || (latestTick as any)?.bid || options?.currentPrice || livePrice || accurateFallback;
       const pipMult = getPipMultiplier(normalized);
       const pipStep = 1 / pipMult;
 
@@ -365,7 +544,7 @@ export async function flushLevel2Stream(
       const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
       const skew = imbalanceRatio >= 1.2 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.8 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
 
-      const metrics = calculateL2OrderbookMetrics(bids, asks, spotPrice, spotPrice + pipStep);
+      const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
       const latencyMs = Math.round(performance.now() - startTime);
 
       return {
@@ -396,7 +575,9 @@ export async function flushLevel2Stream(
   }
 
   // 2. High-fidelity Synthesized L2 DOM Model (Deriv orderflow depth)
-  const spotPrice = options?.currentPrice || 100;
+  const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
+  const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
+  const spotPrice = options?.currentPrice || livePrice || accurateFallback;
   const pipMult = getPipMultiplier(normalized);
   const pipStep = 1 / pipMult;
 
@@ -418,7 +599,7 @@ export async function flushLevel2Stream(
   const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
   const skew = imbalanceRatio >= 1.15 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.85 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
 
-  const metrics = calculateL2OrderbookMetrics(bids, asks, bids[0][0], asks[0][0]);
+  const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
   const latencyMs = Math.round(performance.now() - startTime);
 
   return {
@@ -458,15 +639,17 @@ export async function flushMasterStream(
   const masterStart = performance.now();
   const normalized = normalizeStreamAsset(asset);
 
-  // Force-purge all WebSocket cached tick states so fresh ticks stream immediately
+  // Trigger non-destructive WS re-sync without wiping live spot price cache mid-flight
   try {
-    derivStream.flushAllData();
+    void derivStream.refresh(false);
   } catch (_) {}
 
   // Execute both flushes concurrently for lowest pipeline latency
   const [l1Result, l2Result] = await Promise.all([
     flushLevel1Stream(normalized, {
-      entryCount: options?.entryCount || 1000,
+      entryCount: options?.entryCount || 1500,
+      confirmCount: 1000,
+      htfCount: 600,
       granularityEntry: options?.granularityEntry || 300
     }),
     flushLevel2Stream(normalized)
@@ -500,5 +683,60 @@ export async function flushMasterStream(
     level2: l2Result,
     healthScore: Math.max(20, healthScore),
     summary
+  };
+}
+
+/**
+ * Pings the Level 2 data stream when experiencing hold-ups (2-second timeout per attempt, up to 3 times).
+ * Once a valid Level 2 signal/depth is acquired, continues immediately.
+ * If all 3 attempts take ~2s without response, switches seamlessly to the Level 1 stream.
+ */
+export async function pingLevel2StreamWithRetries(
+  asset: string,
+  options?: {
+    currentPrice?: number;
+    maxAttempts?: number;
+    timeoutPerPingMs?: number;
+    onPingUpdate?: (attempt: number, maxAttempts: number, status: string) => void;
+  }
+): Promise<{ level2: Level2StreamData; fellBackToL1: boolean; attemptsMade: number }> {
+  const maxAttempts = options?.maxAttempts || 3;
+  const timeoutMs = options?.timeoutPerPingMs || 2000;
+  const normalized = normalizeStreamAsset(asset);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    options?.onPingUpdate?.(attempt, maxAttempts, `Pinging Level 2 stream (Attempt ${attempt}/${maxAttempts} - 2s)...`);
+    
+    try {
+      const l2Promise = flushLevel2Stream(normalized, { currentPrice: options?.currentPrice });
+      const timeoutPromise = new Promise<null>((_, reject) =>
+        setTimeout(() => reject(new Error('L2_PING_TIMEOUT')), timeoutMs)
+      );
+
+      const l2Result = await Promise.race([l2Promise, timeoutPromise]);
+      if (l2Result && (l2Result.status === 'STREAMING' || l2Result.source === 'cTrader Level 2' || l2Result.bids.length > 0)) {
+        options?.onPingUpdate?.(attempt, maxAttempts, `Level 2 stream active! Signal acquired.`);
+        return {
+          level2: l2Result,
+          fellBackToL1: false,
+          attemptsMade: attempt
+        };
+      }
+    } catch (err) {
+      console.warn(`[SniperDataStreamService] L2 ping attempt ${attempt}/${maxAttempts} notice:`, err);
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise(res => setTimeout(res, 200));
+    }
+  }
+
+  // Fallback after 3 ping timeouts to Level 1 stream
+  options?.onPingUpdate?.(maxAttempts, maxAttempts, `L2 hold-up resolved: Switching seamlessly to Level 1 stream...`);
+  const synthesizedL2 = await flushLevel2Stream(normalized, { currentPrice: options?.currentPrice });
+  return {
+    level2: synthesizedL2,
+    fellBackToL1: true,
+    attemptsMade: maxAttempts
   };
 }

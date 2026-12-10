@@ -1,6 +1,5 @@
 
-import { GoogleGenAI, Modality, GenerateContentResponse } from "@google/genai";
-import { executeGeminiCall, runWithRetry, getTtsPool, TTS_MODELS, runWithModelFallback } from './retryUtils.js';
+
 
 // Audio context for playback
 let audioContext: AudioContext | null = null;
@@ -43,30 +42,19 @@ async function decodeAudioData(
 }
 
 export async function generateAndPlayAudio(text: string, onEnded: () => void): Promise<void> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
     try {
-        // Prioritize Key 3 via TTS_KEY export from retryUtils
-        const response = await executeGeminiCall<GenerateContentResponse>(async (apiKey) => {
-            const ai = new GoogleGenAI({ apiKey });
-            
-            return await runWithModelFallback(TTS_MODELS, async (modelId) => {
-                return await runWithRetry(async () => {
-                    return await ai.models.generateContent({
-                      model: modelId,
-                      contents: [{ parts: [{ text }] }],
-                      config: {
-                        responseModalities: [Modality.AUDIO],
-                        speechConfig: {
-                            voiceConfig: {
-                              prebuiltVoiceConfig: { voiceName: 'Kore' }, 
-                            },
-                        },
-                      },
-                    });
-                }, 3, 3000); 
-            });
-        }, getTtsPool);
-
-        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        const res = await fetch('/api/gemini/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (!res.ok) throw new Error('TTS failed');
+        const data = await res.json();
+        const base64Audio = data.audio;
 
         if (base64Audio) {
             const ctx = getAudioContext();

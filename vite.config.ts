@@ -10,7 +10,8 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     server: {
       host: '0.0.0.0',
-      allowedHosts: true
+      allowedHosts: true,
+      hmr: false
     },
     define: {
       'process.env.API_KEY': JSON.stringify(env.API_KEY),

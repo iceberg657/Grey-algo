@@ -1,8 +1,6 @@
-
-import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
 import type { GlobalMarketAnalysis } from '../types';
-import { runWithModelFallback, executeLaneCall, getBetaPool, MARKET_MODELS } from './retryUtils.js';
 import { GREYALPHA_IDENTITY } from './identity.js';
+import { extractAndRepairJson, extractNonThoughtText } from '../utils/jsonSanitizer.js';
 
 const STORAGE_KEY = 'greyquant_global_analysis';
 const UPDATE_INTERVAL = 3600000; // 1 hour in milliseconds
@@ -13,7 +11,7 @@ ${GREYALPHA_IDENTITY}
 **CRITICAL INSTRUCTION:** You are a chief market strategist. You MUST use the provided Google Search tool to fetch REAL-TIME data. Do NOT rely on training data.
 
 **Instructions:**
-1.  **LIVE SCAN:** Use Google Search to analyze the current price action, breaking news, and sentiment for these 4 key sectors RIGHT NOW:
+1.  **LIVE SCAN:** Analyze the current price action, breaking news, and sentiment for these 4 key sectors RIGHT NOW:
     *   **US Equities:** Focus on S&P 500 (SPX).
     *   **Forex:** Focus on the US Dollar Index (DXY) and EUR/USD.
     *   **Commodities:** Focus on Gold (XAU/USD).
@@ -37,48 +35,46 @@ Return ONLY a valid JSON object matching this structure:
 `;
 
 export async function fetchGlobalMarketAnalysis(): Promise<GlobalMarketAnalysis> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
     try {
-        // Uses MARKET_MODELS pool (gemini-3.5-flash-lite & gemini-3.1-flash-lite)
-        // Uses dedicated KEY 7 Pool
-        return await executeLaneCall<GlobalMarketAnalysis>(async (apiKey) => {
-            const ai = new GoogleGenAI({ apiKey });
-            
-            const response = await runWithModelFallback<GenerateContentResponse>(MARKET_MODELS, (modelId) => ai.models.generateContent({
-                model: modelId,
-                contents: GLOBAL_MARKET_PROMPT,
+        const res = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'gemini-3.1-flash-lite',
+                timeoutMs: 30000,
+                contents: [{ parts: [{ text: GLOBAL_MARKET_PROMPT }] }],
                 config: {
-                    tools: [{googleSearch: {}}],
-                    temperature: 0.1,
-                },
-            }));
+                    responseMimeType: 'application/json'
+                }
+            }),
+            signal: controller.signal
+        });
 
-            const responseText = response.text?.trim();
-            if (!responseText) throw new Error("Empty response from AI");
+        if (!res.ok) {
+            throw new Error(`Server global analysis failed (${res.status})`);
+        }
 
-            let jsonString = responseText;
-            const firstBrace = jsonString.indexOf('{');
-            const lastBrace = jsonString.lastIndexOf('}');
+        const data = await res.json();
+        const responseText = extractNonThoughtText(data);
+        if (!responseText) throw new Error("Empty response from AI");
 
-            if (firstBrace !== -1 && lastBrace !== -1) {
-                jsonString = jsonString.substring(firstBrace, lastBrace + 1);
-            }
+        const parsed = extractAndRepairJson(responseText);
+        
+        const analysis: GlobalMarketAnalysis = {
+            timestamp: Date.now(),
+            sectors: parsed.sectors || [],
+            globalSummary: parsed.globalSummary || 'Global sentiment stable across active trading sessions.'
+        };
 
-            const data = JSON.parse(jsonString);
-            
-            const analysis: GlobalMarketAnalysis = {
-                timestamp: Date.now(),
-                sectors: data.sectors,
-                globalSummary: data.globalSummary
-            };
-
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(analysis));
-            
-            return analysis;
-        }, getBetaPool);
-
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(analysis));
+        return analysis;
     } catch (error) {
         console.error("Failed to fetch global market analysis:", error);
         throw error;
+    } finally {
+        clearTimeout(timeoutId);
     }
 }
 

@@ -1,5 +1,14 @@
 import { GoogleGenAI } from '@google/genai';
 import { Request, Response } from 'express';
+import {
+  getOrderedKeysForLane,
+  isKeyLevelError,
+  isModelLevelError,
+  keySuffix,
+  markKeyResult,
+  MODEL_TIMEOUT_MS,
+  withTimeout,
+} from '../utils/trafficController.js';
 
 export default async function handler(req: Request, res: Response) {
   if (req.method !== 'POST') {
@@ -7,56 +16,71 @@ export default async function handler(req: Request, res: Response) {
   }
 
   const { contents, apiKey: clientApiKey } = req.body;
-  
-  const isValid = (k: any) => typeof k === 'string' && k.trim().length > 5 && k !== 'undefined' && k !== 'null';
+  const orderedKeys = getOrderedKeysForLane('antigravity', clientApiKey);
 
-  // Prioritize API_KEY_10 (as requested for the AI Analyst) and GEMINI_API_KEY_10, then fallback to client key or standard GEMINI_API_KEY
-  const apiKey = (process.env.API_KEY_10 || process.env.GEMINI_API_KEY_10)?.trim() || 
-    ((isValid(clientApiKey)) 
-      ? clientApiKey.trim() 
-      : (process.env.API_KEY_3 || process.env.GEMINI_API_KEY || process.env.API_KEY_1 || process.env.API_KEY)?.trim());
-  
-  if (!apiKey || apiKey.length < 5) {
+  if (orderedKeys.length === 0) {
     console.error('[AntigravityProxy] No valid API key found.');
     return res.status(400).json({ error: 'Gemini API key not configured or invalid.' });
   }
 
-  try {
-    console.log(`[AntigravityProxy] Executing Antigravity Agent...`);
-    const ai = new GoogleGenAI({ apiKey });
-    
-    // Format the prompt from the parts (assuming contents[0].parts[0].text is provided)
-    const prompt = contents?.[0]?.parts?.[0]?.text || "Analyze the current market setup.";
+  const prompt = contents?.[0]?.parts?.[0]?.text || 'Analyze the current market setup.';
+  let lastError: any = null;
 
-    // The Interactions API calls model 'agents/antigravity'
-    // It can take some time, but we don't have streaming via REST right now, so we wait for the final text
-    const interaction = await (ai as any).interactions.create({
-      agent: 'antigravity-preview-05-2026',
-      input: prompt,
-      environment: { type: 'remote' },
-    });
+  for (const apiKey of orderedKeys.slice(0, 3)) {
+    try {
+      console.log(`[AntigravityProxy] Executing Antigravity Agent (key: ${keySuffix(apiKey)})...`);
+      const ai = new GoogleGenAI({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
 
-    let fullOutput = "";
-    for (const step of interaction.steps) {
-      if (step.type === 'model_output') {
-        const textContent = step.content?.find((c: any) => c.type === 'text');
-        if (textContent && textContent.text) {
-          fullOutput += textContent.text;
-        }
-      }
-    }
+      const interaction = await withTimeout<any>(
+        (ai as any).interactions.create({
+          agent: 'antigravity-preview-05-2026',
+          input: prompt,
+          environment: { type: 'remote' },
+        }),
+        MODEL_TIMEOUT_MS,
+        'Antigravity Agent'
+      );
 
-    res.status(200).json({
-      candidates: [
-        {
-          content: {
-            parts: [{ text: fullOutput }]
+      let fullOutput = '';
+      for (const step of interaction.steps || []) {
+        if (step.type === 'model_output') {
+          const textContent = step.content?.find((c: any) => c.type === 'text');
+          if (textContent && textContent.text) {
+            fullOutput += textContent.text;
           }
         }
-      ]
-    });
-  } catch (error: any) {
-    console.error('[AntigravityProxy] Proxy Error:', error);
-    res.status(500).json({ error: 'Internal server error during Antigravity execution', details: error.message });
+      }
+
+      markKeyResult(apiKey);
+      return res.status(200).json({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: fullOutput }],
+            },
+          },
+        ],
+      });
+    } catch (error: any) {
+      lastError = error;
+      markKeyResult(apiKey, error);
+      if (isModelLevelError(error) || !isKeyLevelError(error)) {
+        break;
+      }
+    }
   }
+
+  console.error('[AntigravityProxy] Proxy Error:', lastError?.message || lastError);
+  res.status(500).json({
+    error: 'Internal server error during Antigravity execution',
+    details: lastError?.message || String(lastError),
+  });
 }

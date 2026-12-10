@@ -4,6 +4,7 @@ import { Settings } from 'lucide-react';
 import type { UserSettings } from '../types';
 import { CTraderConnectionManager } from './CTraderConnectionManager';
 import { useAuthContext } from './contexts/AuthContext';
+import { derivStream } from '../services/derivStreamService';
 
 interface SettingsModalProps {
     onClose: () => void;
@@ -19,16 +20,105 @@ const DEFAULT_SETTINGS: UserSettings = {
     timeLimit: 30,
     twelveDataApiKey: '',
     deepThinking: false,
-    showDashboardSignals: true,
-    playSoundOnNotification: true,
     enableCTrader: false
 };
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
     const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
     const [saved, setSaved] = useState(false);
+    const [tokenTestStatus, setTokenTestStatus] = useState<Record<string, { loading: boolean; status?: 'active' | 'error'; message?: string }>>({});
     const { user, userMetadata } = useAuthContext();
     const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.advancedStreaming === 'granted') : false;
+
+    const handleVerifyDerivToken = (tokenValue: string | undefined, key: string) => {
+        const token = tokenValue?.trim();
+        if (!token) {
+            setTokenTestStatus(prev => ({
+                ...prev,
+                [key]: { loading: false, status: 'error', message: 'Enter a token before testing.' }
+            }));
+            return;
+        }
+
+        setTokenTestStatus(prev => ({
+            ...prev,
+            [key]: { loading: true, message: 'Connecting to Deriv WebSocket...' }
+        }));
+
+        try {
+            const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
+            let isResolved = false;
+
+            const timer = setTimeout(() => {
+                if (!isResolved) {
+                    isResolved = true;
+                    try { ws.close(); } catch(e){}
+                    setTokenTestStatus(prev => ({
+                        ...prev,
+                        [key]: { loading: false, status: 'error', message: 'Verification timed out after 8s.' }
+                    }));
+                }
+            }, 8000);
+
+            ws.onopen = () => {
+                ws.send(JSON.stringify({ authorize: token }));
+            };
+
+            ws.onmessage = (event) => {
+                if (isResolved) return;
+                isResolved = true;
+                clearTimeout(timer);
+
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.error) {
+                        setTokenTestStatus(prev => ({
+                            ...prev,
+                            [key]: {
+                                loading: false,
+                                status: 'error',
+                                message: `Inactive / Expired (${data.error.code}): ${data.error.message}`
+                            }
+                        }));
+                    } else if (data.authorize) {
+                        const auth = data.authorize;
+                        const accountType = auth.is_virtual ? 'Demo' : 'Real';
+                        setTokenTestStatus(prev => ({
+                            ...prev,
+                            [key]: {
+                                loading: false,
+                                status: 'active',
+                                message: `Active: ${auth.loginid} (${accountType}) | Balance: ${auth.balance} ${auth.currency} | Scopes: [${(auth.scopes || []).join(', ')}]`
+                            }
+                        }));
+                    }
+                } catch (e: any) {
+                    setTokenTestStatus(prev => ({
+                        ...prev,
+                        [key]: { loading: false, status: 'error', message: 'Failed to parse response' }
+                    }));
+                } finally {
+                    try { ws.close(); } catch(e){}
+                }
+            };
+
+            ws.onerror = () => {
+                if (!isResolved) {
+                    isResolved = true;
+                    clearTimeout(timer);
+                    setTokenTestStatus(prev => ({
+                        ...prev,
+                        [key]: { loading: false, status: 'error', message: 'WebSocket connection failed.' }
+                    }));
+                }
+            };
+        } catch (err: any) {
+            setTokenTestStatus(prev => ({
+                ...prev,
+                [key]: { loading: false, status: 'error', message: err.message || 'WebSocket init error' }
+            }));
+        }
+    };
 
     useEffect(() => {
         const stored = localStorage.getItem('greyquant_user_settings');
@@ -76,6 +166,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
         }
         
         localStorage.setItem('greyquant_user_settings', JSON.stringify(finalSettings));
+        
+        if (finalSettings.derivApiToken) {
+            derivStream.setToken(finalSettings.derivApiToken);
+        }
         
         const newLang = finalSettings.language || 'English';
         if (oldLang !== newLang) {
@@ -369,9 +463,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                                     <p className="text-[10px] text-blue-400 mt-1">Leave empty to auto-load your Vercel/backend key. Set here to override locally.</p>
                                 </div>
                                 <div>
-                                    <label className="block text-xs font-medium text-gray-600 dark:text-blue-200/80 mb-1 flex justify-between">
+                                    <label className="block text-xs font-medium text-gray-600 dark:text-blue-200/80 mb-1 flex justify-between items-center">
                                         <span>Deriv API Token (Sniper Live Trade)</span>
-                                        <span className="text-[9px] font-semibold text-emerald-500 dark:text-emerald-400 uppercase">Auto-Loaded from Vercel</span>
+                                        <div className="flex items-center gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleVerifyDerivToken(settings.derivApiToken, 'sniper')}
+                                                disabled={tokenTestStatus['sniper']?.loading}
+                                                className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/30 transition-colors"
+                                            >
+                                                {tokenTestStatus['sniper']?.loading ? 'Checking...' : 'Check Token'}
+                                            </button>
+                                            <span className="text-[9px] font-semibold text-emerald-500 dark:text-emerald-400 uppercase">Auto-Loaded from Vercel</span>
+                                        </div>
                                     </label>
                                     <input
                                         type="password"
@@ -380,21 +484,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                                         className="w-full px-3 py-1.5 bg-white/50 dark:bg-slate-800/50 backdrop-blur-sm border border-gray-300 dark:border-blue-500/30 rounded focus:ring-1 focus:ring-blue-500 outline-none text-gray-900 dark:text-white text-sm"
                                         placeholder="Optional: Auto-reads from DERIV_API_TOKEN"
                                     />
+                                    {tokenTestStatus['sniper'] && (
+                                        <div className={`mt-1 text-[11px] font-mono p-1.5 rounded ${
+                                            tokenTestStatus['sniper'].status === 'active' 
+                                                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20' 
+                                                : tokenTestStatus['sniper'].status === 'error'
+                                                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20'
+                                                : 'bg-blue-500/10 text-blue-500'
+                                        }`}>
+                                            {tokenTestStatus['sniper'].message}
+                                        </div>
+                                    )}
                                     <p className="text-[10px] text-blue-400 mt-1">Used for fetching live Forex/Gold prices in Sniper Live Trade.</p>
-                                </div>
-                                <div>
-                                    <label className="block text-xs font-medium text-gray-600 dark:text-blue-200/80 mb-1 flex justify-between">
-                                        <span>Deriv API Token (Trade Notification)</span>
-                                        <span className="text-[9px] font-semibold text-emerald-500 dark:text-emerald-400 uppercase">Auto-Loaded from Vercel</span>
-                                    </label>
-                                    <input
-                                        type="password"
-                                        value={settings.tradeNotificationDerivToken || ''}
-                                        onChange={(e) => handleChange('tradeNotificationDerivToken', e.target.value)}
-                                        className="w-full px-3 py-1.5 bg-white/50 dark:bg-slate-800/50 backdrop-blur-sm border border-gray-300 dark:border-blue-500/30 rounded focus:ring-1 focus:ring-blue-500 outline-none text-gray-900 dark:text-white text-sm"
-                                        placeholder="Optional: Auto-reads from TRADE_NOTIFICATION_DERIV_TOKEN"
-                                    />
-                                    <p className="text-[10px] text-blue-400 mt-1">Required for fetching price history in Trade Notification Page.</p>
                                 </div>
                                 <div>
                                     <label className="block text-xs font-medium text-gray-600 dark:text-blue-200/80 mb-1 flex justify-between">
@@ -443,52 +544,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                             </div>
                         </div>
 
-                        {/* Notification Settings */}
-                        <div className="bg-emerald-50/50 dark:bg-emerald-900/10 backdrop-blur-sm p-4 rounded-xl border border-emerald-200 dark:border-emerald-500/20">
-                            <h4 className="text-xs font-bold text-emerald-500 uppercase tracking-wider mb-3 flex items-center gap-2">
-                                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.07 6.07 0 00-1-3.5M9 17v1a3 3 0 006 0v-1m-6 0H9m1.405-1.405A2.032 2.032 0 0110 14.158V11a6.07 6.07 0 00-1-3.5m-1 1a3 3 0 100 6M4 17h5" />
-                                </svg>
-                                Notification Alerts
-                            </h4>
-                            <div className="space-y-4">
-                                <div className="flex items-center justify-between p-3 bg-white/50 dark:bg-slate-800/50 rounded-lg border border-gray-200 dark:border-emerald-500/20">
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-700 dark:text-emerald-400">Live Dashboard Signals</label>
-                                        <p className="text-[10px] text-gray-500 dark:text-slate-400">Display active signals and high-probability SMC setups on your dashboard.</p>
-                                    </div>
-                                    <button 
-                                        type="button"
-                                        onClick={async () => {
-                                            const nextVal = settings.showDashboardSignals === false;
-                                            setSettings(prev => ({ ...prev, showDashboardSignals: nextVal }));
-                                            if (nextVal && 'Notification' in window && Notification.permission !== 'granted') {
-                                                await Notification.requestPermission();
-                                            }
-                                        }}
-                                        className={`w-10 h-5 rounded-full relative transition-colors ${settings.showDashboardSignals !== false ? 'bg-emerald-500' : 'bg-gray-300 dark:bg-slate-700'}`}
-                                    >
-                                        <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${settings.showDashboardSignals !== false ? 'left-6' : 'left-1'}`}></div>
-                                    </button>
-                                </div>
-
-                                <div className="flex items-center justify-between p-3 bg-white/50 dark:bg-slate-800/50 rounded-lg border border-gray-200 dark:border-emerald-500/20">
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-700 dark:text-emerald-400">Chime Audio Alerts</label>
-                                        <p className="text-[10px] text-gray-500 dark:text-slate-400">Play a double-tone institutional chime when a live trading signal is identified.</p>
-                                    </div>
-                                    <button 
-                                        type="button"
-                                        onClick={() => setSettings(prev => ({ ...prev, playSoundOnNotification: prev.playSoundOnNotification === false }))}
-                                        className={`w-10 h-5 rounded-full relative transition-colors ${settings.playSoundOnNotification !== false ? 'bg-emerald-500' : 'bg-gray-300 dark:bg-slate-700'}`}
-                                    >
-                                        <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${settings.playSoundOnNotification !== false ? 'left-6' : 'left-1'}`}></div>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-
-                                                {/* cTrader Integration Toggle */}
+                        {/* cTrader Integration Toggle */}
                         <div className="bg-slate-50 dark:bg-slate-800/50 p-4 rounded-xl border border-slate-200 dark:border-slate-700/50 mb-4">
                             <div className="flex items-center justify-between">
                                 <div className="flex items-center gap-3">

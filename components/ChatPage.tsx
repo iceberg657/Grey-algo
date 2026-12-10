@@ -19,9 +19,9 @@ import {
     Check
 } from 'lucide-react';
 import type { ChatMessage, ImagePart } from '../types';
-import { getChatInstance, sendMessageStreamWithRetry, getCurrentModelName, setCurrentModelName } from '../services/chatService';
 import { buildLiveMarketContextForChat } from '../services/chatMarketEngine';
 import { ThemeToggleButton } from './ThemeToggleButton';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { OraclePage } from './OraclePage';
 import { generateAndPlayAudio, stopAudio } from '../services/ttsService';
 import { NeuralBackground } from './NeuralBackground';
@@ -30,6 +30,9 @@ import { doc, setDoc } from 'firebase/firestore';
 import type { UserMetadata, UserSettings } from '../types';
 
 import { CHAT_MODELS, CHAT_MODEL_CONFIGS, findChatModelConfig } from '../services/retryUtils';
+import { getChatInstance, sendMessageStreamWithRetry } from '../services/chatService';
+import { derivStream, DerivConnectionStatus } from '../services/derivStreamService';
+import { biquoteSignalR, BiQuoteConnectionState } from '../services/biquoteSignalRManager';
 
 const fileToImagePart = (file: File): Promise<ImagePart> =>
     new Promise((resolve, reject) => {
@@ -241,7 +244,10 @@ const ChatBubble: React.FC<{
                                 
                                 let badgeClass = "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20";
                                 let dotClass = "bg-emerald-500";
-                                if (found.isRed) {
+                                if (found.isPurple) {
+                                    badgeClass = "bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20";
+                                    dotClass = "bg-purple-500";
+                                } else if (found.isRed) {
                                     badgeClass = "bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/30";
                                     dotClass = "bg-red-500 animate-pulse";
                                 } else if (found.isBlue) {
@@ -358,22 +364,13 @@ interface ChatPageProps {
 }
 
 const OracleLogo: React.FC = () => (
-    <motion.div 
-        initial={{ scale: 0.8, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={{ duration: 1, ease: "easeOut" }}
-        className="relative w-24 h-24 mb-6 flex items-center justify-center"
-    >
-        <div className="absolute inset-0 bg-emerald-500/20 dark:bg-emerald-500/10 blur-3xl animate-pulse" />
-        <div className="relative z-10 w-20 h-20 rounded-3xl flex items-center justify-center bg-white/10 dark:bg-slate-800/20 border border-white/20 dark:border-slate-700/30 shadow-2xl backdrop-blur-xl rotate-12 group hover:rotate-0 transition-transform duration-500">
-             <motion.div
-                animate={{ scale: [1, 1.1, 1] }}
-                transition={{ duration: 3, repeat: Infinity }}
-             >
-                <Eye size={40} strokeWidth={1} className="text-emerald-500" />
-             </motion.div>
+    <div className="relative w-20 h-20 mb-6 flex items-center justify-center select-none">
+        {/* Soft, stable ambient ring */}
+        <div className="absolute inset-0 bg-emerald-500/15 rounded-3xl" />
+        <div className="relative z-10 w-20 h-20 rounded-3xl flex items-center justify-center bg-white dark:bg-slate-900 border border-emerald-500/30 shadow-lg transition-transform duration-300 hover:scale-105">
+            <Eye size={36} strokeWidth={1.5} className="text-emerald-500" />
         </div>
-    </motion.div>
+    </div>
 );
 
 const SUGGESTED_PROMPTS = [
@@ -400,9 +397,9 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
     const [currentModelName, setCurrentModelName] = useState<string>(() => {
         if (typeof window !== 'undefined') {
             const saved = localStorage.getItem('greyquant_chat_selected_model');
-            if (saved && CHAT_MODELS.includes(saved)) return saved;
+            if (saved && (CHAT_MODELS.includes(saved) || saved === 'auto-select')) return saved;
         }
-        return CHAT_MODELS[0] || 'gemini-3.8-flash';
+        return 'auto-select';
     });
     const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
     const modelDropdownRef = useRef<HTMLDivElement>(null);
@@ -410,6 +407,31 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
     const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const [userSettings, setUserSettings] = useState<UserSettings | undefined>(undefined);
     const [showOracle, setShowOracle] = useState(false);
+    const [hasCTraderL2, setHasCTraderL2] = useState<boolean>(() => {
+        if (typeof window !== 'undefined') {
+            const token = localStorage.getItem('ctrader_access_token');
+            const accountId = localStorage.getItem('ctrader_account_id');
+            return !!(token && accountId);
+        }
+        return false;
+    });
+
+
+
+    const [derivStatus, setDerivStatus] = useState<DerivConnectionStatus>(() => derivStream.getStatus());
+    const [biquoteState, setBiquoteState] = useState<BiQuoteConnectionState>(() => biquoteSignalR.getState());
+    const initialInputHandledRef = useRef<string | null>(null);
+
+    useEffect(() => {
+        derivStream.startStream();
+        void biquoteSignalR.ensureConnected();
+        const unsubscribeDeriv = derivStream.onStatusChange(s => setDerivStatus(s));
+        const unsubscribeBq = biquoteSignalR.onStateChange(s => setBiquoteState(s));
+        return () => {
+            unsubscribeDeriv();
+            unsubscribeBq();
+        };
+    }, []);
 
     useEffect(() => {
         const stored = localStorage.getItem('greyquant_user_settings');
@@ -444,7 +466,6 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
     useEffect(() => {
         const init = async () => {
             await getChatInstance(currentModelName); 
-            setCurrentModelName(getCurrentModelName() || currentModelName);
         };
         init();
         return () => {
@@ -604,26 +625,34 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
 
             messageParts.push({ text: text + extraContext });
 
-            const result = await sendMessageStreamWithRetry(messageParts, startCountdown, currentModelName);
+            const preferredModel = currentModelName;
+            const result = await sendMessageStreamWithRetry(messageParts, startCountdown, preferredModel);
             setRetrySeconds(0); 
             if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
 
             let responseText = '';
             const streamMessageId = `model-stream-${Date.now()}`;
-            const activeModel = getCurrentModelName() || currentModelName || 'gemini-3.8-flash';
-            setMessages(prev => [...prev, { id: streamMessageId, role: 'model', text: '', model: activeModel }]);
+            let executingModel = preferredModel === 'auto-select' ? 'gemini-2.5-flash' : preferredModel;
+            setMessages(prev => [...prev, { id: streamMessageId, role: 'model', text: '', model: executingModel }]);
 
             try {
                 for await (const chunk of result) {
                     if (chunk && typeof chunk.text === 'string') {
                         responseText += chunk.text;
-                        const currentModel = chunk.model || getCurrentModelName() || activeModel;
-                        setCurrentModelName(currentModel); // Update global UI model state
+                        if (chunk.model) {
+                            executingModel = chunk.model;
+                            if (currentModelName !== 'auto-select' && executingModel !== currentModelName) {
+                                setCurrentModelName('auto-select');
+                                if (typeof window !== 'undefined') {
+                                    localStorage.setItem('greyquant_chat_selected_model', 'auto-select');
+                                }
+                            }
+                        }
                         setMessages(prev => {
                             const newMessages = [...prev];
                             const msgIndex = newMessages.findIndex(m => m.id === streamMessageId);
                             if (msgIndex !== -1) {
-                                 newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: currentModel };
+                                 newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: executingModel };
                             }
                             return newMessages;
                         });
@@ -637,7 +666,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                         const newMessages = [...prev];
                         const msgIndex = newMessages.findIndex(m => m.id === streamMessageId);
                         if (msgIndex !== -1) {
-                             newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: getCurrentModelName() || activeModel };
+                             newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: executingModel };
                         }
                         return newMessages;
                     });
@@ -647,15 +676,15 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
             }
 
             // Append explicit model tag at the end of response text
-            const finalModel = getCurrentModelName() || activeModel;
-            const modelLabel = findChatModelConfig(finalModel).label;
-            if (responseText.trim().length > 0 && !responseText.includes('*⚡ Executed via Model:')) {
-                responseText += `\n\n---\n*⚡ Executed via Model: ${modelLabel}*`;
+            const executedConfig = findChatModelConfig(executingModel);
+            const modelLabel = executedConfig.label;
+            if (responseText.trim().length > 0 && !responseText.includes('*⚡ Executed via')) {
+                responseText += `\n\n---\n*⚡ Executed via: ${modelLabel}*`;
                 setMessages(prev => {
                     const newMessages = [...prev];
                     const msgIndex = newMessages.findIndex(m => m.id === streamMessageId);
                     if (msgIndex !== -1) {
-                        newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: finalModel };
+                        newMessages[msgIndex] = { ...newMessages[msgIndex], text: responseText, model: executingModel };
                     }
                     return newMessages;
                 });
@@ -668,7 +697,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                     role: 'model',
                     text: responseText,
                     timestamp: Date.now(),
-                    model: finalModel
+                    model: executingModel
                 };
                 const path = `users/${userMetadata.uid}/chat_messages/${streamMessageId}`;
                 try {
@@ -730,9 +759,10 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
     };
 
     useEffect(() => {
-        if (initialInput) {
-            executeSendMessage(initialInput, [], []);
+        if (initialInput && initialInputHandledRef.current !== initialInput) {
+            initialInputHandledRef.current = initialInput;
             if (onClearInitialInput) onClearInitialInput();
+            executeSendMessage(initialInput, [], []);
         }
     }, [initialInput, executeSendMessage, onClearInitialInput]);
     
@@ -771,8 +801,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                 )}
             </AnimatePresence>
 
-            <header className="flex-shrink-0 bg-white/40 dark:bg-slate-950/40 backdrop-blur-xl border-b border-white/10 dark:border-slate-900/50 z-10">
-                <div className="w-full max-w-5xl mx-auto px-4 py-3 flex justify-between items-center h-16">
+            <header className="flex-shrink-0 bg-white/40 dark:bg-slate-950/40 backdrop-blur-xl border-b border-white/10 dark:border-slate-900/50 z-50">
+                <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 lg:px-8 py-2 sm:py-3 flex justify-between items-center h-14 sm:h-16">
                     <button onClick={onBack} className="group flex items-center text-sm font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white transition-all">
                         <div className="p-2 mr-2 rounded-xl border border-transparent group-hover:border-slate-200 dark:group-hover:border-slate-800 group-hover:bg-white dark:group-hover:bg-slate-900/50 transition-all">
                             <ArrowLeft size={18} />
@@ -781,101 +811,59 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                     </button>
                     
                     <div className="relative" ref={modelDropdownRef}>
-                        {(() => {
-                            const activeConfig = findChatModelConfig(currentModelName);
-                            
-                            let badgeClass = 'bg-emerald-500/10 dark:bg-emerald-950/40 border-emerald-500/30 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20';
-                            let dotClass = 'bg-emerald-500 shadow-emerald-500/50';
-                            let textClass = 'text-emerald-700 dark:text-emerald-300';
-
-                            if (activeConfig.isRed) {
-                                badgeClass = 'bg-red-500/10 dark:bg-red-950/40 border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/20';
-                                dotClass = 'bg-red-500 shadow-red-500/50';
-                                textClass = 'text-red-700 dark:text-red-300';
-                            } else if (activeConfig.isBlue) {
-                                badgeClass = 'bg-sky-500/10 dark:bg-sky-950/40 border-sky-500/30 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20';
-                                dotClass = 'bg-sky-500 shadow-sky-500/50';
-                                textClass = 'text-sky-700 dark:text-sky-300';
-                            }
-                            
-                            return (
-                                <button
-                                    type="button"
-                                    onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
-                                    className={`flex items-center gap-2 px-3 py-1.5 rounded-2xl border transition-all backdrop-blur-md shadow-xs cursor-pointer select-none ${badgeClass}`}
-                                    title={`Active Model: ${activeConfig.label} (${activeConfig.sublabel}) — Click to change model`}
-                                >
-                                    <span className={`w-2 h-2 rounded-full animate-pulse shadow-xs ${dotClass}`} />
-                                    <div className="flex items-center gap-1.5">
-                                        <span className={`text-[12px] font-bold tracking-tight uppercase font-mono ${textClass}`}>
-                                            {activeConfig.label}
-                                        </span>
-                                    </div>
-                                    <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-200 ${isModelDropdownOpen ? 'rotate-180' : ''}`} />
-                                </button>
-                            );
-                        })()}
-
+                        <button 
+                            onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
+                            className="flex items-center gap-2 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-xl hover:border-emerald-500/50 transition-all text-xs font-medium text-slate-800 dark:text-slate-200 shadow-xs"
+                        >
+                            <span className={`w-2 h-2 rounded-full ${
+                                findChatModelConfig(currentModelName)?.isPurple ? 'bg-purple-500 shadow-xs shadow-purple-500/50' :
+                                findChatModelConfig(currentModelName)?.isBlue ? 'bg-sky-400 shadow-xs shadow-sky-400/50' :
+                                'bg-emerald-500 shadow-xs shadow-emerald-500/50'
+                            }`} />
+                            <span className="font-semibold">{findChatModelConfig(currentModelName)?.label || 'Auto Select'}</span>
+                            <ChevronDown size={14} className={`transition-transform text-slate-400 ${isModelDropdownOpen ? 'rotate-180' : ''}`} />
+                        </button>
                         <AnimatePresence>
                             {isModelDropdownOpen && (
                                 <motion.div
-                                    initial={{ opacity: 0, y: 6, scale: 0.96 }}
+                                    initial={{ opacity: 0, y: 8, scale: 0.98 }}
                                     animate={{ opacity: 1, y: 0, scale: 1 }}
-                                    exit={{ opacity: 0, y: 6, scale: 0.96 }}
-                                    transition={{ duration: 0.15, ease: 'easeOut' }}
-                                    className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-64 bg-white/95 dark:bg-slate-900/95 backdrop-blur-2xl border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-1.5 z-50 divide-y divide-slate-100 dark:divide-slate-800/60"
+                                    exit={{ opacity: 0, y: 8, scale: 0.98 }}
+                                    transition={{ duration: 0.15 }}
+                                    className="absolute top-full mt-2 left-0 w-60 bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 rounded-2xl shadow-2xl z-50 overflow-hidden py-1.5 backdrop-blur-xl"
                                 >
-                                    <div className="px-2.5 py-1">
-                                        <span className="text-[9px] font-mono font-bold tracking-wider text-slate-400 dark:text-slate-500 uppercase">
-                                            Select Chat Intelligence Model
-                                        </span>
+                                    <div className="px-3.5 py-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-400 dark:text-slate-500 border-b border-slate-100 dark:border-white/5">
+                                        Select Intelligence Model
                                     </div>
-                                    <div className="pt-1 space-y-1">
-                                        {CHAT_MODEL_CONFIGS.map((cfg) => {
-                                            const isSelected = currentModelName === cfg.id;
-                                            let btnClasses = 'hover:bg-emerald-500/5 dark:hover:bg-emerald-950/20 text-slate-700 dark:text-slate-300 border border-transparent hover:border-emerald-500/20';
-                                            let selectedClasses = 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-bold';
-                                            let dotClass = 'bg-emerald-500';
-                                            let textClass = '';
-                                            let checkClass = 'text-emerald-500';
-
-                                            if (cfg.isRed) {
-                                                btnClasses = 'hover:bg-red-500/5 dark:hover:bg-red-950/20 text-slate-700 dark:text-slate-300 border border-transparent hover:border-red-500/20';
-                                                selectedClasses = 'bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 font-bold';
-                                                dotClass = 'bg-red-500';
-                                                textClass = 'text-red-600 dark:text-red-400';
-                                                checkClass = 'text-red-500';
-                                            } else if (cfg.isBlue) {
-                                                btnClasses = 'hover:bg-sky-500/5 dark:hover:bg-sky-950/20 text-slate-700 dark:text-slate-300 border border-transparent hover:border-sky-500/20';
-                                                selectedClasses = 'bg-sky-500/10 border border-sky-500/30 text-sky-600 dark:text-sky-400 font-bold';
-                                                dotClass = 'bg-sky-500';
-                                                textClass = 'text-sky-600 dark:text-sky-400';
-                                                checkClass = 'text-sky-500';
-                                            }
-
+                                    <div className="max-h-72 overflow-y-auto py-1">
+                                        {CHAT_MODEL_CONFIGS.map(config => {
+                                            const isSelected = currentModelName === config.id;
                                             return (
                                                 <button
-                                                    key={cfg.id}
-                                                    type="button"
-                                                    onClick={() => handleSelectModel(cfg.id)}
-                                                    className={`w-full flex items-center justify-between p-2 rounded-xl text-left transition-all cursor-pointer ${
-                                                        isSelected ? selectedClasses : btnClasses
+                                                    key={config.id}
+                                                    onClick={() => handleSelectModel(config.id)}
+                                                    className={`w-full px-3.5 py-2.5 text-left text-xs font-medium transition-colors flex items-center justify-between ${
+                                                        isSelected 
+                                                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold' 
+                                                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                                                     }`}
                                                 >
-                                                    <div className="flex items-center gap-2">
-                                                        <div className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
-                                                        <div>
-                                                            <div className="flex items-center gap-1">
-                                                                <span className={`text-[11px] font-bold font-mono ${isSelected ? '' : textClass}`}>
-                                                                    {cfg.label}
-                                                                </span>
-                                                            </div>
-                                                            <span className="text-[9px] text-slate-400 font-mono block">
-                                                                {cfg.sublabel}
-                                                            </span>
+                                                    <div className="flex items-center gap-2.5 min-w-0">
+                                                        <span className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                                                            config.isPurple ? 'bg-purple-500' :
+                                                            config.isBlue ? 'bg-sky-400' :
+                                                            'bg-emerald-500'
+                                                        }`} />
+                                                        <div className="flex flex-col truncate">
+                                                            <span className="truncate">{config.label}</span>
+                                                            {config.sublabel && (
+                                                                <span className="text-[10px] text-slate-400 dark:text-slate-500 font-normal truncate">{config.sublabel}</span>
+                                                            )}
                                                         </div>
                                                     </div>
-                                                    {isSelected && <Check className={`w-3.5 h-3.5 ${checkClass}`} />}
+                                                    {isSelected && (
+                                                        <Check size={14} className="text-emerald-500 flex-shrink-0 ml-2" />
+                                                    )}
                                                 </button>
                                             );
                                         })}
@@ -886,9 +874,31 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                     </div>
 
                     <div className="flex items-center gap-1 sm:gap-3">
+                        {/* Live BiQuote Primary / Deriv Fallback Stream Connection Status Indicator */}
+                        <div 
+                            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider border bg-white/60 dark:bg-slate-900/60 border-slate-200/80 dark:border-white/10 shadow-xs"
+                            title={
+                                biquoteState === 'CONNECTED'
+                                    ? 'BiQuote Primary Market Stream Connected'
+                                    : derivStatus === 'STREAMING'
+                                        ? 'Deriv Backup Market Stream Active'
+                                        : 'Connecting to BiQuote Market Stream...'
+                            }
+                        >
+                            <span className={`w-2 h-2 rounded-full ${
+                                biquoteState === 'CONNECTED' || derivStatus === 'STREAMING'
+                                    ? 'bg-emerald-500 animate-pulse shadow-emerald-500/50' 
+                                    : 'bg-amber-500 animate-pulse shadow-amber-500/50'
+                            }`} />
+                            <span className={(biquoteState === 'CONNECTED' || derivStatus === 'STREAMING') ? 'text-emerald-600 dark:text-emerald-400 font-black' : 'text-amber-600 dark:text-amber-400 font-bold'}>
+                                {biquoteState === 'CONNECTED' ? 'BiQuote Live' : (derivStatus === 'STREAMING' ? 'Deriv Backup' : 'Connecting...')}
+                            </span>
+                        </div>
+
                         <button onClick={() => setShowOracle(true)} className="p-2 text-slate-400 hover:text-emerald-500 hover:bg-white dark:hover:bg-white/5 rounded-xl transition-all" title="System Insight">
                              <Terminal size={20} />
                         </button>
+                        <FullscreenToggleButton />
                         <ThemeToggleButton />
                         <button onClick={onLogout} className="p-2 text-slate-400 hover:text-red-500 hover:bg-white dark:hover:bg-white/5 rounded-xl transition-all" aria-label="Disconnect">
                             <LogOut size={20} />
@@ -898,7 +908,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
             </header>
 
             <main ref={chatContainerRef} className="flex-grow overflow-y-auto scrollbar-hide relative z-0">
-                <div className="w-full max-w-5xl mx-auto px-4 pt-10 pb-32">
+                <div className="w-full max-w-5xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-28 sm:pb-32">
                     {messages.length === 0 && !isLoading ? (
                         <div className="flex flex-col items-center justify-center text-center py-20">
                             <OracleLogo />
@@ -984,8 +994,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                 </div>
             </main>
 
-            <footer className="absolute bottom-6 inset-x-0 z-20 pointer-events-none">
-                <div className="w-full max-w-3xl mx-auto px-4 flex flex-col items-center gap-4">
+            <footer className="fixed md:absolute bottom-16 md:bottom-4 inset-x-0 z-20 pointer-events-none pb-safe">
+                <div className="w-full max-w-5xl mx-auto px-3 sm:px-6 lg:px-8 flex flex-col items-center gap-3 sm:gap-4">
                     <AnimatePresence>
                         {imagePreviews.length > 0 && (
                             <motion.div 
@@ -1014,6 +1024,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
                             </motion.div>
                         )}
                     </AnimatePresence>
+
 
                     <div className="w-full pointer-events-auto relative group">
                         <form 

@@ -13,3 +13,4 @@ temp.txt
 replace.js
 bun.lock
 package-lock.json
+.vercel

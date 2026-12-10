@@ -674,60 +674,57 @@ JSON Schema:
 
       let rawData;
       const fetchWithModel = async (modelName: string) => {
-        const response = await fetch('/api/gemini/analyze', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: modelName,
-            contents: [{
-              role: 'user',
-              parts: [{ text: promptText }]
-            }],
-            config: {
-              responseMimeType: 'application/json',
-              temperature: 0.1
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 36000);
+        try {
+          const response = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
             },
-            apiKey: clientApiKey
-          })
-        });
-        if (!response.ok) {
-          throw new Error(`Proxy response error: ${response.status}`);
+            body: JSON.stringify({
+              model: modelName,
+              singleModel: true,
+              timeoutMs: 30000,
+              contents: [{
+                role: 'user',
+                parts: [{ text: promptText }]
+              }],
+              config: {
+                responseMimeType: 'application/json',
+              },
+              apiKey: clientApiKey
+            }),
+            signal: controller.signal
+          });
+          if (!response.ok) {
+            throw new Error(`Proxy response error: ${response.status}`);
+          }
+          return response.json();
+        } finally {
+          clearTimeout(timeoutId);
         }
-        return response.json();
       };
 
       try {
-        rawData = await fetchWithModel('gemini-3.5-flash-lite'); // fast & accurate primary
+        rawData = await fetchWithModel('gemini-3.1-flash-lite'); // fast & accurate primary
       } catch (primaryErr) {
-        console.warn('Primary L2 analyst model failed, falling back to gemini-3.1-flash-lite:', primaryErr);
+        console.warn('Primary L2 analyst model failed, falling back to gemini-2.5-flash-lite:', primaryErr);
         try {
-            rawData = await fetchWithModel('gemini-3.1-flash-lite');
+            rawData = await fetchWithModel('gemini-2.5-flash-lite');
         } catch (secondaryErr) {
             console.warn('Secondary L2 analyst model failed, falling back to gemini-3.6-flash:', secondaryErr);
             rawData = await fetchWithModel('gemini-3.6-flash');
         }
       }
 
-      const textResponse = rawData?.candidates?.[0]?.content?.parts?.[0]?.text;
+      const { extractAndRepairJson, extractNonThoughtText } = await import('../utils/jsonSanitizer.js');
+      const textResponse = extractNonThoughtText(rawData);
       if (!textResponse) {
         throw new Error('Empty model response');
       }
 
-      // Robust cleaning of any markdown formatting (e.g. ```json ... ```)
-      let cleanText = textResponse.trim();
-      if (cleanText.startsWith('```json')) {
-        cleanText = cleanText.substring(7);
-      } else if (cleanText.startsWith('```')) {
-        cleanText = cleanText.substring(3);
-      }
-      if (cleanText.endsWith('```')) {
-        cleanText = cleanText.substring(0, cleanText.length - 3);
-      }
-      cleanText = cleanText.trim();
-
-      const parsed = JSON.parse(cleanText);
+      const parsed = extractAndRepairJson(textResponse);
       
       const key = `${selectedAsset}_${premiumStyle}`;
       const newChecks = Array.isArray(parsed.checklist) && parsed.checklist.length === 4 

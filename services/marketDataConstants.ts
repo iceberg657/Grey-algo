@@ -86,7 +86,22 @@ export const ACCURATE_MARKET_FALLBACKS: Record<string, Omit<MarketDataItem, 'sym
  */
 export function normalizeSymbolKey(sym: string): string {
     if (!sym) return '';
-    return sym.toUpperCase().replace('/', '').replace('-', '').replace(' ', '').replace('FRX', '').replace('CRY', '');
+    return sym.toUpperCase().replace(/[\/\s_-]/g, '').replace('FRX', '').replace('CRY', '');
+}
+
+/**
+ * Flexible fallback price resolver for any symbol variation (with/without slashes, spaces)
+ */
+export function getMarketFallbackPrice(symbol: string): number | undefined {
+    if (!symbol) return undefined;
+    if (ACCURATE_MARKET_FALLBACKS[symbol]) return ACCURATE_MARKET_FALLBACKS[symbol].price;
+    const target = normalizeSymbolKey(symbol);
+    for (const [k, v] of Object.entries(ACCURATE_MARKET_FALLBACKS)) {
+        if (normalizeSymbolKey(k) === target) {
+            return v.price;
+        }
+    }
+    return undefined;
 }
 
 /**

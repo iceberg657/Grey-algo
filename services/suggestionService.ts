@@ -1,8 +1,6 @@
-import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
-
-import { executeLaneCall, getSuggestionPool, runWithModelFallback, SUGGESTION_MODELS } from './retryUtils.js';
 import type { MomentumAsset } from '../types';
 import { GREYALPHA_IDENTITY } from './identity.js';
+import { extractAndRepairJson, extractNonThoughtText } from '../utils/jsonSanitizer.js';
 
 const CACHE_KEY = 'greyquant_asset_suggestions_v3';
 const CACHE_DURATION = 60 * 60 * 1000; // 1-hour refresh cycle
@@ -15,65 +13,101 @@ const ALLOWED_ASSETS = `
 5. CRYPTO: BTCUSD, ETHUSD
 `;
 
+const FALLBACK_SUGGESTIONS: { bullish: MomentumAsset[]; bearish: MomentumAsset[] } = {
+    bullish: [
+        { symbol: "EURUSD", momentum: "Bullish", reason: "Institutional demand mitigation and buy-side volume continuation.", trend1Hr: "Bullish", trend4Hr: "Bullish" },
+        { symbol: "NAS100", momentum: "Bullish", reason: "Expansion above swing high with structural bull market shift.", trend1Hr: "Bullish", trend4Hr: "Bullish" },
+        { symbol: "BTCUSD", momentum: "Bullish", reason: "Accumulation pattern after Asian session low liquidity sweep.", trend1Hr: "Bullish", trend4Hr: "Bullish" },
+        { symbol: "GBPUSD", momentum: "Bullish", reason: "High-volume buying pressure and breaker block retest.", trend1Hr: "Bullish", trend4Hr: "Bullish" }
+    ],
+    bearish: [
+        { symbol: "USDJPY", momentum: "Bearish", reason: "Rejection at key HTF supply zone with bearish displacement.", trend1Hr: "Bearish", trend4Hr: "Bearish" },
+        { symbol: "USDCHF", momentum: "Bearish", reason: "Persistent selling volume confirming downward market structure.", trend1Hr: "Bearish", trend4Hr: "Bearish" },
+        { symbol: "FTSE 100", momentum: "Bearish", reason: "Distribution pattern below prior day liquidity pool.", trend1Hr: "Bearish", trend4Hr: "Bearish" },
+        { symbol: "EURGBP", momentum: "Bearish", reason: "Bearish divergence on 1-hour and 4-hour order flow.", trend1Hr: "Bearish", trend4Hr: "Bearish" }
+    ]
+};
+
+function getApiOrigin(): string {
+    if (typeof window !== 'undefined') return '';
+    const port = process.env.PORT || 3000;
+    return `http://127.0.0.1:${port}`;
+}
+
 export async function fetchAssetSuggestions(): Promise<{ bullish: MomentumAsset[], bearish: MomentumAsset[] }> {
-    return await executeLaneCall<{ bullish: MomentumAsset[], bearish: MomentumAsset[] }>(async (apiKey) => {
-        const ai = new GoogleGenAI({ apiKey });
-        
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
+    try {
         const prompt = `
-        ${GREYALPHA_IDENTITY}
+    ${GREYALPHA_IDENTITY}
 
-        **TASK:** You are a specialized Market Scanner. Identify the top 4 bullish and top 4 bearish currency pairs from the allowed list that are being most actively traded at the start of the current trading day.
+    **TASK:** You are a specialized Market Scanner. Identify the top 4 bullish and top 4 bearish currency pairs from the allowed list that are being most actively traded at the start of the current trading day.
 
-        **ALLOWED ASSET POOL:**
-        ${ALLOWED_ASSETS}
+    **ALLOWED ASSET POOL:**
+    ${ALLOWED_ASSETS}
 
-        **CRITERIA:**
-        - Use Google Search to analyze the most recent price action and volume (last 1-4 hours).
-        - Focus on assets with the highest trading volume and activity at the start of the day.
-        - **BULLISH:** Identify pairs showing strong upward momentum or high-volume buying pressure.
-        - **BEARISH:** Identify pairs showing strong downward momentum or high-volume selling pressure.
-        - Provide a concise, one-sentence reason for each selection.
-        - Analyze and determine the trend specifically on the 1-hour (trend1Hr) and 4-hour (trend4Hr) timeframes.
+    **CRITERIA:**
+    - Analyze the most recent price action and volume (last 1-4 hours).
+    - Focus on assets with the highest trading volume and activity at the start of the day.
+    - **BULLISH:** Identify pairs showing strong upward momentum or high-volume buying pressure.
+    - **BEARISH:** Identify pairs showing strong downward momentum or high-volume selling pressure.
+    - Provide a concise, one-sentence reason for each selection.
+    - Analyze and determine the trend specifically on the 1-hour (trend1Hr) and 4-hour (trend4Hr) timeframes.
 
-        **JSON OUTPUT FORMAT:**
-        {
-          "bullish": [
-            { "symbol": "string", "momentum": "Bullish", "reason": "string" }
-          ],
-          "bearish": [
-            { "symbol": "string", "momentum": "Bearish", "reason": "string" }
-          ]
+    **JSON OUTPUT FORMAT:**
+    {
+      "bullish": [
+        { "symbol": "string", "momentum": "Bullish", "reason": "string" }
+      ],
+      "bearish": [
+        { "symbol": "string", "momentum": "Bearish", "reason": "string" }
+      ]
+    }
+    `;
+
+        const origin = getApiOrigin();
+        const res = await fetch(`${origin}/api/gemini/analyze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'gemini-3.1-flash-lite',
+                timeoutMs: 30000,
+                contents: [{ parts: [{ text: prompt }] }],
+                config: {
+                    responseMimeType: 'application/json'
+                }
+            }),
+            signal: controller.signal
+        });
+
+        if (!res.ok) {
+            console.warn(`[suggestionService] Server failed suggestions (${res.status}), serving defaults.`);
+            return FALLBACK_SUGGESTIONS;
         }
-        `;
 
-        const response = await runWithModelFallback<GenerateContentResponse>(SUGGESTION_MODELS, (modelId) => 
-            ai.models.generateContent({ 
-                model: modelId,
-                contents: prompt,
-                config: { 
-                    temperature: 0.2,
-                    responseMimeType: "application/json"
-                },
-            })
-        );
+        const data = await res.json();
+        const rawText = extractNonThoughtText(data);
+        if (!rawText) return FALLBACK_SUGGESTIONS;
 
-        let text = response.text || '{}';
-        text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-        
-        const start = text.indexOf('{');
-        const end = text.lastIndexOf('}');
-        
-        if (start === -1 || end === -1) throw new Error("Neural Queue Desync.");
-        
-        return JSON.parse(text.substring(start, end + 1));
-    }, getSuggestionPool);
+        const parsed = extractAndRepairJson(rawText);
+        if (Array.isArray(parsed?.bullish) && Array.isArray(parsed?.bearish) && parsed.bullish.length > 0) {
+            return parsed;
+        }
+        return FALLBACK_SUGGESTIONS;
+    } catch (err) {
+        console.warn('[suggestionService] fetchAssetSuggestions caught error, using fallback:', err);
+        return FALLBACK_SUGGESTIONS;
+    } finally {
+        clearTimeout(timeoutId);
+    }
 }
 
 async function enrichWithDerivTrends(assets: MomentumAsset[], token: string): Promise<MomentumAsset[]> {
+    const origin = getApiOrigin();
     const enriched = await Promise.all(assets.map(async (asset) => {
         try {
             const symbol = asset.symbol;
-            let baseUrl = `/api/derivData?symbol=${symbol}&history=true`;
+            let baseUrl = `${origin}/api/derivData?symbol=${symbol}&history=true`;
             let tokenStr = token ? `&token=${encodeURIComponent(token)}` : '';
             
             const res1h = await fetch(`${baseUrl}&granularity=3600${tokenStr}`);

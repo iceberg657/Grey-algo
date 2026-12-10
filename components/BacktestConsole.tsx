@@ -127,7 +127,7 @@ DETAILED EXECUTION TRADE LEDGER:
             high: c.high,
             low: c.low,
             close: c.close,
-            volume: 1, // pseudo-volume
+            volume: Number(c.volume ?? c.tick_volume ?? 0),
             timestamp: new Date(c.epoch * 1000)
         }));
 

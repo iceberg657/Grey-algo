@@ -25,30 +25,25 @@ const fileToImagePart = (file: File): Promise<ImagePart> =>
                 return;
             }
 
-            // Identify MIME Type
-            let mimeType = file.type || 'image/jpeg';
-            const fileName = file.name || '';
-            const isHeic = fileName.toLowerCase().endsWith('.heic') || fileName.toLowerCase().endsWith('.heif');
-            if (isHeic) {
-                mimeType = 'image/heic';
-            }
+            // Identify and normalize MIME Type strictly to Gemini-compatible types
+            let detectedMime = (file.type || '').toLowerCase();
+            const fileName = (file.name || '').toLowerCase();
+            if (fileName.endsWith('.png')) detectedMime = 'image/png';
+            else if (fileName.endsWith('.webp')) detectedMime = 'image/webp';
+            else if (fileName.endsWith('.jpg') || fileName.endsWith('.jpeg')) detectedMime = 'image/jpeg';
 
-            // If it's HEIC or HEIF, do not try to load into HTML5 Image (browsers don't support HEIC rendering natively),
-            // instead resolve with direct base64 immediately! This is extremely robust!
-            if (mimeType === 'image/heic' || mimeType === 'image/heif') {
-                resolve({ data: base64Data, mimeType });
-                return;
-            }
+            // Ensure fallback is a Gemini-supported MIME type (never raw heic/heif)
+            const safeFallbackMime = (detectedMime === 'image/png' || detectedMime === 'image/webp') ? detectedMime : 'image/jpeg';
 
             const img = new Image();
             
-            // Set a timeout of 1.5 seconds. If the image doesn't load/render in 1.5 seconds,
-            // resolve immediately with the raw base64 data instead of failing!
+            // Set a timeout of 2 seconds. If image decoding/rendering takes too long,
+            // resolve immediately with the safe base64 data instead of hanging or failing!
             const timeoutId = setTimeout(() => {
                 img.onload = null;
                 img.onerror = null;
-                resolve({ data: base64Data, mimeType });
-            }, 1500);
+                resolve({ data: base64Data, mimeType: safeFallbackMime });
+            }, 2000);
 
             img.onload = () => {
                 clearTimeout(timeoutId);
@@ -57,8 +52,8 @@ const fileToImagePart = (file: File): Promise<ImagePart> =>
                     let width = img.width;
                     let height = img.height;
                     
-                    // Max dimensions for Gemini
-                    const MAX_DIMENSION = 2048;
+                    // Max dimensions optimized for mobile and desktop speed + clarity
+                    const MAX_DIMENSION = 1440;
                     if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
                         if (width > height) {
                             height = Math.round((height * MAX_DIMENSION) / width);
@@ -73,27 +68,27 @@ const fileToImagePart = (file: File): Promise<ImagePart> =>
                     canvas.height = height;
                     const ctx = canvas.getContext('2d');
                     if (!ctx) {
-                        resolve({ data: base64Data, mimeType });
+                        resolve({ data: base64Data, mimeType: safeFallbackMime });
                         return;
                     }
                     ctx.drawImage(img, 0, 0, width, height);
                     
-                    // Compress to JPEG with 0.8 quality
+                    // Compress to JPEG with 0.8 quality for fast transmission
                     const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.8);
                     const data = compressedDataUrl.split(',')[1];
                     
                     if (!data) {
-                        resolve({ data: base64Data, mimeType });
+                        resolve({ data: base64Data, mimeType: safeFallbackMime });
                         return;
                     }
                     resolve({ data, mimeType: 'image/jpeg' });
                 } catch (err) {
-                    resolve({ data: base64Data, mimeType });
+                    resolve({ data: base64Data, mimeType: safeFallbackMime });
                 }
             };
             img.onerror = () => {
                 clearTimeout(timeoutId);
-                resolve({ data: base64Data, mimeType });
+                resolve({ data: base64Data, mimeType: safeFallbackMime });
             };
             img.src = dataUrl;
         };
@@ -492,7 +487,7 @@ export const SignalGeneratorForm: React.FC<SignalGeneratorFormProps> = ({ onSubm
                  <button 
                     type="submit" 
                     disabled={isLoading}
-                    className={`w-full text-white font-black rounded-xl text-xs uppercase tracking-wider px-4 py-3 text-center transition-all duration-300 transform hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shadow-md backdrop-blur-md border cursor-pointer ${
+                    className={`w-full text-white font-black rounded-xl text-xs uppercase tracking-wider px-4 py-3.5 min-h-[46px] text-center transition-all duration-300 transform hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shadow-md backdrop-blur-md border cursor-pointer ${
                         tradingStyle.includes('Scalping')
                             ? 'bg-rose-500 hover:bg-rose-600 border-rose-400/50 shadow-rose-500/20' 
                             : 'bg-emerald-500 hover:bg-emerald-600 border-emerald-400/50 shadow-emerald-500/20'

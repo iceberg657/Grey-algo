@@ -6,6 +6,9 @@ import {
     findAssetPrice 
 } from './marketDataConstants';
 import { derivStream } from './derivStreamService';
+import { biquoteLiveFeed } from './biquoteLiveStream';
+import { fetchBiQuoteLatestBatch } from './biquoteService';
+import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
 
 export { ACCURATE_MARKET_FALLBACKS, normalizeSymbolKey, findAssetPrice };
 
@@ -13,10 +16,49 @@ let cachedData: MarketDataItem[] = [];
 let lastFetchTimestamp = 0;
 
 /**
- * Fetches real market data from Deriv stream and backend API without artificial simulation
+ * Fetches live market data prioritizing BiQuote for Live Page supported instruments
+ * and falling back smoothly to Deriv stream / backend API when unavailable.
  */
 export const getMarketData = async (force: boolean = false, token?: string): Promise<MarketDataItem[]> => {
-    // 1. If Deriv direct WebSocket stream has live streaming prices, prioritize those
+    // 1. Prioritize live BiQuote SignalR + hybrid stream snapshot when active
+    const bqLiveStatus = biquoteLiveFeed.getStatusSnapshot();
+    const bqItems = biquoteLiveFeed.getLatestPrices();
+    if (!force && !bqLiveStatus.fallbackActive && bqItems.length > 0 && bqLiveStatus.lastTickAt > 0 && (Date.now() - bqLiveStatus.lastTickAt < 30000)) {
+        return bqItems;
+    }
+
+    // 2. Direct BiQuote REST batch snapshot when forced or stream cold
+    try {
+        const batch = await fetchBiQuoteLatestBatch();
+        const bqQuotes = Object.values(batch.quotesByDisplay);
+        if (bqQuotes.length > 0) {
+            const derivMap = new Map(derivStream.getLatestPrices().map(i => [i.symbol, i]));
+            const merged = Object.entries(ACCURATE_MARKET_FALLBACKS).map(([sym, fb]) => {
+                const mapping = resolveBiQuoteInstrument(sym);
+                const bq = mapping?.biquoteSymbol ? batch.quotesByBiQuoteSymbol[mapping.biquoteSymbol] : undefined;
+                if (bq) {
+                    const chg = bq.dayDiffPercent !== undefined ? (bq.mid * bq.dayDiffPercent) / 100 : fb.change;
+                    return {
+                        symbol: sym,
+                        price: bq.mid,
+                        bid: bq.bid,
+                        ask: bq.ask,
+                        change: chg,
+                        changePercent: bq.dayDiffPercent ?? fb.changePercent,
+                        timestamp: bq.timestampUtcMs,
+                    };
+                }
+                return derivMap.get(sym) || { symbol: sym, ...fb };
+            });
+            cachedData = merged;
+            lastFetchTimestamp = Date.now();
+            return merged;
+        }
+    } catch (err) {
+        console.warn('[MarketData] BiQuote batch fetch fallback:', err);
+    }
+
+    // 3. Fallback to Deriv direct WebSocket stream / backend API
     const liveStreamPrices = derivStream.getLatestPrices();
     if (!force && liveStreamPrices.length > 0 && (Date.now() - derivStream.getLastTickTimestamp() < 30000)) {
         return liveStreamPrices;
@@ -47,7 +89,7 @@ export const getMarketData = async (force: boolean = false, token?: string): Pro
         return liveStreamPrices;
     }
 
-    if (cachedData.length > 0) {
+    if (cachedData.length > 0 && Date.now() - lastFetchTimestamp < 120000) {
         return cachedData;
     }
 

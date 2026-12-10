@@ -1,16 +1,11 @@
 import 'dotenv/config';
-import express from 'express';
-
-// Bypass self-signed certificate errors for MetaAPI
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-
-// import { createServer as createViteServer } from 'vite';
-import path from 'path';
+import express, { Request, Response, NextFunction } from 'express';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import admin from 'firebase-admin';
 import { getFirestore } from 'firebase-admin/firestore';
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from '@google/genai';
 import fs from 'node:fs/promises';
 import { encrypt } from './src/services/encryptionService.js';
 import marketDataHandler from './backend/marketData.js';
@@ -19,158 +14,316 @@ import analyzeHandler from './backend/gemini/analyze.js';
 import antigravityHandler from './backend/gemini/antigravity.js';
 import chatHandler from './backend/gemini/chat.js';
 import healthTestHandler from './backend/gemini/healthTest.js';
+import setupPlanHandler, { setupScanHandler } from './backend/gemini/setupPlan.js';
+import ttsHandler from './backend/gemini/tts.js';
+import embedHandler from './backend/gemini/embed.js';
 import derivHandler from './backend/derivData.js';
-import derivTradeNotificationHandler from './backend/derivTradeNotification.js';
 import twelveDataHandler from './backend/twelveData.js';
+import economicCalendarHandler from './backend/economicCalendar.js';
+import analyzeEventHandler, { analyzeEventStatusHandler } from './backend/gemini/analyzeEvent.js';
 import ctraderAccountsHandler from './backend/ctrader/accounts.js';
 import ctraderStatusHandler from './backend/ctrader/status.js';
 import ctraderAuthUrlHandler from './backend/ctrader/auth-url.js';
 import ctraderExchangeHandler from './backend/ctrader/exchange.js';
-import { ctraderTickHistoryHandler, ctraderStreamHandler, ctraderTrendbarsHandler } from './backend/ctrader/marketData.js';
+import {
+  ctraderTickHistoryHandler,
+  ctraderStreamHandler,
+  ctraderTrendbarsHandler,
+} from './backend/ctrader/marketData.js';
 import { fetchAssetSuggestions } from './services/suggestionService.js';
-// import { MetaApiService } from './src/services/metaApiService.js';
+import {
+  cachedSingleFlight,
+  getGeminiPoolStats,
+  getOrderedKeysForLane,
+  isKeyLevelError,
+  isModelLevelError,
+  keySuffix,
+  markKeyResult,
+  withAbortableTimeout,
+} from './backend/utils/trafficController.js';
+
+const SUPER_ADMIN_EMAIL = 'ma8138498@gmail.com';
+
+// Top-level process protection
+process.on('uncaughtException', (err: any) => {
+  console.error('[Server Uncaught Exception]:', err?.message || err);
+});
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[Server Unhandled Rejection]:', reason?.message || reason);
+});
+
+interface AuthenticatedRequest extends Request {
+  authUser?: admin.auth.DecodedIdToken;
+}
 
 export async function createViteApp() {
   const app = express();
   const server = createServer(app);
   let wss: any = null;
-  
+
+  const broadcastWs = (payload: any) => {
+    if (!wss || !wss.clients) return;
+    const message = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    wss.clients.forEach((client: any) => {
+      if (client.readyState === 1) {
+        try {
+          client.send(message);
+        } catch (wsErr: any) {
+          console.warn('[WSS Broadcast Notice]:', wsErr?.message || wsErr);
+        }
+      }
+    });
+  };
+
+  // Liveness and health endpoints for platform pre-warmer
+  app.get('/health', (_req, res) =>
+    res.status(200).json({ status: 'ok', uptime: process.uptime(), pool: getGeminiPoolStats() })
+  );
+  app.get('/api/health', (_req, res) =>
+    res.status(200).json({ status: 'ok', uptime: process.uptime(), pool: getGeminiPoolStats() })
+  );
+
   if (!process.env.VERCEL) {
     wss = new WebSocketServer({ server });
-    console.log('[Server] WebSocket server initialized');
+    wss.on('error', (err: any) => {
+      console.warn('[WSS Server Error]:', err?.message || err);
+    });
+
+    // Heartbeat reaper: clear stale dead WebSocket sockets every 30s
+    const wsHeartbeatInterval = setInterval(() => {
+      if (!wss || !wss.clients) return;
+      wss.clients.forEach((client: any) => {
+        if (client.readyState !== 1) return;
+        if (client.isAlive === false) {
+          try {
+            client.terminate();
+          } catch (_) {}
+          return;
+        }
+        client.isAlive = false;
+        try {
+          client.ping();
+        } catch (_) {}
+      });
+    }, 30000);
+    wsHeartbeatInterval.unref();
+    console.log('[Server] WebSocket server initialized with heartbeat reaper');
   } else {
     console.log('[Server] Skipping WebSocket initialization on Vercel');
   }
 
-  const PORT = 3000;
+  const portArgIndex = process.argv.indexOf('--port');
+  const cliPort =
+    portArgIndex !== -1 && process.argv[portArgIndex + 1]
+      ? parseInt(process.argv[portArgIndex + 1], 10)
+      : undefined;
+  const PORT = cliPort || (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000);
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
   console.log('[Server] Initializing API routes...');
 
-  // System Status & Services Connectivity Diagnostic
+  // Initialize Firebase Admin
+  let firestoreDatabaseId = '(default)';
+  let firebaseProjectId = '';
+  try {
+    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    const configData = await fs.readFile(configPath, 'utf-8');
+    const firebaseConfig = JSON.parse(configData);
+    firestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+    firebaseProjectId = firebaseConfig.projectId || '';
+  } catch {
+    console.warn('Could not read firebase-applet-config.json, using default database ID');
+  }
+
+  if (admin.apps.length === 0) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+      try {
+        const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+        admin.initializeApp({
+          credential: admin.credential.cert(serviceAccount),
+          ...(firebaseProjectId ? { projectId: firebaseProjectId } : {}),
+        });
+        console.log('Firebase Admin initialized with custom service account');
+      } catch (error) {
+        console.error('Error initializing Firebase Admin:', error);
+      }
+    } else {
+      try {
+        admin.initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
+        console.log('Firebase Admin initialized with default credentials');
+      } catch (error) {
+        console.error('Error initializing Firebase Admin with default credentials:', error);
+      }
+    }
+  }
+
+  function getDb() {
+    return firestoreDatabaseId && firestoreDatabaseId !== '(default)'
+      ? getFirestore(firestoreDatabaseId)
+      : getFirestore();
+  }
+
+  // Firebase Bearer Token verification middleware (verifyIdToken needs no IAM)
+  const verifyFirebaseBearer = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required (missing Bearer token)' });
+    }
+    if (!admin.apps.length) {
+      return res.status(503).json({ error: 'Auth verifier unavailable' });
+    }
+    try {
+      const decoded = await admin.auth().verifyIdToken(token);
+      req.authUser = decoded;
+      return next();
+    } catch (err: any) {
+      return res.status(401).json({ error: 'Invalid or expired authentication token' });
+    }
+  };
+
+  const isCallerAdmin = async (decoded?: admin.auth.DecodedIdToken): Promise<boolean> => {
+    if (!decoded) return false;
+    if (decoded.email && decoded.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) {
+      return true;
+    }
+    try {
+      const userSnap = await getDb().collection('users').doc(decoded.uid).get();
+      return userSnap.exists && userSnap.data()?.role === 'admin';
+    } catch {
+      return false;
+    }
+  };
+
+  const requireAdmin = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!(await isCallerAdmin(req.authUser))) {
+      return res.status(403).json({ error: 'Forbidden: Admin privileges required' });
+    }
+    return next();
+  };
+
+  // System Status & Services Connectivity Diagnostic (5s SWR coalesced)
   app.get('/api/system-status', async (req, res) => {
     const startTime = Date.now();
-    
-    // 1. Firebase Firestore Admin status
-    let firebaseStatus = 'disconnected';
-    let firebaseInfo = 'AI Database link inactive';
-    try {
-      const db = getDb();
-      if (db) {
-        firebaseStatus = 'connected';
-        firebaseInfo = `AI Database active (${firestoreDatabaseId})`;
-      }
-    } catch (e: any) {
-      firebaseStatus = 'disconnected';
-      firebaseInfo = e.message || 'AI Database error';
-    }
+    const clientId = process.env.CTRADER_CLIENT_ID || (req.query.clientId as string) || '';
+    const clientSecret = process.env.CTRADER_CLIENT_SECRET || (req.query.clientSecret as string) || '';
+    const userToken = (req.query.accessToken as string) || process.env.CTRADER_ACCESS_TOKEN || '';
 
-    // 2. TwelveData Status
-    let twelveDataStatus = 'connected';
-    let twelveDataInfo = 'Global Market Feeds Active';
-    if (!process.env.TWELVE_DATA_API_KEY && !process.env.API_KEY_1) {
-      twelveDataStatus = 'fallback';
-      twelveDataInfo = 'Global High-Frequency Fallback Feed Active';
-    }
+    const payload = await cachedSingleFlight(
+      `system-status:${clientId ? '1' : '0'}:${userToken ? '1' : '0'}`,
+      5000,
+      15000,
+      async () => {
+        let firebaseStatus = 'disconnected';
+        let firebaseInfo = 'AI Database link inactive';
+        try {
+          const db = getDb();
+          if (db) {
+            firebaseStatus = 'connected';
+            firebaseInfo = `AI Database active (${firestoreDatabaseId})`;
+          }
+        } catch (e: any) {
+          firebaseStatus = 'disconnected';
+          firebaseInfo = e?.message || 'AI Database error';
+        }
 
-    // 3. Deriv WSS Data Stream
-    const derivStatus = 'connected';
-    const derivInfo = 'Level 1 Price Feed & Stream Active';
+        let twelveDataStatus = 'connected';
+        let twelveDataInfo = 'Global Market Feeds Active';
+        if (!process.env.TWELVE_DATA_API_KEY && !process.env.TWELVEDATA_API_KEY) {
+          twelveDataStatus = 'fallback';
+          twelveDataInfo = 'Global High-Frequency Fallback Feed Active';
+        }
 
-    // 4. cTrader Open API Engine
-    let ctraderStatus = 'standby';
-    let ctraderInfo = 'Level 2 Streaming engine standby';
-    let ctraderConfigured = false;
-    try {
-      const clientId = process.env.CTRADER_CLIENT_ID || (req.query.clientId as string);
-      const clientSecret = process.env.CTRADER_CLIENT_SECRET || (req.query.clientSecret as string);
-      const userToken = (req.query.accessToken as string) || process.env.CTRADER_ACCESS_TOKEN;
-      
-      if (clientId && clientSecret) {
-        ctraderConfigured = true;
-        if (userToken) {
+        let ctraderStatus = 'standby';
+        let ctraderInfo = 'Level 2 Streaming engine standby';
+        let ctraderConfigured = false;
+        if (clientId && clientSecret) {
+          ctraderConfigured = true;
+          if (userToken) {
+            ctraderStatus = 'connected';
+            ctraderInfo = 'Level 2 Account Authorized & Connected';
+          } else {
+            ctraderStatus = 'configured';
+            ctraderInfo = 'Client Credentials Configured. Connect Account in Settings.';
+          }
+        } else if (userToken) {
           ctraderStatus = 'connected';
-          ctraderInfo = 'Level 2 Account Authorized & Connected';
+          ctraderInfo = 'Level 2 Access Token Active';
         } else {
-          ctraderStatus = 'configured';
-          ctraderInfo = 'Client Credentials Configured. Connect Account in Settings.';
+          ctraderStatus = 'standby';
+          ctraderInfo = 'Standby - Level 2 feed ready';
         }
-      } else if (userToken) {
-        ctraderStatus = 'connected';
-        ctraderInfo = 'Level 2 Access Token Active';
-      } else {
-        ctraderStatus = 'standby';
-        ctraderInfo = 'Standby - Level 2 feed ready';
-      }
-    } catch (e: any) {
-      ctraderStatus = 'disconnected';
-      ctraderInfo = e.message || 'Level 2 status check error';
-    }
 
-    // 5. Oracle AI / Gemini Neural Core
-    let geminiStatus = 'connected';
-    let geminiInfo = 'AI Agent Active (4 Lanes)';
-    const aiKey = process.env.GEMINI_API_KEY || process.env.API_KEY_1 || process.env.API_KEY_5;
-    if (!aiKey) {
-      geminiStatus = 'waiting';
-      geminiInfo = 'AI Keys Initializing...';
-    }
+        const poolStats = getGeminiPoolStats();
+        const geminiStatus = poolStats.healthyKeys > 0 ? 'connected' : poolStats.totalConfiguredKeys > 0 ? 'fallback' : 'waiting';
+        const geminiInfo =
+          poolStats.totalConfiguredKeys > 0
+            ? `AI Agent Active (${poolStats.healthyKeys}/${poolStats.totalConfiguredKeys} Keys Healthy)`
+            : 'AI Keys Initializing...';
 
-    const latencyMs = Date.now() - startTime;
-
-    res.json({
-      status: 'ok',
-      timestamp: Date.now(),
-      latencyMs,
-      services: {
-        server: {
-          id: 'server',
-          name: 'Express Quant Backend',
-          status: 'connected',
+        const latencyMs = Date.now() - startTime;
+        return {
+          status: 'ok',
+          timestamp: Date.now(),
           latencyMs,
-          info: 'Node.js Express Application Server Online'
-        },
-        firebase: {
-          id: 'firebase',
-          name: 'AI Database',
-          status: firebaseStatus,
-          info: firebaseInfo
-        },
-        twelveData: {
-          id: 'twelveData',
-          name: 'Global Market Feeds',
-          status: twelveDataStatus,
-          info: twelveDataInfo
-        },
-        deriv: {
-          id: 'deriv',
-          name: 'Level 1 Streaming',
-          status: derivStatus,
-          info: derivInfo
-        },
-        ctrader: {
-          id: 'ctrader',
-          name: 'Level 2 Streaming',
-          status: ctraderStatus,
-          configured: ctraderConfigured,
-          info: ctraderInfo
-        },
-        oracleAi: {
-          id: 'oracleAi',
-          name: 'AI Agent',
-          status: geminiStatus,
-          info: geminiInfo
-        },
-        newsCalendar: {
-          id: 'newsCalendar',
-          name: 'Macro News & Calendar Feed',
-          status: 'connected',
-          info: 'Global Volatility & Economic Events Stream Active'
-        }
+          poolStats,
+          services: {
+            server: {
+              id: 'server',
+              name: 'Express Quant Backend',
+              status: 'connected',
+              latencyMs,
+              info: 'Node.js Express Application Server Online',
+            },
+            firebase: {
+              id: 'firebase',
+              name: 'AI Database',
+              status: firebaseStatus,
+              info: firebaseInfo,
+            },
+            twelveData: {
+              id: 'twelveData',
+              name: 'Global Market Feeds',
+              status: twelveDataStatus,
+              info: twelveDataInfo,
+            },
+            deriv: {
+              id: 'deriv',
+              name: 'Level 1 Streaming',
+              status: 'connected',
+              info: 'Level 1 Pooled Price Feed & Stream Active',
+            },
+            ctrader: {
+              id: 'ctrader',
+              name: 'Level 2 Streaming',
+              status: ctraderStatus,
+              configured: ctraderConfigured,
+              info: ctraderInfo,
+            },
+            oracleAi: {
+              id: 'oracleAi',
+              name: 'AI Agent',
+              status: geminiStatus,
+              info: geminiInfo,
+            },
+            newsCalendar: {
+              id: 'newsCalendar',
+              name: 'Macro News & Calendar Feed',
+              status: 'connected',
+              info: 'Global Volatility & Economic Events Stream Active',
+            },
+          },
+        };
       }
-    });
+    );
+
+    res.json(payload);
   });
 
   // Twelve Data Routes
@@ -185,70 +338,37 @@ export async function createViteApp() {
   app.get('/api/ctrader/stream', ctraderStreamHandler);
   app.get('/api/ctrader/trendbars', ctraderTrendbarsHandler);
 
-  // MetaApiService initialization removed for testing
-  // function getMetaApiService(): MetaApiService {
-  //   if (!metaApiService) {
-  //     if (process.env.METAAPI_TOKEN) {
-  //       metaApiService = new MetaApiService(process.env.METAAPI_TOKEN);
-  //     } else {
-  //       throw new Error('METAAPI_TOKEN not set');
-  //     }
-  //   }
-  //   return metaApiService;
-  // }
-
-  // Initialize Firebase Admin
-  let firestoreDatabaseId = '(default)';
-  try {
-    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    const configData = await fs.readFile(configPath, 'utf-8');
-    const firebaseConfig = JSON.parse(configData);
-    firestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-  } catch (error) {
-    console.warn('Could not read firebase-applet-config.json, using default database ID');
-  }
-
-  if (admin.apps.length === 0) {
-    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-      try {
-        const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-        admin.initializeApp({
-          credential: admin.credential.cert(serviceAccount)
-        });
-        console.log('Firebase Admin initialized with custom service account');
-      } catch (error) {
-        console.error('Error initializing Firebase Admin:', error);
-      }
-    } else {
-      try {
-        admin.initializeApp();
-        console.log('Firebase Admin initialized with default credentials');
-      } catch (error) {
-        console.error('Error initializing Firebase Admin with default credentials:', error);
-      }
-    }
-  }
-
-  function getDb() {
-    return firestoreDatabaseId && firestoreDatabaseId !== '(default)' 
-      ? getFirestore(firestoreDatabaseId) 
-      : getFirestore();
-  }
-
   async function runAutoML() {
     console.log('Running Auto ML Strategy Learning...');
     try {
       const db = getDb();
-      const marketData = await fetchAssetSuggestions();
-      
-      // Use API_KEY_5 (Chat Key) as requested for the main time, with AUTOML_API_KEY as override
-      const automlKey = process.env.AUTOML_API_KEY || process.env.API_KEY_5 || process.env.GEMINI_API_KEY || '';
-      const automlAi = new GoogleGenAI({ apiKey: automlKey });
+      let marketData: { bullish: any[]; bearish: any[] };
+      try {
+        marketData = await fetchAssetSuggestions();
+      } catch (err: any) {
+        console.warn('[AutoML] fetchAssetSuggestions failed, using default pool:', err?.message || err);
+        marketData = {
+          bullish: [
+            { symbol: 'EURUSD', momentum: 'Bullish', reason: 'Strong institutional demand zone' },
+            { symbol: 'NAS100', momentum: 'Bullish', reason: 'Momentum expansion above swing high' },
+          ],
+          bearish: [
+            { symbol: 'USDJPY', momentum: 'Bearish', reason: 'Supply zone mitigation and reversal' },
+            { symbol: 'USDCHF', momentum: 'Bearish', reason: 'Bearish order block confirmation' },
+          ],
+        };
+      }
+
+      const orderedKeys = getOrderedKeysForLane('automl');
+      if (orderedKeys.length === 0) {
+        console.log('[AutoML] No Gemini API key available; skipping AutoML iteration.');
+        return;
+      }
 
       const prompt = `As an elite Quantitative and Institutional Trading AI, analyze current market trends and generate a new, high-probability trading strategy.
       Your goal is to discover "Alpha" by identifying institutional footprints and statistical anomalies.
       
-      Market Data Context: ${JSON.stringify(marketData.bullish.concat(marketData.bearish).slice(0, 10))}
+      Market Data Context: ${JSON.stringify((marketData?.bullish || []).concat(marketData?.bearish || []).slice(0, 10))}
       
       Focus on:
       1. **Institutional Liquidity:** POI mitigation, Liquidity Sweeps, and Order Flow.
@@ -263,60 +383,85 @@ export async function createViteApp() {
         "performance": 0.85
       }`;
 
-      const result = await automlAi.models.generateContent({
-        model: "gemini-3.6-flash",
-        contents: prompt,
-        config: { responseMimeType: "application/json" }
-      });
-
-      const responseText = result.text || "{}";
-      const strategy = JSON.parse(responseText.trim());
-      const strategyId = `automl_${Date.now()}`;
-      
-      await db.collection('auto_ml_strategies').doc(strategyId).set({
-        ...strategy,
-        id: strategyId,
-        timestamp: Date.now(),
-        isActive: false
-      });
-
-      console.log(`Auto ML Strategy learned and logged: ${strategy.name}`);
-      
-      // Broadcast to admins via WS
-      wss.clients.forEach(client => {
-        if (client.readyState === 1) {
-          client.send(JSON.stringify({ type: 'AUTO_ML_UPDATE', strategy }));
+      let strategy: any = null;
+      const { extractAndRepairJson, extractNonThoughtText } = await import('./utils/jsonSanitizer.js');
+      for (const apiKey of orderedKeys.slice(0, 3)) {
+        try {
+          const automlAi = new GoogleGenAI({
+            apiKey,
+            apiVersion: 'v1beta',
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+          });
+          const result = await withAbortableTimeout(
+            (signal) =>
+              automlAi.models.generateContent({
+                model: 'gemini-3.6-flash',
+                contents: prompt,
+                config: {
+                  abortSignal: signal,
+                  responseMimeType: 'application/json',
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                },
+              }),
+            30000,
+            'AutoML'
+          );
+          const responseText = extractNonThoughtText(result) || '{}';
+          strategy = extractAndRepairJson(responseText);
+          markKeyResult(apiKey);
+          break;
+        } catch (aiErr: any) {
+          markKeyResult(apiKey, aiErr);
+          if (isModelLevelError(aiErr) || !isKeyLevelError(aiErr)) break;
         }
-      });
-    } catch (error) {
-      console.error('Error in Auto ML process:', error);
+      }
+
+      if (!strategy) return;
+      const strategyId = `automl_${Date.now()}`;
+
+      try {
+        await db.collection('auto_ml_strategies').doc(strategyId).set({
+          ...strategy,
+          id: strategyId,
+          timestamp: Date.now(),
+          isActive: false,
+        });
+        console.log(`Auto ML Strategy learned and logged: ${strategy.name}`);
+      } catch (dbErr: any) {
+        console.warn('[AutoML] Firestore write notice (broadcasting via WS only):', dbErr?.message || dbErr);
+      }
+
+      broadcastWs({ type: 'AUTO_ML_UPDATE', strategy });
+    } catch (error: any) {
+      console.error('Error in Auto ML process:', error?.message || error);
     }
   }
 
-  // Random Scheduler: 5 times a day
   function scheduleAutoML() {
+    if (process.env.VERCEL) return;
     const timesPerDay = 5;
     const msInDay = 24 * 60 * 60 * 1000;
-    
+
     for (let i = 0; i < timesPerDay; i++) {
-      const randomDelay = Math.random() * msInDay;
+      const randomDelay = Math.max(10 * 60 * 1000, Math.random() * msInDay);
       setTimeout(() => {
-        runAutoML();
-        // Reschedule for the next day
-        setInterval(runAutoML, msInDay);
+        runAutoML().catch((err) => console.error('[AutoML Scheduled Error]:', err));
+        setInterval(() => {
+          runAutoML().catch((err) => console.error('[AutoML Interval Error]:', err));
+        }, msInDay);
       }, randomDelay);
     }
   }
 
   scheduleAutoML();
 
-  // Helper to call MetaAPI REST API
   async function metaApiFetch(endpoint: string, method: string = 'GET', body: any = null) {
     const token = process.env.METAAPI_TOKEN;
     if (!token) throw new Error('METAAPI_TOKEN not set');
 
     const response = await fetch(`https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai${endpoint}`, {
       method,
+      signal: AbortSignal.timeout(7000),
       headers: {
         'auth-token': token,
         'Content-Type': 'application/json',
@@ -330,7 +475,7 @@ export async function createViteApp() {
       try {
         const error = JSON.parse(text);
         errorMsg = error.message || errorMsg;
-      } catch (e) {
+      } catch {
         errorMsg = `${errorMsg}: ${text}`;
       }
       throw new Error(errorMsg);
@@ -340,13 +485,13 @@ export async function createViteApp() {
     return response.json();
   }
 
-  // Helper to call MetaAPI Provisioning API
   async function metaApiProvisionFetch(endpoint: string, method: string = 'GET', body: any = null) {
     const token = process.env.METAAPI_TOKEN;
     if (!token) throw new Error('METAAPI_TOKEN not set');
 
     const response = await fetch(`https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai${endpoint}`, {
       method,
+      signal: AbortSignal.timeout(8000),
       headers: {
         'auth-token': token,
         'Content-Type': 'application/json',
@@ -360,7 +505,7 @@ export async function createViteApp() {
       try {
         const error = JSON.parse(text);
         errorMsg = error.message || errorMsg;
-      } catch (e) {
+      } catch {
         errorMsg = `${errorMsg}: ${text}`;
       }
       throw new Error(errorMsg);
@@ -370,40 +515,43 @@ export async function createViteApp() {
     return response.json();
   }
 
-  // API routes
+  // Public Data & Config routes
   app.all('/api/config', configHandler);
-
   app.all('/api/marketData', marketDataHandler);
+  app.get('/api/derivData', derivHandler);
 
-  app.post('/api/admin/activate-strategy', async (req, res) => {
+  // Admin Protected Routes
+  app.post('/api/admin/activate-strategy', verifyFirebaseBearer, requireAdmin, async (req, res) => {
     const { strategyId } = req.body;
-    if (!strategyId) return res.status(400).json({ error: 'Missing strategyId' });
+    if (!strategyId || typeof strategyId !== 'string') {
+      return res.status(400).json({ error: 'Missing strategyId' });
+    }
 
     try {
       const db = getDb();
       const batch = db.batch();
-      
-      // Deactivate all
       const strategies = await db.collection('auto_ml_strategies').get();
-      strategies.forEach(doc => {
+      strategies.forEach((doc) => {
         batch.update(doc.ref, { isActive: false });
       });
-      
-      // Activate selected
       batch.update(db.collection('auto_ml_strategies').doc(strategyId), { isActive: true });
-      
       await batch.commit();
       res.json({ success: true });
-    } catch (error) {
-      console.error('Error activating strategy:', error);
+    } catch (error: any) {
+      console.error('Error activating strategy:', error?.message || error);
       res.status(500).json({ error: 'Failed to activate strategy' });
     }
   });
 
-  app.post('/api/account-sync', async (req, res) => {
+  app.post('/api/account-sync', verifyFirebaseBearer, async (req: AuthenticatedRequest, res) => {
     const { uid, balance, equity, profit, drawdown } = req.body;
     if (!uid || balance === undefined || equity === undefined) {
       return res.status(400).json({ error: 'Missing sync data' });
+    }
+
+    const isAdminUser = await isCallerAdmin(req.authUser);
+    if (req.authUser?.uid !== uid && !isAdminUser) {
+      return res.status(403).json({ error: 'Forbidden: cannot sync another user account' });
     }
 
     try {
@@ -413,34 +561,26 @@ export async function createViteApp() {
         equity,
         profit: profit || 0,
         drawdown: drawdown || 0,
-        timestamp: Date.now()
+        timestamp: Date.now(),
       };
 
       await db.collection('users').doc(uid).collection('sync').doc('account').set(syncData);
-      
-      // Broadcast to connected clients via WebSocket
-      const message = JSON.stringify({ type: 'ACCOUNT_SYNC', uid, data: syncData });
-      wss.clients.forEach(client => {
-        if (client.readyState === 1) {
-          client.send(message);
-        }
-      });
-
+      broadcastWs({ type: 'ACCOUNT_SYNC', uid, data: syncData });
       res.json({ success: true });
-    } catch (error) {
-      console.error('Error syncing account data:', error);
+    } catch (error: any) {
+      console.error('Error syncing account data:', error?.message || error);
       res.status(500).json({ error: 'Failed to sync account data' });
     }
   });
 
-  app.post('/api/metaapi/connect', async (req, res) => {
+  // MetaAPI / MT5 Protected Routes
+  app.post('/api/metaapi/connect', verifyFirebaseBearer, async (req, res) => {
     try {
       const { accountId } = req.body;
       if (!accountId) {
         return res.status(400).json({ error: 'Missing accountId' });
       }
-      // Using Provisioning API to deploy/connect the account
-      await metaApiProvisionFetch(`/users/current/accounts/${accountId}/deploy`, 'POST');
+      await metaApiProvisionFetch(`/users/current/accounts/${encodeURIComponent(accountId)}/deploy`, 'POST');
       res.json({ success: true });
     } catch (error) {
       console.error('Error connecting to MetaAPI:', error);
@@ -448,13 +588,13 @@ export async function createViteApp() {
     }
   });
 
-  app.get('/api/metaapi/positions', async (req, res) => {
+  app.get('/api/metaapi/positions', verifyFirebaseBearer, async (req, res) => {
     try {
       const { accountId } = req.query;
-      if (!accountId) {
+      if (!accountId || typeof accountId !== 'string') {
         return res.status(400).json({ error: 'Missing accountId' });
       }
-      const positions = await metaApiFetch(`/users/current/accounts/${accountId}/positions`);
+      const positions = await metaApiFetch(`/users/current/accounts/${encodeURIComponent(accountId)}/positions`);
       res.json(positions);
     } catch (error) {
       console.error('Error fetching positions:', error);
@@ -462,13 +602,13 @@ export async function createViteApp() {
     }
   });
 
-  app.post('/api/metaapi/trade', async (req, res) => {
+  app.post('/api/metaapi/trade', verifyFirebaseBearer, async (req, res) => {
     try {
       const { accountId, tradeData } = req.body;
       if (!accountId || !tradeData) {
         return res.status(400).json({ error: 'Missing accountId or tradeData' });
       }
-      const result = await metaApiFetch(`/users/current/accounts/${accountId}/trade`, 'POST', tradeData);
+      const result = await metaApiFetch(`/users/current/accounts/${encodeURIComponent(accountId)}/trade`, 'POST', tradeData);
       res.json(result);
     } catch (error) {
       console.error('Error executing trade:', error);
@@ -476,38 +616,42 @@ export async function createViteApp() {
     }
   });
 
-  app.post('/api/connect-mt5', async (req, res) => {
+  app.post('/api/connect-mt5', verifyFirebaseBearer, async (req: AuthenticatedRequest, res) => {
     const { server, login, password, uid } = req.body;
     if (!server || !login || !password || !uid) {
       return res.status(400).json({ error: 'Missing credentials' });
     }
 
+    const isAdminUser = await isCallerAdmin(req.authUser);
+    if (req.authUser?.uid !== uid && !isAdminUser) {
+      return res.status(403).json({ error: 'Forbidden: cannot modify another user MT5 credentials' });
+    }
+
     const encryptedPassword = encrypt(password);
-    
+
     try {
       let accountId = null;
-      
-      // Try to provision account if token exists
+
       if (process.env.METAAPI_TOKEN) {
         try {
           const accounts = await metaApiProvisionFetch('/users/current/accounts');
           let account = accounts.find((a: any) => a.login === login && a.server === server);
-          
+
           if (!account) {
             account = await metaApiProvisionFetch('/users/current/accounts', 'POST', {
               name: `AI Studio - ${login}`,
-              login: login,
-              password: password,
-              server: server,
+              login,
+              password,
+              server,
               platform: server.toLowerCase().includes('mt4') ? 'mt4' : 'mt5',
               magic: 1000,
               type: 'cloud-g1',
-              reliability: 'regular'
+              reliability: 'regular',
             });
           }
-          
+
           accountId = account._id;
-          
+
           if (account.state !== 'DEPLOYED') {
             await metaApiProvisionFetch(`/users/current/accounts/${accountId}/deploy`, 'POST');
           }
@@ -515,7 +659,8 @@ export async function createViteApp() {
           console.error('MetaAPI Provisioning Error:', metaApiError);
           let errorMessage = metaApiError.message || 'Failed to provision account';
           if (errorMessage.toLowerCase().includes('top up your account')) {
-            errorMessage = 'MetaAPI Billing Required: Your MetaAPI account has insufficient balance. Please top up your account at https://app.metaapi.cloud to enable cloud trading.';
+            errorMessage =
+              'MetaAPI Billing Required: Your MetaAPI account has insufficient balance. Please top up your account at https://app.metaapi.cloud to enable cloud trading.';
           }
           return res.status(400).json({ error: errorMessage });
         }
@@ -524,14 +669,17 @@ export async function createViteApp() {
       }
 
       const db = getDb();
-      await db.collection('users').doc(uid).set({
-        mt5Credentials: {
-          server,
-          login,
-          password: encryptedPassword,
-          ...(accountId ? { accountId } : {})
-        }
-      }, { merge: true });
+      await db.collection('users').doc(uid).set(
+        {
+          mt5Credentials: {
+            server,
+            login,
+            password: encryptedPassword,
+            ...(accountId ? { accountId } : {}),
+          },
+        },
+        { merge: true }
+      );
       res.json({ success: true, accountId });
     } catch (error) {
       console.error('Error saving MT5 credentials:', error);
@@ -539,23 +687,22 @@ export async function createViteApp() {
     }
   });
 
-  app.get('/api/mt5/data', async (req, res) => {
+  app.get('/api/mt5/data', verifyFirebaseBearer, async (req, res) => {
     const { accountId } = req.query;
     if (!accountId || typeof accountId !== 'string') {
       return res.status(400).json({ error: 'Missing accountId' });
     }
 
     try {
-      // Fetch account info
-      const info = await metaApiFetch(`/users/current/accounts/${accountId}/account-information`).catch(() => null);
-      
-      // Fetch positions
-      const positions = await metaApiFetch(`/users/current/accounts/${accountId}/positions`).catch(() => []);
-      
-      // Fetch history (last 30 days)
+      const encodedId = encodeURIComponent(accountId);
       const startTime = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
       const endTime = new Date().toISOString();
-      const history = await metaApiFetch(`/users/current/accounts/${accountId}/history-deals/time/${startTime}/${endTime}`).catch(() => []);
+
+      const [info, positions, history] = await Promise.all([
+        metaApiFetch(`/users/current/accounts/${encodedId}/account-information`).catch(() => null),
+        metaApiFetch(`/users/current/accounts/${encodedId}/positions`).catch(() => []),
+        metaApiFetch(`/users/current/accounts/${encodedId}/history-deals/time/${startTime}/${endTime}`).catch(() => []),
+      ]);
 
       res.json({ info, positions, history });
     } catch (error) {
@@ -564,20 +711,20 @@ export async function createViteApp() {
     }
   });
 
-  // Gemini Proxy Route to bypass regional blocks (VPN-free execution)
+  // Gemini AI Proxy Routes (VPN-free server execution)
   app.post('/api/gemini/analyze', analyzeHandler);
   app.post('/api/gemini/antigravity', antigravityHandler);
   app.post('/api/gemini/chat', chatHandler);
   app.post('/api/gemini/health-test', healthTestHandler);
+  app.post('/api/setup/scan', setupScanHandler);
+  app.post('/api/gemini/setup-plan', setupPlanHandler);
+  app.post('/api/gemini/tts', ttsHandler);
+  app.post('/api/gemini/embed', embedHandler);
 
-  // Deriv API Route
-  app.get('/api/derivData', derivHandler);
-  app.get('/api/derivTradeNotification', derivTradeNotificationHandler);
-
-  // Push Notification Route
-  app.post('/api/notifications/broadcast', async (req, res) => {
+  // Push Notification Broadcast Route (Admin Only)
+  app.post('/api/notifications/broadcast', verifyFirebaseBearer, requireAdmin, async (req, res) => {
     const { title, body, targetUserId } = req.body;
-    
+
     if (!admin.apps.length) {
       return res.status(500).json({ error: 'Firebase Admin not initialized' });
     }
@@ -588,20 +735,20 @@ export async function createViteApp() {
 
       try {
         if (targetUserId) {
-          const userDoc = await db.collection('users').doc(targetUserId).get();
+          const userDoc = await db.collection('users').doc(String(targetUserId)).get();
           if (userDoc.exists && userDoc.data()?.fcmToken) {
             tokens = [userDoc.data()?.fcmToken];
           }
         } else {
           const usersSnapshot = await db.collection('users').get();
-          tokens = usersSnapshot.docs.map(doc => doc.data().fcmToken).filter(Boolean);
+          tokens = usersSnapshot.docs.map((doc) => doc.data().fcmToken).filter(Boolean);
         }
       } catch (dbError) {
         console.error('Firestore query error:', dbError);
-        return res.status(500).json({ 
-          error: 'Failed to fetch tokens from database', 
+        return res.status(500).json({
+          error: 'Failed to fetch tokens from database',
           details: dbError instanceof Error ? dbError.message : String(dbError),
-          firestoreDatabaseId 
+          firestoreDatabaseId,
         });
       }
 
@@ -610,26 +757,25 @@ export async function createViteApp() {
       }
 
       const message = {
-        notification: { title, body },
-        tokens: tokens
+        notification: { title: String(title || 'GreyAlpha'), body: String(body || '') },
+        tokens,
       };
 
       try {
         const response = await admin.messaging().sendEachForMulticast(message);
-        console.log('FCM Broadcast response:', JSON.stringify(response));
         res.json({ success: true, response });
       } catch (fcmError) {
         console.error('FCM send error:', fcmError);
-        res.status(500).json({ 
-          error: 'FCM delivery failed', 
-          details: fcmError instanceof Error ? fcmError.message : String(fcmError) 
+        res.status(500).json({
+          error: 'FCM delivery failed',
+          details: fcmError instanceof Error ? fcmError.message : String(fcmError),
         });
       }
     } catch (error) {
       console.error('General notification route error:', error);
-      res.status(500).json({ 
-        error: 'Internal server error in notification route', 
-        details: error instanceof Error ? error.message : String(error) 
+      res.status(500).json({
+        error: 'Internal server error in notification route',
+        details: error instanceof Error ? error.message : String(error),
       });
     }
   });
@@ -637,39 +783,210 @@ export async function createViteApp() {
   // Trading Engine State
   const engineState = {
     isRunning: false,
-    accountId: null,
-    lastRun: null,
+    accountId: null as string | null,
+    lastRun: null as number | null,
     mode: 'manual',
     accountInfo: {
       balance: 0,
-      equity: 0
-    }
+      equity: 0,
+    },
   };
 
   // WebSocket handling
   if (wss) {
-    wss.on('connection', (ws: any) => {
-      console.log('Client connected');
-      
-      // Send initial state
-      ws.send(JSON.stringify({ type: 'ENGINE_STATE', state: engineState }));
-
-      ws.on('message', (message: any) => {
-        const data = JSON.parse(message.toString());
-        
-        if (data.type === 'TOGGLE_ENGINE') {
-          engineState.isRunning = data.isRunning;
-          engineState.accountId = data.accountId;
-          wss.clients.forEach((client: any) => client.send(JSON.stringify({ type: 'ENGINE_STATE', state: engineState })));
-        }
-        
-        if (data.type === 'SET_MODE') {
-          engineState.mode = data.mode;
-          wss.clients.forEach((client: any) => client.send(JSON.stringify({ type: 'ENGINE_STATE', state: engineState })));
-        }
+    wss.on('connection', async (ws: any, req: any) => {
+      ws.isAlive = true;
+      ws.on('pong', () => {
+        ws.isAlive = true;
+      });
+      ws.on('error', (wsErr: any) => {
+        console.warn('[WS Socket Error]:', wsErr?.message || wsErr);
       });
 
-      ws.on('close', () => console.log('Client disconnected'));
+      const url = req?.url || '';
+      if (url.includes('/live')) {
+        console.log('[LiveServer] Client connected for Gemini Live API');
+        let geminiSession: any = null;
+        let lastLiveErr: any = null;
+        const orderedLiveKeys = getOrderedKeysForLane('live');
+
+        for (const apiKey of orderedLiveKeys.slice(0, 5)) {
+          try {
+            const ai = new GoogleGenAI({
+              apiKey,
+              apiVersion: 'v1beta',
+              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+            });
+            geminiSession = await ai.live.connect({
+              model: 'gemini-3.8-live',
+              config: {
+                responseModalities: [Modality.AUDIO],
+                speechConfig: {
+                  voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+                },
+                outputAudioTranscription: {},
+                inputAudioTranscription: {},
+                systemInstruction: `You are Oracle, the apex neural quantitative trading core of GreyAlpha.
+When the user speaks, asks for trade setups or market analysis on any asset (e.g. EUR/USD, GBP/USD, Gold, US30, Synthetics, Cryptos), shares technical charts, or when screen share / optical visual telemetry is active:
+1. Provide precise scalping & day trading analysis.
+2. Formulate Buy-Side (above resistance trigger) and Sell-Side (below support trigger) levels with entry, stop loss, and take profits.
+3. You can invoke the 'generate_institutional_trade_setup' tool to retrieve live quantitative SMC levels for any asset ticker.
+4. You can navigate pages using tool 'navigate_to_page' with page argument ('home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups').
+5. You can fetch live market data using 'get_live_market_data' with symbol argument.`,
+                tools: [
+                  {
+                    functionDeclarations: [
+                      {
+                        name: 'navigate_to_page',
+                        description: 'Navigates to a specific section of the app.',
+                        parameters: {
+                          type: 'object',
+                          properties: {
+                            page: {
+                              type: 'string',
+                              description:
+                                "Page to open: 'home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups'",
+                            },
+                          },
+                          required: ['page'],
+                        },
+                      },
+                      {
+                        name: 'generate_institutional_trade_setup',
+                        description:
+                          'Generates an institutional 1M/5M/15M dual-scenario structural scalp/day trade setup with entry, stop loss, and take profit.',
+                        parameters: {
+                          type: 'object',
+                          properties: {
+                            symbol: {
+                              type: 'string',
+                              description: "Asset ticker (e.g. 'EURUSD', 'GBPUSD', 'XAUUSD', 'US30', 'BTCUSD')",
+                            },
+                            concept: { type: 'string' },
+                            bias: { type: 'string' },
+                            currentPrice: { type: 'number' },
+                          },
+                          required: ['symbol'],
+                        },
+                      },
+                      {
+                        name: 'get_live_market_data',
+                        description: 'Fetches real-time live Top-of-Book price and SMC technicals for an asset.',
+                        parameters: {
+                          type: 'object',
+                          properties: {
+                            symbol: {
+                              type: 'string',
+                              description: "Asset symbol (e.g. 'XAUUSD', 'US30', 'EURUSD', 'BTCUSD')",
+                            },
+                          },
+                          required: ['symbol'],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+              callbacks: {
+                onopen: () => {
+                  if (ws.readyState === 1) {
+                    ws.send(JSON.stringify({ type: 'open' }));
+                  }
+                },
+                onmessage: (message: LiveServerMessage) => {
+                  if (ws.readyState === 1) {
+                    ws.send(JSON.stringify({ type: 'message', message }));
+                  }
+                },
+                onerror: (err: any) => {
+                  console.error('[LiveServer] Gemini Live error:', err?.message || err);
+                  if (ws.readyState === 1) {
+                    ws.send(JSON.stringify({ type: 'error', error: err?.message || String(err) }));
+                  }
+                },
+                onclose: () => {
+                  if (ws.readyState === 1) {
+                    ws.send(JSON.stringify({ type: 'close' }));
+                  }
+                },
+              },
+            });
+
+            markKeyResult(apiKey);
+            console.log(`[LiveServer] Gemini Live session connected (key: ${keySuffix(apiKey)})`);
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({ type: 'open' }));
+            }
+            break;
+          } catch (liveErr: any) {
+            lastLiveErr = liveErr;
+            markKeyResult(apiKey, liveErr);
+            geminiSession = null;
+          }
+        }
+
+        if (!geminiSession && ws.readyState === 1) {
+          console.error('[LiveServer] Failed to connect to Gemini Live across pool:', lastLiveErr?.message || lastLiveErr);
+          ws.send(
+            JSON.stringify({ type: 'error', error: lastLiveErr?.message || 'Failed to connect to Live API' })
+          );
+        }
+
+        ws.on('message', async (message: any) => {
+          try {
+            const data = JSON.parse(message.toString());
+            if (!geminiSession) return;
+            if (data.type === 'realtimeInput' && data.data) {
+              await geminiSession.sendRealtimeInput(data.data);
+            } else if (data.type === 'clientContent' && data.data) {
+              await geminiSession.sendClientContent(data.data);
+            } else if (data.type === 'toolResponse' && data.data) {
+              await geminiSession.sendToolResponse(data.data);
+            } else if (data.audio) {
+              await geminiSession.sendRealtimeInput({
+                audio: { data: data.audio, mimeType: 'audio/pcm;rate=16000' },
+              });
+            }
+          } catch (e) {
+            console.error('[LiveServer] Error handling message:', e);
+          }
+        });
+
+        ws.on('close', () => {
+          if (geminiSession) {
+            try {
+              geminiSession.close();
+            } catch {}
+          }
+        });
+        return;
+      }
+
+      try {
+        ws.send(JSON.stringify({ type: 'ENGINE_STATE', state: engineState }));
+      } catch (err) {
+        console.warn('[WS] Failed to send initial engine state:', err);
+      }
+
+      ws.on('message', (message: any) => {
+        try {
+          const data = JSON.parse(message.toString());
+          if (!data || typeof data !== 'object') return;
+
+          if (data.type === 'TOGGLE_ENGINE' && typeof data.isRunning === 'boolean') {
+            engineState.isRunning = data.isRunning;
+            engineState.accountId = typeof data.accountId === 'string' ? data.accountId : null;
+            broadcastWs({ type: 'ENGINE_STATE', state: engineState });
+          }
+
+          if (data.type === 'SET_MODE' && ['manual', 'semi', 'auto'].includes(String(data.mode))) {
+            engineState.mode = String(data.mode);
+            broadcastWs({ type: 'ENGINE_STATE', state: engineState });
+          }
+        } catch (parseErr) {
+          console.warn('[WS] Malformed message received:', parseErr);
+        }
+      });
     });
   }
 
@@ -677,22 +994,17 @@ export async function createViteApp() {
   const monitorAccount = async () => {
     if (!engineState.isRunning || !engineState.accountId) return;
     try {
-      const accountInfo = await metaApiFetch(`/users/current/accounts/${engineState.accountId}/account-information`);
+      const accountInfo = await metaApiFetch(`/users/current/accounts/${encodeURIComponent(engineState.accountId)}/account-information`);
       const { balance, equity } = accountInfo;
-      
-      // Calculate drawdown percentage
-      const drawdown = ((balance - equity) / balance) * 100;
-      
+      const drawdown = balance > 0 ? ((balance - equity) / balance) * 100 : 0;
+
       if (drawdown > 3.5) {
         console.log(`Drawdown threshold exceeded (${drawdown.toFixed(2)}%), closing trades...`);
-        // Close all positions
-        await metaApiFetch(`/users/current/accounts/${engineState.accountId}/trade`, 'POST', { action: 'closeAll' });
-        
-        // Stop engine for safety
+        await metaApiFetch(`/users/current/accounts/${encodeURIComponent(engineState.accountId)}/trade`, 'POST', {
+          action: 'closeAll',
+        });
         engineState.isRunning = false;
-        if (wss) {
-          wss.clients.forEach((client: any) => client.send(JSON.stringify({ type: 'ENGINE_STATE', state: engineState })));
-        }
+        broadcastWs({ type: 'ENGINE_STATE', state: engineState });
       }
     } catch (error) {
       console.error('Error monitoring account:', error);
@@ -703,165 +1015,73 @@ export async function createViteApp() {
   const broadcastMarketData = async () => {
     try {
       const data = await fetchAssetSuggestions();
-      const message = JSON.stringify({ type: 'MARKET_DATA_UPDATE', data });
-      if (wss) {
-        wss.clients.forEach((client: any) => {
-          if (client.readyState === 1) { // OPEN
-            client.send(message);
-          }
-        });
-      }
+      broadcastWs({ type: 'MARKET_DATA_UPDATE', data });
     } catch (error) {
       console.error('Error broadcasting market data:', error);
     }
   };
 
-  // Check every 5 seconds
   if (!process.env.VERCEL) {
-    setInterval(monitorAccount, 5000);
-    setInterval(broadcastMarketData, 60 * 60 * 1000); // 1 hour
+    setInterval(monitorAccount, 5000).unref();
+    setInterval(broadcastMarketData, 60 * 60 * 1000).unref();
   }
 
-  // MarketAux News Proxy Route
+  // MarketAux News Proxy Route (60s SWR cached, 5s timeout)
   app.get('/api/news', async (req, res) => {
     const apiKey = process.env.MARKETAUX_API_KEY;
     if (!apiKey) {
       return res.status(200).json({
         isConfigured: false,
         message: 'MARKETAUX_API_KEY is not configured on the server. Please add it to your environment variables to enable live news streaming.',
-        data: []
+        data: [],
       });
     }
 
-    try {
-      const { search, symbols, countries } = req.query;
-      let url = `https://api.marketaux.com/v1/news/all?api_token=${apiKey}&language=en`;
-      
-      if (search) {
-        url += `&search=${encodeURIComponent(search as string)}`;
-      }
-      if (symbols) {
-        url += `&symbols=${encodeURIComponent(symbols as string)}`;
-      }
-      if (countries) {
-        url += `&countries=${encodeURIComponent(countries as string)}`;
-      }
+    const search = req.query.search ? String(req.query.search) : '';
+    const symbols = req.query.symbols ? String(req.query.symbols) : '';
+    const countries = req.query.countries ? String(req.query.countries) : '';
+    const cacheKey = `marketaux:${search}:${symbols}:${countries}`;
 
-      const response = await fetch(url);
-      if (!response.ok) {
-        throw new Error(`MarketAux responded with status ${response.status}`);
-      }
-      const data = await response.json();
-      res.json({
-        isConfigured: true,
-        data: data.data || []
-      });
+    try {
+      const payload = await cachedSingleFlight(
+        cacheKey,
+        60 * 1000,
+        300 * 1000,
+        async () => {
+          let url = `https://api.marketaux.com/v1/news/all?api_token=${apiKey}&language=en`;
+          if (search) url += `&search=${encodeURIComponent(search)}`;
+          if (symbols) url += `&symbols=${encodeURIComponent(symbols)}`;
+          if (countries) url += `&countries=${encodeURIComponent(countries)}`;
+
+          const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+          if (!response.ok) {
+            throw new Error(`MarketAux responded with status ${response.status}`);
+          }
+          const data = await response.json();
+          return {
+            isConfigured: true,
+            data: data.data || [],
+          };
+        },
+        { swr: true }
+      );
+      res.json(payload);
     } catch (error) {
       console.error('Error fetching MarketAux news:', error);
-      res.status(500).json({
+      res.status(502).json({
         isConfigured: true,
-        error: error instanceof Error ? error.message : 'Failed to fetch news from MarketAux'
+        error: error instanceof Error ? error.message : 'Failed to fetch news from MarketAux',
       });
     }
   });
 
-  // Live Economic Calendar endpoint using Gemini Google Search Grounding
-  app.get('/api/economic-calendar', async (req, res) => {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(200).json({
-        isLive: false,
-        message: 'GEMINI_API_KEY is not configured on the server. Displaying offline calendar.',
-        data: []
-      });
-    }
-
-    try {
-      const { clientDate } = req.query;
-      const baseDate = clientDate ? new Date(clientDate as string) : new Date();
-      
-      const dates = [];
-      const daysOfWeek = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-      const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-      
-      for (let i = 0; i < 4; i++) {
-        const d = new Date(baseDate);
-        d.setDate(baseDate.getDate() + i);
-        dates.push({
-          offset: i,
-          formatted: `${daysOfWeek[d.getDay()]}, ${months[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`
-        });
-      }
-
-      const datePrompts = dates.map(d => `Day ${d.offset}: ${d.formatted}`).join('\n');
-
-      const prompt = `You are a professional financial data parser. Your task is to fetch the ACTUAL, real-time live economic calendar releases (such as CPI, Unemployment, Interest Rate Decisions, NFP, GDP, etc.) for major currencies (USD, EUR, GBP, JPY, CAD, AUD) for the following exact dates:
-${datePrompts}
-
-Use Google Search grounding to find the actual figures, times, and consensus forecasts from trusted economic calendars (like Investing.com, Myfxbook, or ForexFactory).
-
-You MUST respond strictly with a JSON array matching the following TypeScript schema:
-interface EconomicEvent {
-    id: string; // Unique string starting with "evt-"
-    dayOffset: number; // 0 for Today, 1 for Tomorrow, 2 for Day 2, 3 for Day 3
-    time: string; // Event release time in 24-hour UTC format (e.g. "13:30" or "08:00")
-    currency: string; // e.g. "USD", "EUR", "GBP", "JPY", "CAD", "AUD"
-    event: string; // Name of the release (e.g. "Core CPI (MoM)")
-    importance: 'HIGH' | 'MEDIUM' | 'LOW'; // The actual importance / volatility classification
-    previous: string; // The previous release value (e.g. "0.3%", "228K", or "-")
-    forecast: string; // The forecasted/consensus value (e.g. "0.2%", "225K", or "-")
-    actual: string; // The actual released value if available (e.g. "0.1%"), or "Pending" if the event has not occurred yet
-    notes: string; // A high-quality explanation of what the event measures and how it dynamically affects the currency's trend.
-}
-
-Return ONLY the raw JSON array. Do not include any markdown backticks, explanations, or text outside of the JSON. If a date has no major events, omit events for that date, but try to find at least 4-8 significant events across these dates. Do not invent mock data; use the actual real calendar events retrieved from your search.`;
-
-      const ai = new GoogleGenAI({ 
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
-      });
-      
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents: prompt,
-        config: {
-          // tools: [{ googleSearch: {} }],
-          responseMimeType: "application/json"
-        },
-      });
-
-      const responseText = response.text || "[]";
-      let parsedData;
-      try {
-        parsedData = JSON.parse(responseText.trim());
-      } catch (parseErr) {
-        console.error("Failed to parse Gemini response as JSON. Response was:", responseText);
-        // Stripping markdown wrapper if any
-        const cleaned = responseText.replace(/```json/g, '').replace(/```/g, '').trim();
-        parsedData = JSON.parse(cleaned);
-      }
-
-      res.json({
-        isLive: true,
-        data: parsedData
-      });
-    } catch (error) {
-      console.error('Error fetching live economic calendar via Gemini search grounding:', error);
-      res.status(500).json({
-        isLive: false,
-        error: error instanceof Error ? error.message : 'Failed to retrieve live calendar data'
-      });
-    }
-  });
+  app.get('/api/economic-calendar', economicCalendarHandler);
+  app.post('/api/gemini/analyze-event', analyzeEventHandler);
+  app.get('/api/gemini/analyze-event/status', analyzeEventStatusHandler);
 
   if (process.env.VERCEL) {
     console.log('[Server] Running on Vercel, skipping listener');
   } else {
-    // Vite middleware for development
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
@@ -876,7 +1096,7 @@ Return ONLY the raw JSON array. Do not include any markdown backticks, explanati
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
-  
+
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`Server running on http://localhost:${PORT}`);
     });
@@ -885,9 +1105,10 @@ Return ONLY the raw JSON array. Do not include any markdown backticks, explanati
   return app;
 }
 
-// Support both export styles
 export default createViteApp;
 
-createViteApp().catch(err => {
-  console.error('[Server] Failed to start:', err);
-});
+if (!process.env.VERCEL) {
+  createViteApp().catch((err) => {
+    console.error('[Server] Failed to start:', err);
+  });
+}

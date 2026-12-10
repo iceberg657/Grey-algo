@@ -15,7 +15,8 @@
           "properties": {
             "autoTrade": { "type": "string", "enum": ["locked", "pending", "granted"] },
             "products": { "type": "string", "enum": ["locked", "pending", "granted"] },
-            "sniperLiveTrade": { "type": "string", "enum": ["locked", "pending", "granted"] }
+            "sniperLiveTrade": { "type": "string", "enum": ["locked", "pending", "granted"] },
+            "advancedStreaming": { "type": "string", "enum": ["locked", "pending", "granted"] }
           }
         },
         "mt5Credentials": {
@@ -23,9 +24,12 @@
           "properties": {
             "server": { "type": "string" },
             "login": { "type": "string" },
-            "password": { "type": "string", "description": "Encrypted password" }
+            "password": { "type": "string", "description": "Encrypted password" },
+            "accountId": { "type": "string" }
           }
         },
+        "fcmToken": { "type": "string" },
+        "updatedAt": { "type": "integer" },
         "createdAt": { "type": "integer" }
       },
       "required": ["uid", "email", "role", "analysisCount", "access", "createdAt"]
@@ -61,6 +65,13 @@
         "signal": { "type": "string", "enum": ["BUY", "SELL", "NEUTRAL"] },
         "timestamp": { "type": "integer" },
         "outcome": { "type": "string", "enum": ["Win", "Loss", "No Trade", "Pending"] },
+        "pnl": { "type": "number" },
+        "pips": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "lotSize": { "type": "number" },
+        "riskAmount": { "type": "number" },
+        "journaledAt": { "type": "integer" },
         "notes": { "type": "string" }
       },
       "required": ["uid", "asset", "signal", "timestamp", "outcome"]
@@ -248,6 +259,18 @@
     "/users/{userId}/trade_journals/{journalId}": {
       "schema": "TradeJournal",
       "description": "Stored trade journals for embeddings"
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": "object",
+      "description": "User-scoped blueprint and app settings"
+    },
+    "/users/{userId}/trade_notifications/{notificationId}": {
+      "schema": "object",
+      "description": "User trade alert notifications"
+    },
+    "/market_regimes/{regimeId}": {
+      "schema": "object",
+      "description": "System market regime snapshots"
     },
     "/neural_knowledge/{knowledgeId}": {
       "schema": "NeuralKnowledge",

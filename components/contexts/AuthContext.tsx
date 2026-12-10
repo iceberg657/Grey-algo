@@ -84,7 +84,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                             access: {
                                 autoTrade: 'locked',
                                 products: 'locked',
-                                sniperLiveTrade: 'locked'
+                                sniperLiveTrade: 'locked',
+                                advancedStreaming: 'locked'
                             },
                             createdAt: Date.now()
                         };

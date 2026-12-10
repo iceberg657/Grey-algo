@@ -1,4 +1,12 @@
-import { Type } from '@google/genai';
+export const Type = {
+  TYPE_UNSPECIFIED: 'TYPE_UNSPECIFIED',
+  STRING: 'STRING',
+  NUMBER: 'NUMBER',
+  INTEGER: 'INTEGER',
+  BOOLEAN: 'BOOLEAN',
+  ARRAY: 'ARRAY',
+  OBJECT: 'OBJECT',
+} as const;
 
 export const SignalDataSchema = {
   type: Type.OBJECT,
@@ -125,8 +133,27 @@ export const SignalDataSchema = {
             summary: { type: Type.STRING }
         }
     },
-    economicEvents: { type: Type.ARRAY, items: { type: Type.STRING } },
-    sources: { type: Type.ARRAY, items: { type: Type.STRING } },
+    economicEvents: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          date: { type: Type.STRING },
+          impact: { type: Type.STRING }
+        }
+      }
+    },
+    sources: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          uri: { type: Type.STRING }
+        }
+      }
+    },
     recommendedPositions: { type: Type.NUMBER },
     timingCalibration: {
         type: Type.OBJECT,
@@ -138,16 +165,12 @@ export const SignalDataSchema = {
             institutionalVolumeExpected: { type: Type.BOOLEAN },
             setupValidityDuration: { type: Type.STRING },
             triggerHourUtc: { type: Type.STRING }
-        },
-        required: ["optimalSession", "timeBasedEntryScore", "interestWindow", "hftActivityLevel", "institutionalVolumeExpected", "setupValidityDuration", "triggerHourUtc"]
+        }
     }
   },
   required: [
-    "signal", "confidence", "asset", "timeframe", "entryPoints", "entryType", 
-    "stopLoss", "takeProfits", "possiblePips", "winProbability", "triggerConditions", "reasoning", "confluenceMatrix",
-    "verificationProtocol", "invalidationScenario", "counterArgumentRejection", "marketStory", "neuralFilter",
-    "candlestickPatterns", "confirmationPattern", "demandSupplyZones", "fundamentalContext", "institutionalDrivers",
-    "fundamentalDrivers", "sentiment", "timeframeRationale", "timingCalibration"
+    "signal", "confidence", "asset", "timeframe", "entryPoints", "entryType",
+    "stopLoss", "takeProfits", "reasoning", "marketStory", "sentiment"
   ]
 };
 
@@ -200,8 +223,7 @@ export const SniperDataSchema = {
             institutionalVolumeExpected: { type: Type.BOOLEAN },
             setupValidityDuration: { type: Type.STRING },
             triggerHourUtc: { type: Type.STRING }
-        },
-        required: ["optimalSession", "timeBasedEntryScore", "interestWindow", "hftActivityLevel", "institutionalVolumeExpected", "setupValidityDuration", "triggerHourUtc"]
+        }
     },
     trendLines: {
         type: Type.ARRAY,
@@ -215,8 +237,7 @@ export const SniperDataSchema = {
                 priceEnd: { type: Type.NUMBER },
                 timeframe: { type: Type.STRING },
                 description: { type: Type.STRING }
-            },
-            required: ["name", "type", "slope", "priceStart", "priceEnd", "timeframe", "description"]
+            }
         },
         nullable: true
     },
@@ -231,15 +252,14 @@ export const SniperDataSchema = {
                 takeProfit: { type: Type.NUMBER },
                 lotSizePercentage: { type: Type.NUMBER },
                 reasoning: { type: Type.STRING }
-            },
-            required: ["levelName", "triggerPrice", "stopLoss", "takeProfit", "lotSizePercentage", "reasoning"]
+            }
         },
         nullable: true
     }
   },
   required: [
-    "signal", "confidence", "asset", "timeframe", "entryRange", "entryType", 
-    "stopLoss", "takeProfits", "formattedLotSize", "recommendedPositions", "positionLotSize", "reasoning", "checklist", "triggerConditions", "timingCalibration"
+    "signal", "confidence", "asset", "timeframe", "entryRange", "entryType",
+    "stopLoss", "takeProfits", "reasoning"
   ]
 };
 

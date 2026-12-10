@@ -1,6 +1,5 @@
 
 import React, { useState, useCallback, useEffect, type ErrorInfo, type ReactNode, Component } from 'react';
-import { TradeHistory } from './components/TradeHistory';
 import { TradeJournal } from './components/TradeJournal';
 import { LoginPage } from './components/LoginPage';
 import { SignUpPage } from './components/SignUpPage';
@@ -13,8 +12,6 @@ import { AdminPanel } from './components/AdminPanel';
 import { AutoTradePage } from './components/AutoTradePage';
 import { SniperLiveTrade } from './components/SniperLiveTrade';
 import { TradingBlueprintPage } from './components/TradingBlueprintPage';
-import { TradeNotificationPage } from './components/TradeNotificationPage';
-import { GlobalNotificationEngine } from './components/GlobalNotificationEngine';
 import { useAuth } from './hooks/useAuth';
 import { saveAnalysis } from './services/historyService';
 import type { SignalData, ChatMessage, AnalysisRequest } from './types';
@@ -33,6 +30,7 @@ import {
   collection, 
   query as firestoreQuery, 
   orderBy, 
+  limitToLast,
   addDoc, 
   deleteDoc, 
   getDocs, 
@@ -46,9 +44,12 @@ import { requestNotificationPermission, onMessageListener } from './services/not
 import { SplashScreen } from './components/SplashScreen';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { SettingsModal } from './components/SettingsModal';
+import { StructuralSetupsPage } from './components/StructuralSetupsPage';
+import { EventPage } from './components/EventPage';
+import { MobileNavigation } from './components/MobileNavigation';
 
 type AuthPage = 'login' | 'signup';
-type AppView = 'landing' | 'auth' | 'home' | 'analysis' | 'history' | 'chat' | 'products' | 'session' | 'journal' | 'admin' | 'autotrade' | 'sniper' | 'blueprint' | 'notifications';
+type AppView = 'landing' | 'auth' | 'home' | 'analysis' | 'history' | 'chat' | 'products' | 'session' | 'journal' | 'admin' | 'autotrade' | 'sniper' | 'blueprint' | 'setups' | 'event';
 
 // Storage keys
 const CHAT_STORAGE_KEY = 'greyquant_chat';
@@ -139,6 +140,48 @@ const App: React.FC = () => {
         }
     }, [isLoggedIn, loading, userMetadata?.uid]);
 
+    // Global subtle 30% scroll-reveal animation across cards and sections
+    useEffect(() => {
+        if (typeof window === 'undefined' || !('IntersectionObserver' in window)) return;
+        const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        if (prefersReduced) return;
+
+        const observer = new IntersectionObserver(
+            (entries) => {
+                entries.forEach((entry) => {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add('scroll-reveal-active');
+                        observer.unobserve(entry.target);
+                    }
+                });
+            },
+            { threshold: 0.08, rootMargin: '0px 0px -24px 0px' }
+        );
+
+        const scanAndObserve = () => {
+            const candidates = document.querySelectorAll(
+                'main > *, main .liquid-glass, main .tech-glass-card, main .rounded-2xl, main .rounded-3xl'
+            );
+            candidates.forEach((el) => {
+                if (el.classList.contains('scroll-reveal-bound')) return;
+                el.classList.add('scroll-reveal-bound');
+                const rect = el.getBoundingClientRect();
+                if (rect.top < window.innerHeight * 0.92) {
+                    el.classList.add('scroll-reveal-active');
+                } else {
+                    el.classList.add('scroll-reveal-pending');
+                    observer.observe(el);
+                }
+            });
+        };
+
+        const timer = window.setTimeout(scanAndObserve, 120);
+        return () => {
+            window.clearTimeout(timer);
+            observer.disconnect();
+        };
+    }, [appView, isLoggedIn]);
+
     const handleOnboardingComplete = () => {
         localStorage.setItem(`greyalpha_onboarding_${userMetadata?.uid || 'guest'}`, 'true');
         setShowOnboarding(false);
@@ -205,27 +248,31 @@ const App: React.FC = () => {
     useEffect(() => {
         const checkConnectivity = async () => {
             try {
-                // Try to fetch a small doc from Firestore to check connectivity
+                if (!isLoggedIn) {
+                    const res = await fetch('/health', { signal: AbortSignal.timeout(4000) });
+                    setIsFirebaseConnected(res.ok);
+                    return;
+                }
                 const { getDoc, doc } = await import('firebase/firestore');
                 const timeoutPromise = new Error('timeout');
                 const checkPromise = getDoc(doc(db, 'admin_settings', 'system'));
-                
-                const result = await Promise.race([
+
+                await Promise.race([
                     checkPromise,
                     new Promise((_, reject) => setTimeout(() => reject(timeoutPromise), 5000))
                 ]);
-                
+
                 setIsFirebaseConnected(true);
             } catch (e) {
-                console.warn("Firebase connectivity check failed. VPN might be required.", e);
+                console.warn("Connectivity check notice:", e);
                 setIsFirebaseConnected(false);
             }
         };
 
         checkConnectivity();
-        const interval = setInterval(checkConnectivity, 30000); // Check every 30s
+        const interval = setInterval(checkConnectivity, 30000);
         return () => clearInterval(interval);
-    }, []);
+    }, [isLoggedIn]);
 
     // State to handle redirects to chat with a prompt
     const [pendingChatQuery, setPendingChatQuery] = useState<string | null>(null);
@@ -238,7 +285,7 @@ const App: React.FC = () => {
 
         const path = `users/${userMetadata.uid}/chat_messages`;
         const chatRef = collection(db, 'users', userMetadata.uid, 'chat_messages');
-        const q = firestoreQuery(chatRef, orderBy('timestamp', 'asc'));
+        const q = firestoreQuery(chatRef, orderBy('timestamp', 'asc'), limitToLast(100));
 
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const messages = snapshot.docs.map(doc => ({
@@ -358,12 +405,16 @@ const App: React.FC = () => {
         navigateTo('sniper');
     };
 
+    const handleNavigateToSetups = () => {
+        navigateTo('setups');
+    };
+
     const handleNavigateToBlueprint = () => {
         navigateTo('blueprint');
     };
 
-    const handleNavigateToNotifications = () => {
-        navigateTo('notifications');
+    const handleNavigateToEvent = () => {
+        navigateTo('event');
     };
 
     const handleBackFromAnalysis = () => {
@@ -512,8 +563,9 @@ const App: React.FC = () => {
                     onNavigateToAdmin={handleNavigateToAdmin}
                     onNavigateToAutoTrade={handleNavigateToAutoTrade}
                     onNavigateToSniper={handleNavigateToSniper}
+                    onNavigateToSetups={handleNavigateToSetups}
                     onNavigateToBlueprint={handleNavigateToBlueprint}
-                    onNavigateToNotifications={handleNavigateToNotifications}
+                    onNavigateToEvent={handleNavigateToEvent}
                     onOpenSettings={() => setShowSettings(true)}
                     onAssetSelect={handleAssetSelect}
                     userMetadata={userMetadata}
@@ -556,47 +608,7 @@ const App: React.FC = () => {
             break;
         case 'journal':
             content = (
-                <div className="min-h-screen text-gray-800 dark:text-dark-text font-sans flex flex-col transition-colors duration-300 animate-fade-in">
-                    <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 flex-grow flex flex-col">
-                        <header className="relative mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                            <div className="flex items-center justify-between sm:justify-start gap-4 w-full sm:w-auto">
-                                <button onClick={handleNavigateToHome} className="flex items-center text-sm font-semibold text-gray-600 dark:text-green-400 hover:underline">
-                                    <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-                                    </svg>
-                                    Back
-                                </button>
-                                <button
-                                    onClick={handleLogout}
-                                    className="sm:hidden text-gray-500 dark:text-green-400 hover:text-gray-900 dark:hover:text-green-300 transition-colors text-sm font-medium"
-                                    aria-label="Logout"
-                                >
-                                    Logout
-                                </button>
-                            </div>
-                            <h1 className="text-lg sm:text-xl md:text-2xl font-bold text-gray-800 dark:text-green-400 text-center sm:text-left flex-grow">
-                                Trade Journal & Neural Lessons
-                            </h1>
-                            <div className="hidden sm:flex items-center space-x-2">
-                                <button
-                                    onClick={handleLogout}
-                                    className="text-gray-500 dark:text-green-400 hover:text-gray-900 dark:hover:text-green-300 transition-colors text-sm font-medium"
-                                    aria-label="Logout"
-                                >
-                                    Logout
-                                </button>
-                            </div>
-                        </header>
-                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                            <div className="lg:col-span-2">
-                                <TradeHistory />
-                            </div>
-                            <div className="lg:col-span-1">
-                                <TradeJournal />
-                            </div>
-                        </div>
-                    </div>
-                </div>
+                <TradeJournal onBack={handleNavigateToHome} onLogout={handleLogout} />
             );
             break;
         case 'analysis':
@@ -640,9 +652,23 @@ const App: React.FC = () => {
                 />
             );
             break;
-        case 'notifications':
+        case 'setups':
             content = (
-                <TradeNotificationPage onBack={handleNavigateToHome} userMetadata={userMetadata} />
+                <StructuralSetupsPage 
+                    onBack={handleNavigateToHome} 
+                    userMetadata={userMetadata} 
+                />
+            );
+            break;
+        case 'event':
+            content = (
+                <EventPage 
+                    onBack={handleNavigateToHome}
+                    onNavigateToChat={(query) => {
+                        if (query) setPendingChatQuery(query);
+                        setAppView('chat');
+                    }}
+                />
             );
             break;
         default:
@@ -656,12 +682,6 @@ const App: React.FC = () => {
 
     return (
         <ErrorBoundary>
-            {isLoggedIn && (
-                <GlobalNotificationEngine 
-                    userMetadata={userMetadata} 
-                    onNavigateToNotifications={handleNavigateToNotifications} 
-                />
-            )}
             {showSplash && <SplashScreen onComplete={() => setShowSplash(false)} />}
             
             <AnimatePresence>
@@ -726,6 +746,15 @@ const App: React.FC = () => {
                     </AnimatePresence>
                 </div>
             </div>
+
+            <MobileNavigation
+                currentView={appView}
+                onNavigate={(view) => setAppView(view)}
+                onLogout={handleLogout}
+                onOpenSettings={() => setShowSettings(true)}
+                userMetadata={userMetadata}
+                isAdmin={userMetadata?.role === 'admin'}
+            />
         </ErrorBoundary>
     );
 };

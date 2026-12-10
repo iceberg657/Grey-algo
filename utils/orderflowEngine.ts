@@ -1,8 +1,9 @@
 import type { OHLC } from './quantEngine';
-import { globalOrderFlowEngine, OrderFlowAbsorptionSignal, OrderFlowMetricsResult } from './orderFlowEngine';
+import { globalOrderFlowEngine, OrderFlowAbsorptionSignal, OrderFlowMetricsResult } from './orderFlowCore';
+import { detectRealVolumeAvailability } from './analyticsFoundation';
 
-export { globalOrderFlowEngine, OrderFlowEngine, calculateSessionRanges, calculateSessionOpeningAnchors } from './orderFlowEngine';
-export type { OrderFlowAbsorptionSignal, OrderFlowMetricsResult, L2DepthSnapshot, SessionRange, SessionOpeningAnchor, MonitoredSessionZone, SessionAnchorAnalysis } from './orderFlowEngine';
+export { globalOrderFlowEngine, OrderFlowEngine, calculateSessionRanges, calculateSessionOpeningAnchors } from './orderFlowCore';
+export type { OrderFlowAbsorptionSignal, OrderFlowMetricsResult, L2DepthSnapshot, SessionRange, SessionOpeningAnchor, MonitoredSessionZone, SessionAnchorAnalysis } from './orderFlowCore';
 
 export interface OrderflowMetrics {
     buyingPressure: number;
@@ -224,28 +225,30 @@ export const calculateL2OrderbookMetrics = (
 // Scans historical candles for high-volume, compressed range bars representing large order absorption
 export const detectAbsorptions = (candles: OHLC[]): AbsorptionLevel[] => {
     if (!candles || candles.length < 15) return [];
+    if (!detectRealVolumeAvailability(candles).available) return [];
 
     const absorptions: AbsorptionLevel[] = [];
     
-    // Calculate average volume & candle range (high-low) over the last 15 candles
+    // Calculate average volume & candle range (high-low) over the candles
     let totalVolume = 0;
     let totalRange = 0;
     
     candles.forEach(c => {
-        totalVolume += (c as any).tick_volume || (c as any).volume || 1;
+        totalVolume += Number((c as any).tick_volume ?? (c as any).volume ?? 0);
         totalRange += (c.high - c.low) || 0.0001;
     });
 
     const avgVolume = totalVolume / candles.length;
     const avgRange = totalRange / candles.length;
+    if (avgVolume <= 0) return [];
 
     // Detect absorption nodes
     for (let i = 2; i < candles.length; i++) {
         const c = candles[i];
-        const vol = (c as any).tick_volume || (c as any).volume || 1;
+        const vol = Number((c as any).tick_volume ?? (c as any).volume ?? 0);
         const range = c.high - c.low;
 
-        if (range === 0) continue;
+        if (range === 0 || vol <= 0) continue;
 
         // Condition 1: High Volume (at least 1.5x average)
         // Condition 2: Compressed candle range (spread is below average or open/close are extremely close relative to volume)

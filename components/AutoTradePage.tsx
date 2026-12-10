@@ -1,6 +1,7 @@
 import React from 'react';
 import { motion } from 'motion/react';
 import { ThemeToggleButton } from './ThemeToggleButton';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { UserMetadata } from '../types';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -167,34 +168,32 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({ onBack, userMetada
     );
 
     return (
-        <div className="min-h-screen text-gray-800 dark:text-dark-text font-sans flex flex-col transition-colors duration-300 animate-fade-in bg-slate-50/15 dark:bg-[#070b14]/50 backdrop-blur-xl">
-            <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 flex-grow flex flex-col">
-                <header className="relative mb-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="flex items-center justify-between sm:justify-start gap-4 w-full sm:w-auto">
-                        <button onClick={onBack} className="flex items-center text-sm font-semibold text-gray-600 dark:text-green-400 hover:underline">
+        <div className="min-h-screen w-full text-gray-800 dark:text-dark-text font-sans flex flex-col transition-colors duration-300 animate-fade-in bg-slate-50/15 dark:bg-[#070b14]/50 backdrop-blur-xl pb-24 md:pb-8">
+            <div className="w-full max-w-7xl mx-auto p-2.5 sm:p-6 lg:px-8 flex-grow flex flex-col">
+                <header className="sticky top-0 z-50 mb-4 sm:mb-6 flex items-center justify-between gap-2 sm:gap-4 px-3 py-2.5 rounded-2xl liquid-glass">
+                    <div className="flex items-center justify-between sm:justify-start gap-2 sm:gap-4">
+                        <button onClick={onBack} className="flex items-center text-xs sm:text-sm font-bold text-slate-700 dark:text-emerald-400 hover:underline cursor-pointer">
                             <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                             </svg>
                             Back
                         </button>
-                        <div className="sm:hidden">
-                            <ThemeToggleButton />
-                        </div>
                     </div>
-                    <div className="text-center flex-grow">
-                        <h1 className="text-xl sm:text-2xl md:text-3xl font-black text-gray-800 dark:text-white uppercase tracking-widest">
+                    <div className="text-center flex-grow min-w-0">
+                        <h1 className="text-base sm:text-2xl lg:text-3xl font-black text-slate-900 dark:text-white uppercase tracking-wider truncate">
                             Auto Trade Center
                         </h1>
-                        <p className="text-[10px] sm:text-xs font-bold text-green-600 dark:text-green-400 uppercase tracking-[0.3em] mt-1">
+                        <p className="text-[9px] sm:text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-[0.25em] hidden sm:block">
                             Algorithmic Trading Hub
                         </p>
                     </div>
-                    <div className="hidden sm:block">
+                    <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                        <FullscreenToggleButton />
                         <ThemeToggleButton />
                     </div>
                 </header>
 
-                <div className="bg-white/80 dark:bg-slate-900/40 backdrop-blur-xl p-6 rounded-2xl border border-gray-200 dark:border-white/10 shadow-[0_8px_32px_0_rgba(0,0,0,0.3)]">
+                <div className="liquid-glass p-3.5 sm:p-6 rounded-2xl sm:rounded-3xl">
                     {accessStatus === 'locked' && renderLocked()}
                     {accessStatus === 'pending' && renderPending()}
                     {accessStatus === 'granted' && renderGranted()}

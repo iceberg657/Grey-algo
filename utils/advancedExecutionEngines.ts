@@ -1,4 +1,10 @@
 import { WeightedScore } from './quantEngine';
+import {
+    computeFullTechnicalFoundation,
+    detectRealVolumeAvailability,
+    evaluateEma200Trend,
+    FoundationCandle,
+} from './analyticsFoundation';
 
 export type OrderSignal = 'BUY' | 'SELL';
 export type StrategyTier = 'A+' | 'A' | 'B+' | 'B' | 'C' | 'NO TRADE';
@@ -166,7 +172,7 @@ export class QuantMath {
         lows: number[], 
         closes: number[], 
         volumes: number[]
-    ): { vwap: number[]; upperBand1: number[]; lowerBand1: number[]; upperBand2: number[]; lowerBand2: number[]; stdDev: number[] } {
+    ): { vwap: number[]; upperBand1: number[]; lowerBand1: number[]; upperBand2: number[]; lowerBand2: number[]; stdDev: number[]; volumeAvailable: boolean } {
         const len = closes.length;
         const vwap: number[] = new Array(len).fill(0);
         const upperBand1: number[] = new Array(len).fill(0);
@@ -175,7 +181,12 @@ export class QuantMath {
         const lowerBand2: number[] = new Array(len).fill(0);
         const stdDevArr: number[] = new Array(len).fill(0);
 
-        if (len === 0) return { vwap, upperBand1, lowerBand1, upperBand2, lowerBand2, stdDev: stdDevArr };
+        if (len === 0) return { vwap, upperBand1, lowerBand1, upperBand2, lowerBand2, stdDev: stdDevArr, volumeAvailable: false };
+
+        const volCheck = detectRealVolumeAvailability(volumes.map(v => ({ close: 0, high: 0, low: 0, volume: v })));
+        if (!volCheck.available) {
+            return { vwap, upperBand1, lowerBand1, upperBand2, lowerBand2, stdDev: stdDevArr, volumeAvailable: false };
+        }
 
         let cumVolume = 0;
         let cumVolumePrice = 0;
@@ -185,7 +196,7 @@ export class QuantMath {
             const high = highs[i] ?? closes[i];
             const low = lows[i] ?? closes[i];
             const close = closes[i];
-            const vol = (volumes[i] && volumes[i] > 0) ? volumes[i] : 1;
+            const vol = volumes[i] && volumes[i] > 0 ? volumes[i] : 0;
 
             const typicalPrice = (high + low + close) / 3;
             typicalPrices.push(typicalPrice);
@@ -212,7 +223,7 @@ export class QuantMath {
             lowerBand2[i] = currentVwap - 2 * currentStdDev;
         }
 
-        return { vwap, upperBand1, lowerBand1, upperBand2, lowerBand2, stdDev: stdDevArr };
+        return { vwap, upperBand1, lowerBand1, upperBand2, lowerBand2, stdDev: stdDevArr, volumeAvailable: true };
     }
 
     /**
@@ -407,12 +418,15 @@ export class SMTEngine {
             breakdown.push("Discount Structural Anomalies Discovered; Awaiting BOS Displacement");
         }
 
-        // 4. Macro Trend Bias Matrix
+        // 4. Macro Trend Bias Matrix (200 EMA Primary Anchor)
         let globalTrend = 0;
-        const rollingHTFMean = QuantMath.calculateMean(gu.closes.slice(-20));
-        if (gu.closes[t] > rollingHTFMean) {
+        const ema200Eval = evaluateEma200Trend(guSeries.bars as unknown as FoundationCandle[]);
+        if (ema200Eval.trendBias === 'BULLISH') {
             globalTrend = 20;
-            breakdown.push("Structural Trend Alignment Bias: Bullish");
+            breakdown.push(`200 EMA Trend Alignment: BULLISH (${ema200Eval.slopeDirection}, Price ${ema200Eval.distancePct >= 0 ? '+' : ''}${ema200Eval.distancePct.toFixed(2)}% vs 200 EMA)`);
+        } else if (ema200Eval.trendBias === 'BEARISH') {
+            globalTrend = 10;
+            breakdown.push(`200 EMA Trend Alignment: BEARISH (${ema200Eval.slopeDirection}, Price ${ema200Eval.distancePct.toFixed(2)}% vs 200 EMA)`);
         }
 
         const totalScore = smcStructure + volumeProfile + globalTrend + newsSentiment + sessionTiming;
@@ -799,62 +813,73 @@ export class SingleAssetRegimeEngine {
             return { grade: 'NO TRADE', breakdown: ["Insufficient data for regime analysis."] };
         }
 
-        const ema20 = QuantMath.calculateEMA(data.closes, 20);
-        const ema50 = QuantMath.calculateEMA(data.closes, 50);
-        
-        const currentEma20 = ema20[t];
-        const currentEma50 = ema50[t];
-        const prevEma20 = ema20[t-1];
-        
-        const currentPrice = data.closes[t];
-        const trendDir = currentEma20 > currentEma50 ? 'BUY' : 'SELL';
-        
-        const ema20Dir = currentEma20 > prevEma20 ? 'UP' : 'DOWN';
-        const ema50Dir = currentEma50 > ema50[t-1] ? 'UP' : 'DOWN';
-        
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
+        const trendDir: 'BUY' | 'SELL' =
+            foundation.ema200.trendBias === 'BULLISH'
+                ? 'BUY'
+                : foundation.ema200.trendBias === 'BEARISH'
+                    ? 'SELL'
+                    : (foundation.ema200.ema20 ?? data.closes[t]) >= (foundation.ema200.ema50 ?? data.closes[t])
+                        ? 'BUY'
+                        : 'SELL';
+
         let globalTrend = 0;
         let smcStructure = 0;
-        
-        if (currentPrice > currentEma20 && currentEma20 > currentEma50 && ema20Dir === 'UP' && ema50Dir === 'UP') {
-            globalTrend = 20;
-            breakdown.push(`STRONG BULLISH REGIME: Price > EMA20 > EMA50. Buyers are in control. High probability BUY.`);
-            smcStructure = 20;
-        } else if (currentPrice < currentEma20 && currentEma20 < currentEma50 && ema20Dir === 'DOWN' && ema50Dir === 'DOWN') {
-            globalTrend = 20;
-            breakdown.push(`STRONG BEARISH REGIME: Price < EMA20 < EMA50. Sellers are in control. High probability SELL.`);
-            smcStructure = 20;
-        } else if (ema20Dir === 'UP' && ema50Dir === 'DOWN') {
-            globalTrend = 10;
-            breakdown.push(`COUNTER-TREND PULLBACK (Scenario A): 20 EMA is UP, but 50 EMA is DOWN. Short-term rallying, but HTF trend is falling. High probability SELL near 50 EMA. If buying, use tight targets.`);
-            smcStructure = 10;
-        } else if (ema20Dir === 'DOWN' && ema50Dir === 'UP') {
-            globalTrend = 10;
-            breakdown.push(`BULLISH DIP / RETRACEMENT (Scenario B): 20 EMA is DOWN, but 50 EMA is UP. Short-term dipping, but HTF trend is bullish. High probability BUY near 50 EMA. Shorting carries high risk.`);
-            smcStructure = 10;
+
+        const ema200Val = foundation.ema200.ema200;
+        const ema200Tag = ema200Val ? ema200Val.toFixed(4) : 'N/A';
+
+        if (foundation.ema200.trendBias === 'BULLISH' && foundation.ema200.slopeDirection === 'RISING') {
+            globalTrend = 22;
+            smcStructure = foundation.structure.bos.detected && foundation.structure.bos.direction === 'BULLISH' ? 24 : 18;
+            breakdown.push(`200 EMA BULLISH REGIME: Price ${foundation.ema200.distancePct >= 0 ? '+' : ''}${foundation.ema200.distancePct.toFixed(2)}% above rising 200 EMA (${ema200Tag}). Structure: ${foundation.structure.swingRegime}.`);
+        } else if (foundation.ema200.trendBias === 'BEARISH' && foundation.ema200.slopeDirection === 'FALLING') {
+            globalTrend = 22;
+            smcStructure = foundation.structure.bos.detected && foundation.structure.bos.direction === 'BEARISH' ? 24 : 18;
+            breakdown.push(`200 EMA BEARISH REGIME: Price ${foundation.ema200.distancePct.toFixed(2)}% below falling 200 EMA (${ema200Tag}). Structure: ${foundation.structure.swingRegime}.`);
+        } else if (foundation.ema200.trendBias !== 'NEUTRAL') {
+            globalTrend = 14;
+            smcStructure = foundation.structure.choch.detected ? 16 : 10;
+            breakdown.push(`200 EMA ${foundation.ema200.trendBias} PULLBACK/CONSOLIDATION (${foundation.ema200.slopeDirection}) • ${foundation.structure.choch.label}.`);
         } else {
-            globalTrend = 5;
-            breakdown.push(`CHOPPY REGIME: Price oscillating around mean-reversion bands. Wait for clear structure.`);
-            smcStructure = 5;
+            globalTrend = 6;
+            smcStructure = 6;
+            breakdown.push(`CHOPPY REGIME around 200 EMA (${ema200Tag}) • RSI(14): ${foundation.momentum.rsi14.toFixed(1)} (${foundation.momentum.rsiState}).`);
         }
-        
-        const atr = QuantMath.calculateATR(data.highs, data.lows, data.closes, 14);
-        const currentAtr = atr[t];
-        const prevAtr = atr[t-1];
-        
+
+        if (foundation.structure.liquiditySweep.detected) {
+            smcStructure = Math.min(30, smcStructure + 6);
+            breakdown.push(`LIQUIDITY SWEEP: ${foundation.structure.liquiditySweep.label}.`);
+        }
+
+        const atr14 = foundation.momentum.atr14;
+        const atrPct = foundation.momentum.atrPct;
+        const rsi14 = foundation.momentum.rsi14;
+        breakdown.push(`MOMENTUM & VOLATILITY: RSI(14)=${rsi14.toFixed(1)} [${foundation.momentum.rsiState}] | ATR(14)=${atr14.toFixed(5)} (${atrPct.toFixed(3)}%, ${foundation.momentum.volatilityRegime}).`);
+
+        // Conditional Volume (only scored when genuine volume telemetry exists)
         let volumeProfile = 0;
-        if (currentAtr > prevAtr * 1.1) {
-            volumeProfile = 20;
-            breakdown.push(`VOLATILITY EXPANSION: ATR is rising exponentially (Breakout imminent).`);
-        } else if (currentAtr < prevAtr * 0.9) {
-            volumeProfile = 5;
-            breakdown.push(`VOLATILITY CONTRACTION: ATR is dropping (Consolidation).`);
+        const volumeAvailable = foundation.volume.available;
+        if (volumeAvailable) {
+            if (foundation.volume.trend === 'SURGING') {
+                volumeProfile = 20;
+                breakdown.push(`VOLUME SURGE CONFIRMED: RVOL ${foundation.volume.rvol.toFixed(2)}x (${foundation.volume.source}).`);
+            } else if (foundation.volume.trend === 'DECLINING') {
+                volumeProfile = 8;
+                breakdown.push(`VOLUME FADING: RVOL ${foundation.volume.rvol.toFixed(2)}x.`);
+            } else {
+                volumeProfile = 14;
+                breakdown.push(`VOLUME NORMAL: RVOL ${foundation.volume.rvol.toFixed(2)}x (${foundation.volume.source}).`);
+            }
         } else {
-            volumeProfile = 15;
-            breakdown.push(`VOLATILITY STABLE.`);
+            breakdown.push(`VOLUME TELEMETRY UNAVAILABLE on current feed — scored purely on 200 EMA, RSI/ATR & Market Structure.`);
         }
-        
+
         let sessionTiming = 15;
-        
+
         let l2Bonus = 0;
         let l2Notes = '';
         if (depth && (depth.bids?.length || depth.asks?.length)) {
@@ -864,26 +889,26 @@ export class SingleAssetRegimeEngine {
             const totalAsks = asks.reduce((sum, a) => sum + (a[1] || 0), 0);
             const totalDepth = totalBids + totalAsks;
             if (totalDepth > 0) {
-                const l2Imbalance = (totalBids - totalAsks) / totalDepth; // -1 to +1
+                const l2Imbalance = (totalBids - totalAsks) / totalDepth;
                 const imbalancePercent = l2Imbalance * 100;
-                
+
                 if (trendDir === 'BUY') {
                     if (l2Imbalance > 0.15) {
                         l2Bonus = 15;
-                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Bids dominate asks by ${imbalancePercent.toFixed(1)}%. Real-time support confirms institutional buying volume (+15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Bids dominate asks by ${imbalancePercent.toFixed(1)}% (+15).`;
                     } else if (l2Imbalance < -0.15) {
                         l2Bonus = -15;
-                        l2Notes = `L2 ORDERBOOK CONFLICT: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}%. Strong selling walls indicate structural exhaustion (-15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLICT: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}% (-15).`;
                     } else {
                         l2Notes = `L2 ORDERBOOK BALANCED: No dominant side.`;
                     }
-                } else if (trendDir === 'SELL') {
+                } else {
                     if (l2Imbalance < -0.15) {
                         l2Bonus = 15;
-                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}%. Real-time resistance confirms institutional selling volume (+15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}% (+15).`;
                     } else if (l2Imbalance > 0.15) {
                         l2Bonus = -15;
-                        l2Notes = `L2 ORDERBOOK CONFLICT: Bids dominate asks by ${imbalancePercent.toFixed(1)}%. Strong buying walls indicate short-covering exhaustion (-15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLICT: Bids dominate asks by ${imbalancePercent.toFixed(1)}% (-15).`;
                     } else {
                         l2Notes = `L2 ORDERBOOK BALANCED: No dominant side.`;
                     }
@@ -891,12 +916,11 @@ export class SingleAssetRegimeEngine {
             }
         }
 
-        const rawScore = globalTrend + smcStructure + volumeProfile + newsSentiment + sessionTiming;
-        const totalScore = Math.max(0, Math.min(100, rawScore + l2Bonus));
-        if (l2Notes) {
-            breakdown.push(l2Notes);
-        }
-        
+        const coreScore = globalTrend + smcStructure + newsSentiment + sessionTiming;
+        const normalizedBase = volumeAvailable ? coreScore + volumeProfile : Math.round((coreScore / 85) * 100);
+        const totalScore = Math.max(0, Math.min(100, normalizedBase + l2Bonus));
+        if (l2Notes) breakdown.push(l2Notes);
+
         let grade: StrategyTier = 'NO TRADE';
         let suggestedRiskPercent = 0;
 
@@ -918,38 +942,44 @@ export class SingleAssetMomentumEngine {
         const data = QuantMath.extractArrays(series);
         const t = data.closes.length - 1;
         const breakdown: string[] = [];
-        
+
         if (t < 14) {
             return { grade: 'NO TRADE', breakdown: ["Insufficient data for momentum analysis."] };
         }
 
-        const rsi = QuantMath.calculateRSI(data.closes, 14);
-        const currentRsi = rsi[t];
-        
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
+        const currentRsi = foundation.momentum.rsi14;
+        const ema200Trend = foundation.ema200.trendBias;
+
         let direction: 'BUY' | 'SELL' | 'NEUTRAL' = 'NEUTRAL';
-        let globalTrend = 0;
-        let smcStructure = 0;
-        
-        if (currentRsi > 65) {
+        let globalTrend = ema200Trend === 'NEUTRAL' ? 8 : 18;
+        let smcStructure = foundation.structure.bos.detected ? 22 : foundation.structure.choch.detected ? 18 : 10;
+
+        if (currentRsi > 60) {
             direction = 'BUY';
-            globalTrend = 25;
-            smcStructure = 20;
-            breakdown.push(`HIGH BULLISH MOMENTUM: RSI at ${currentRsi.toFixed(1)} indicates aggressive buying pressure.`);
-        } else if (currentRsi < 35) {
+            if (ema200Trend === 'BULLISH') globalTrend += 6;
+            breakdown.push(`BULLISH MOMENTUM: RSI(14)=${currentRsi.toFixed(1)} [${foundation.momentum.rsiState}] | ATR(14)=${foundation.momentum.atrPct.toFixed(3)}% | 200 EMA: ${ema200Trend}.`);
+        } else if (currentRsi < 40) {
             direction = 'SELL';
-            globalTrend = 25;
-            smcStructure = 20;
-            breakdown.push(`HIGH BEARISH MOMENTUM: RSI at ${currentRsi.toFixed(1)} indicates aggressive selling pressure.`);
+            if (ema200Trend === 'BEARISH') globalTrend += 6;
+            breakdown.push(`BEARISH MOMENTUM: RSI(14)=${currentRsi.toFixed(1)} [${foundation.momentum.rsiState}] | ATR(14)=${foundation.momentum.atrPct.toFixed(3)}% | 200 EMA: ${ema200Trend}.`);
         } else {
-            direction = 'NEUTRAL';
-            globalTrend = 10;
-            smcStructure = 5;
-            breakdown.push(`MOMENTUM NEUTRAL: RSI at ${currentRsi.toFixed(1)}.`);
+            direction = ema200Trend === 'BEARISH' ? 'SELL' : 'BUY';
+            breakdown.push(`MOMENTUM BALANCED: RSI(14)=${currentRsi.toFixed(1)} | 200 EMA Bias: ${ema200Trend} | ${foundation.structure.bos.label}.`);
         }
-        
-        const volumeProfile = 15;
+
+        const volumeAvailable = foundation.volume.available;
+        const volumeProfile = volumeAvailable ? (foundation.volume.trend === 'SURGING' ? 20 : 14) : 0;
+        if (volumeAvailable) {
+            breakdown.push(`VOLUME: RVOL ${foundation.volume.rvol.toFixed(2)}x (${foundation.volume.trend}).`);
+        } else {
+            breakdown.push(`VOLUME UNAVAILABLE on feed — evaluated via RSI(14), ATR(14), 200 EMA & Market Structure.`);
+        }
         const sessionTiming = 15;
-        
+
         let l2Bonus = 0;
         let l2Notes = '';
         if (depth && (depth.bids?.length || depth.asks?.length)) {
@@ -959,35 +989,34 @@ export class SingleAssetMomentumEngine {
             const totalAsks = asks.reduce((sum, a) => sum + (a[1] || 0), 0);
             const totalDepth = totalBids + totalAsks;
             if (totalDepth > 0) {
-                const l2Imbalance = (totalBids - totalAsks) / totalDepth; // -1 to +1
+                const l2Imbalance = (totalBids - totalAsks) / totalDepth;
                 const imbalancePercent = l2Imbalance * 100;
-                
+
                 if (direction === 'BUY') {
                     if (l2Imbalance > 0.15) {
                         l2Bonus = 15;
-                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Bids dominate asks by ${imbalancePercent.toFixed(1)}%. Bullish momentum verified with high-fidelity depth support (+15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Bids dominate asks by ${imbalancePercent.toFixed(1)}% (+15).`;
                     } else if (l2Imbalance < -0.15) {
                         l2Bonus = -20;
-                        l2Notes = `L2 ORDERBOOK CONFLICT: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}%. Fakeout alert - momentum lacks actual depth backing (-20).`;
+                        l2Notes = `L2 ORDERBOOK CONFLICT: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}% (-20).`;
                     }
                 } else if (direction === 'SELL') {
                     if (l2Imbalance < -0.15) {
                         l2Bonus = 15;
-                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}%. Bearish momentum verified with high-fidelity depth resistance (+15).`;
+                        l2Notes = `L2 ORDERBOOK CONFLUENCE: Asks dominate bids by ${Math.abs(imbalancePercent).toFixed(1)}% (+15).`;
                     } else if (l2Imbalance > 0.15) {
                         l2Bonus = -20;
-                        l2Notes = `L2 ORDERBOOK CONFLICT: Bids dominate asks by ${imbalancePercent.toFixed(1)}%. Fakeout alert - momentum lacks actual depth backing (-20).`;
+                        l2Notes = `L2 ORDERBOOK CONFLICT: Bids dominate asks by ${imbalancePercent.toFixed(1)}% (-20).`;
                     }
                 }
             }
         }
 
-        const rawScore = globalTrend + smcStructure + volumeProfile + newsSentiment + sessionTiming;
-        const totalScore = Math.max(0, Math.min(100, rawScore + l2Bonus));
-        if (l2Notes) {
-            breakdown.push(l2Notes);
-        }
-        
+        const coreScore = globalTrend + smcStructure + newsSentiment + sessionTiming;
+        const normalizedBase = volumeAvailable ? coreScore + volumeProfile : Math.round((coreScore / 85) * 100);
+        const totalScore = Math.max(0, Math.min(100, normalizedBase + l2Bonus));
+        if (l2Notes) breakdown.push(l2Notes);
+
         let grade: StrategyTier = 'NO TRADE';
         let suggestedRiskPercent = 0;
 
@@ -1009,16 +1038,18 @@ export class SupportResistancePowerEngine {
         const data = QuantMath.extractArrays(series);
         const t = data.closes.length - 1;
         const breakdown: string[] = [];
-        
+
         if (t < 20) {
             return { grade: 'NO TRADE', breakdown: ["Insufficient data for Support & Resistance Power analysis."] };
         }
 
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
         const currentClose = data.closes[t];
-        const recentHighs = data.highs.slice(-30);
-        const recentLows = data.lows.slice(-30);
-        const maxHigh = Math.max(...recentHighs);
-        const minLow = Math.min(...recentLows);
+        const maxHigh = foundation.structure.lastSwingHigh?.price ?? Math.max(...data.highs.slice(-30));
+        const minLow = foundation.structure.lastSwingLow?.price ?? Math.min(...data.lows.slice(-30));
         const midPoint = (maxHigh + minLow) / 2;
 
         const distToLow = Math.abs(currentClose - minLow) / currentClose;
@@ -1026,25 +1057,29 @@ export class SupportResistancePowerEngine {
 
         let direction: 'BUY' | 'SELL' | 'NEUTRAL' = 'NEUTRAL';
         let smcStructure = 25;
-        let globalTrend = 20;
+        let globalTrend = foundation.ema200.trendBias !== 'NEUTRAL' ? 22 : 14;
 
-        if (distToLow < 0.003) {
+        if (distToLow < 0.003 || (foundation.structure.liquiditySweep.detected && foundation.structure.liquiditySweep.type === 'SSL_SWEEP_RECLAIM')) {
             direction = 'BUY';
             smcStructure = 30;
-            breakdown.push(`SUPPORT POWER ZONE: Price is testing key major support level at ${minLow.toFixed(2)} with active bounce confluence.`);
-        } else if (distToHigh < 0.003) {
+            breakdown.push(`SWING SUPPORT / SSL RECLAIM: Testing swing low ${minLow.toFixed(4)} • 200 EMA: ${foundation.ema200.trendBias} • RSI(14): ${foundation.momentum.rsi14.toFixed(1)}.`);
+        } else if (distToHigh < 0.003 || (foundation.structure.liquiditySweep.detected && foundation.structure.liquiditySweep.type === 'BSL_SWEEP_RECLAIM')) {
             direction = 'SELL';
             smcStructure = 30;
-            breakdown.push(`RESISTANCE POWER ZONE: Price is testing key major resistance level at ${maxHigh.toFixed(2)} with active rejection confluence.`);
+            breakdown.push(`SWING RESISTANCE / BSL RECLAIM: Testing swing high ${maxHigh.toFixed(4)} • 200 EMA: ${foundation.ema200.trendBias} • RSI(14): ${foundation.momentum.rsi14.toFixed(1)}.`);
         } else if (currentClose > midPoint) {
-            direction = 'BUY';
-            breakdown.push(`S&R STRUCTURE: Price holding above Equilibrium (${midPoint.toFixed(2)}) targeting upper resistance zone (${maxHigh.toFixed(2)}).`);
+            direction = foundation.ema200.trendBias === 'BEARISH' ? 'SELL' : 'BUY';
+            breakdown.push(`S&R STRUCTURE (${foundation.structure.swingRegime}): Above Equilibrium ${midPoint.toFixed(4)} | Swing High ${maxHigh.toFixed(4)} / Low ${minLow.toFixed(4)}.`);
         } else {
-            direction = 'SELL';
-            breakdown.push(`S&R STRUCTURE: Price holding below Equilibrium (${midPoint.toFixed(2)}) targeting lower support zone (${minLow.toFixed(2)}).`);
+            direction = foundation.ema200.trendBias === 'BULLISH' ? 'BUY' : 'SELL';
+            breakdown.push(`S&R STRUCTURE (${foundation.structure.swingRegime}): Below Equilibrium ${midPoint.toFixed(4)} | Swing High ${maxHigh.toFixed(4)} / Low ${minLow.toFixed(4)}.`);
         }
 
-        const volumeProfile = 20;
+        const volumeAvailable = foundation.volume.available;
+        const volumeProfile = volumeAvailable ? 18 : 0;
+        if (!volumeAvailable) {
+            breakdown.push(`Volume telemetry unavailable — S&R Power weighted by fractal Swings, BOS/CHoCH, 200 EMA & ATR.`);
+        }
         const sessionTiming = 15;
         let l2Bonus = 0;
 
@@ -1058,10 +1093,11 @@ export class SupportResistancePowerEngine {
             }
         }
 
-        const rawScore = smcStructure + volumeProfile + globalTrend + newsSentiment + sessionTiming + l2Bonus;
-        const totalScore = Math.max(60, Math.min(85, Math.round(60 + (rawScore / 100) * 25)));
+        const rawCore = smcStructure + globalTrend + newsSentiment + sessionTiming + l2Bonus;
+        const rawScore = volumeAvailable ? rawCore + volumeProfile : Math.round((rawCore / 80) * 100);
+        const totalScore = Math.max(45, Math.min(92, rawScore));
 
-        let grade: StrategyTier = totalScore >= 80 ? 'A' : 'B';
+        const grade: StrategyTier = totalScore >= 80 ? 'A' : totalScore >= 65 ? 'B+' : 'B';
         return { grade, totalScore, suggestedRiskPercent: 1.0, smcStructure, volumeProfile, globalTrend, newsSentiment, sessionTiming, breakdown, direction: direction !== 'NEUTRAL' ? direction : 'BUY' };
     }
 }
@@ -1075,36 +1111,43 @@ export class SmcOrderBlockEngine {
         const data = QuantMath.extractArrays(series);
         const t = data.closes.length - 1;
         const breakdown: string[] = [];
-        
+
         if (t < 20) {
             return { grade: 'NO TRADE', breakdown: ["Insufficient data for SMC Order Block evaluation."] };
         }
 
-        const isDisplacementUp = (data.closes[t] - data.opens[t - 2]) / data.opens[t - 2] > 0.002;
-        const isDisplacementDown = (data.opens[t - 2] - data.closes[t]) / data.opens[t - 2] > 0.002;
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
 
-        let direction: 'BUY' | 'SELL' = 'BUY';
-        let smcStructure = 30;
+        let direction: 'BUY' | 'SELL' = foundation.ema200.trendBias === 'BEARISH' ? 'SELL' : 'BUY';
+        let smcStructure = 24;
 
-        if (isDisplacementUp) {
-            direction = 'BUY';
-            breakdown.push(`SMC ORDER BLOCK & FVG: Bullish institutional displacement detected with Fair Value Gap (50% CE) mitigation.`);
-        } else if (isDisplacementDown) {
-            direction = 'SELL';
-            breakdown.push(`SMC ORDER BLOCK & FVG: Bearish institutional displacement detected with Order Block (50% MT) mitigation.`);
+        if (foundation.structure.bos.detected) {
+            direction = foundation.structure.bos.direction === 'BULLISH' ? 'BUY' : 'SELL';
+            smcStructure = 30;
+            breakdown.push(`SMC BOS CONFIRMED: ${foundation.structure.bos.label} | 200 EMA: ${foundation.ema200.trendBias} | ATR(14): ${foundation.momentum.atrPct.toFixed(3)}%.`);
+        } else if (foundation.structure.choch.detected) {
+            direction = foundation.structure.choch.direction === 'BULLISH' ? 'BUY' : 'SELL';
+            smcStructure = 26;
+            breakdown.push(`SMC CHoCH SHIFT: ${foundation.structure.choch.label} | RSI(14): ${foundation.momentum.rsi14.toFixed(1)}.`);
         } else {
-            direction = data.closes[t] >= data.closes[Math.max(0, t - 5)] ? 'BUY' : 'SELL';
-            breakdown.push(`SMC CONFLUENCE: Order Block mitigation zone active with HTF market structure alignment.`);
+            breakdown.push(`SMC STRUCTURE (${foundation.structure.swingRegime}): ${foundation.ema200.trendBias} 200 EMA bias • Evaluating FVG/OB equilibrium.`);
         }
 
-        const volumeProfile = 20;
-        const globalTrend = 20;
+        const volumeAvailable = foundation.volume.available;
+        const volumeProfile = volumeAvailable ? (foundation.volume.trend === 'SURGING' ? 20 : 14) : 0;
+        if (!volumeAvailable) {
+            breakdown.push(`Volume unavailable on feed — OB/SMC graded via BOS, CHoCH, 200 EMA & ATR volatility.`);
+        }
+        const globalTrend = foundation.ema200.trendBias === (direction === 'BUY' ? 'BULLISH' : 'BEARISH') ? 22 : 12;
         const sessionTiming = 15;
 
-        const rawScore = smcStructure + volumeProfile + globalTrend + newsSentiment + sessionTiming;
-        const totalScore = Math.max(60, Math.min(85, Math.round(60 + (rawScore / 100) * 25)));
+        const rawCore = smcStructure + globalTrend + newsSentiment + sessionTiming;
+        const totalScore = Math.max(45, Math.min(92, volumeAvailable ? rawCore + volumeProfile : Math.round((rawCore / 80) * 100)));
 
-        let grade: StrategyTier = totalScore >= 80 ? 'A' : 'B';
+        const grade: StrategyTier = totalScore >= 80 ? 'A' : totalScore >= 65 ? 'B+' : 'B';
         return { grade, totalScore, suggestedRiskPercent: 1.25, smcStructure, volumeProfile, globalTrend, newsSentiment, sessionTiming, breakdown, direction };
     }
 }
@@ -1118,39 +1161,39 @@ export class LiquiditySweepEngine {
         const data = QuantMath.extractArrays(series);
         const t = data.closes.length - 1;
         const breakdown: string[] = [];
-        
+
         if (t < 20) {
             return { grade: 'NO TRADE', breakdown: ["Insufficient data for Liquidity Sweep evaluation."] };
         }
 
-        const prevMax = Math.max(...data.highs.slice(-20, -1));
-        const prevMin = Math.min(...data.lows.slice(-20, -1));
-        const currentHigh = data.highs[t];
-        const currentLow = data.lows[t];
-        const currentClose = data.closes[t];
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
 
-        let direction: 'BUY' | 'SELL' = 'BUY';
-        let smcStructure = 30;
+        let direction: 'BUY' | 'SELL' = foundation.ema200.trendBias === 'BEARISH' ? 'SELL' : 'BUY';
+        let smcStructure = 22;
 
-        if (currentHigh > prevMax && currentClose < prevMax) {
-            direction = 'SELL';
-            breakdown.push(`LIQUIDITY SWEEP DETECTED: Price swept buy-side liquidity above ${prevMax.toFixed(2)} before rapid displacement down.`);
-        } else if (currentLow < prevMin && currentClose > prevMin) {
-            direction = 'BUY';
-            breakdown.push(`LIQUIDITY SWEEP DETECTED: Price swept sell-side liquidity below ${prevMin.toFixed(2)} before rapid institutional reversal.`);
+        if (foundation.structure.liquiditySweep.detected) {
+            direction = foundation.structure.liquiditySweep.type === 'SSL_SWEEP_RECLAIM' ? 'BUY' : 'SELL';
+            smcStructure = 30;
+            breakdown.push(`LIQUIDITY SWEEP DETECTED: ${foundation.structure.liquiditySweep.label} • 200 EMA: ${foundation.ema200.trendBias} • RSI(14): ${foundation.momentum.rsi14.toFixed(1)}.`);
         } else {
-            direction = currentClose > data.closes[Math.max(0, t - 10)] ? 'BUY' : 'SELL';
-            breakdown.push(`LIQUIDITY POOL ALIGNMENT: Evaluating stop-hunt liquidity pools surrounding current range.`);
+            breakdown.push(`LIQUIDITY POOL WATCH: Last Swing High ${foundation.structure.lastSwingHigh?.price?.toFixed(4) ?? 'N/A'} / Low ${foundation.structure.lastSwingLow?.price?.toFixed(4) ?? 'N/A'} • ${foundation.structure.bos.label}.`);
         }
 
-        const volumeProfile = 20;
-        const globalTrend = 20;
+        const volumeAvailable = foundation.volume.available;
+        const volumeProfile = volumeAvailable ? 18 : 0;
+        if (!volumeAvailable) {
+            breakdown.push(`Volume unavailable — sweep validated via fractal BSL/SSL wick reclaim & 200 EMA context.`);
+        }
+        const globalTrend = foundation.ema200.trendBias === (direction === 'BUY' ? 'BULLISH' : 'BEARISH') ? 22 : 12;
         const sessionTiming = 15;
 
-        const rawScore = smcStructure + volumeProfile + globalTrend + newsSentiment + sessionTiming;
-        const totalScore = Math.max(60, Math.min(85, Math.round(60 + (rawScore / 100) * 25)));
+        const rawCore = smcStructure + globalTrend + newsSentiment + sessionTiming;
+        const totalScore = Math.max(45, Math.min(92, volumeAvailable ? rawCore + volumeProfile : Math.round((rawCore / 80) * 100)));
 
-        let grade: StrategyTier = totalScore >= 80 ? 'A' : 'B';
+        const grade: StrategyTier = totalScore >= 80 ? 'A' : totalScore >= 65 ? 'B+' : 'B';
         return { grade, totalScore, suggestedRiskPercent: 1.0, smcStructure, volumeProfile, globalTrend, newsSentiment, sessionTiming, breakdown, direction };
     }
 }
@@ -1171,68 +1214,77 @@ export class SuperTrendVwapEngine {
         const breakdown: string[] = [];
 
         if (t < 20) {
-            return { grade: 'NO TRADE', breakdown: ["Insufficient candle history for SuperTrend + VWAP Sniper evaluation."] };
+            return { grade: 'NO TRADE', breakdown: ["Insufficient candle history for SuperTrend + 200 EMA Sniper evaluation."] };
         }
 
-        // 1. Compute VWAP and Deviation Bands
+        const hasRealL2 = Boolean(depth && ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0));
+        const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[], {
+            isRealL2Active: hasRealL2,
+        });
+
+        // 1. Compute VWAP only when genuine volume exists
         const vwapRes = QuantMath.calculateVWAP(data.highs, data.lows, data.closes, data.volumes);
-        const currentVwap = vwapRes.vwap[t];
-        const upperB1 = vwapRes.upperBand1[t];
-        const lowerB1 = vwapRes.lowerBand1[t];
-        const upperB2 = vwapRes.upperBand2[t];
-        const lowerB2 = vwapRes.lowerBand2[t];
+        const hasVwap = vwapRes.volumeAvailable && vwapRes.vwap[t] > 0;
+        const currentVwap = hasVwap ? vwapRes.vwap[t] : undefined;
+        const upperB1 = hasVwap ? vwapRes.upperBand1[t] : 0;
+        const lowerB1 = hasVwap ? vwapRes.lowerBand1[t] : 0;
 
         // 2. Compute SuperTrend (10, 3.0)
         const stRes = QuantMath.calculateSuperTrend(data.highs, data.lows, data.closes, 10, 3.0);
         const currentStDir = stRes.direction[t];
         const currentStVal = stRes.superTrend[t];
 
-        // 3. Compute EMA 20 & 50 for trend alignment
-        const ema20 = QuantMath.calculateEMA(data.closes, 20)[t];
-        const ema50 = QuantMath.calculateEMA(data.closes, 50)[t];
-
+        // 3. 200 EMA Primary Trend & Momentum/Volatility
+        const ema200Bias = foundation.ema200.trendBias;
+        const ema200Val = foundation.ema200.ema200;
         const currentClose = data.closes[t];
-        let direction: 'BUY' | 'SELL' = currentStDir;
-        let smcScore = 32;
-        let trendScore = 24;
+        const direction: 'BUY' | 'SELL' = currentStDir;
+        let smcScore = foundation.structure.bos.detected ? 34 : foundation.structure.choch.detected ? 30 : 24;
+        let trendScore = ema200Bias === (direction === 'BUY' ? 'BULLISH' : 'BEARISH') ? 28 : 14;
 
-        if (currentStDir === 'BUY') {
-            if (currentClose >= currentVwap && currentClose <= upperB1) {
-                breakdown.push(`SUPERTREND BULLISH CONTINUATION: Price pulling back to VWAP equilibrium (${currentVwap.toFixed(2)}) with SuperTrend support at ${currentStVal.toFixed(2)}.`);
-                trendScore += 4;
-            } else if (currentClose < currentVwap && currentClose >= lowerB1) {
-                breakdown.push(`SNIPER VWAP DISCOUNT BUY: High-probability dip into VWAP -1σ band (${lowerB1.toFixed(2)}) aligned with SuperTrend bullish continuation.`);
-                trendScore += 6;
-            } else if (currentClose > upperB1) {
-                breakdown.push(`MOMENTUM EXPANSION BUY: Price surging above VWAP +1σ band with confirmed SuperTrend green trend.`);
+        if (hasVwap && currentVwap !== undefined) {
+            if (currentStDir === 'BUY') {
+                if (currentClose >= currentVwap && currentClose <= upperB1) {
+                    breakdown.push(`SUPERTREND + VWAP BULLISH: Price above VWAP (${currentVwap.toFixed(4)}) & SuperTrend support (${currentStVal.toFixed(4)}).`);
+                    trendScore += 4;
+                } else if (currentClose < currentVwap && currentClose >= lowerB1) {
+                    breakdown.push(`VWAP DISCOUNT BUY: Pullback into -1σ VWAP (${lowerB1.toFixed(4)}) with SuperTrend BULLISH.`);
+                    trendScore += 5;
+                } else {
+                    breakdown.push(`MOMENTUM EXPANSION BUY: Above VWAP +1σ with SuperTrend BULLISH.`);
+                }
+            } else {
+                if (currentClose <= currentVwap && currentClose >= lowerB1) {
+                    breakdown.push(`SUPERTREND + VWAP BEARISH: Price below VWAP (${currentVwap.toFixed(4)}) & SuperTrend ceiling (${currentStVal.toFixed(4)}).`);
+                    trendScore += 4;
+                } else if (currentClose > currentVwap && currentClose <= upperB1) {
+                    breakdown.push(`VWAP PREMIUM SELL: Rally into +1σ VWAP (${upperB1.toFixed(4)}) with SuperTrend BEARISH.`);
+                    trendScore += 5;
+                } else {
+                    breakdown.push(`MOMENTUM EXPANSION SELL: Below VWAP -1σ with SuperTrend BEARISH.`);
+                }
             }
         } else {
-            if (currentClose <= currentVwap && currentClose >= lowerB1) {
-                breakdown.push(`SUPERTREND BEARISH CONTINUATION: Price pulling back to VWAP resistance (${currentVwap.toFixed(2)}) with SuperTrend barrier at ${currentStVal.toFixed(2)}.`);
-                trendScore += 4;
-            } else if (currentClose > currentVwap && currentClose <= upperB1) {
-                breakdown.push(`SNIPER VWAP PREMIUM SELL: High-probability fade at VWAP +1σ band (${upperB1.toFixed(2)}) aligned with SuperTrend bearish continuation.`);
-                trendScore += 6;
-            } else if (currentClose < lowerB1) {
-                breakdown.push(`MOMENTUM EXPANSION SELL: Price driving below VWAP -1σ band with confirmed SuperTrend red trend.`);
+            breakdown.push(`SUPERTREND ${currentStDir} (${currentStVal.toFixed(4)}) • VWAP omitted (volume telemetry unavailable on current feed).`);
+        }
+
+        if (ema200Val !== null) {
+            const aligned200 = (currentStDir === 'BUY' && ema200Bias === 'BULLISH') || (currentStDir === 'SELL' && ema200Bias === 'BEARISH');
+            if (aligned200) {
+                breakdown.push(`200 EMA CONFLUENCE CONFIRMED: SuperTrend + 200 EMA (${ema200Val.toFixed(4)}) aligned ${ema200Bias} | ${foundation.structure.bos.label}.`);
+                smcScore += 4;
+            } else {
+                breakdown.push(`200 EMA COUNTER-TREND WARNING: SuperTrend ${currentStDir} vs 200 EMA ${ema200Bias} (${ema200Val.toFixed(4)}).`);
             }
         }
+        breakdown.push(`RSI(14)=${foundation.momentum.rsi14.toFixed(1)} [${foundation.momentum.rsiState}] • ATR(14)=${foundation.momentum.atrPct.toFixed(3)}% • ${foundation.structure.liquiditySweep.label}.`);
 
-        // EMA confluence
-        if (currentStDir === 'BUY' && currentClose > ema20 && ema20 > ema50) {
-            breakdown.push(`TRIPLE CONFLUENCE: SuperTrend + VWAP + EMA 20/50 bullish alignment confirmed.`);
-            smcScore += 6;
-        } else if (currentStDir === 'SELL' && currentClose < ema20 && ema20 < ema50) {
-            breakdown.push(`TRIPLE CONFLUENCE: SuperTrend + VWAP + EMA 20/50 bearish alignment confirmed.`);
-            smcScore += 6;
-        }
-
-        const volumeProfile = 22;
+        const volumeProfile = hasVwap ? 20 : 0;
         const sessionTiming = 16;
-        const rawScore = smcScore + trendScore + volumeProfile + newsSentiment + sessionTiming;
-        const totalScore = Math.max(68, Math.min(92, Math.round(65 + (rawScore / 100) * 27)));
+        const rawCore = smcScore + trendScore + newsSentiment + sessionTiming;
+        const totalScore = Math.max(45, Math.min(95, hasVwap ? Math.round((rawCore + volumeProfile) * 0.85) : Math.round((rawCore / 90) * 100)));
 
-        const grade: StrategyTier = totalScore >= 85 ? 'A+' : totalScore >= 78 ? 'A' : 'B+';
+        const grade: StrategyTier = totalScore >= 85 ? 'A+' : totalScore >= 75 ? 'A' : totalScore >= 60 ? 'B+' : 'B';
 
         return {
             grade,
@@ -1272,23 +1324,23 @@ export class MtfConvergenceEngine {
             const arr = QuantMath.extractArrays(series);
             const len = arr.closes.length;
             if (len < 10) return;
-            const close = arr.closes[len - 1];
-            const ema20 = QuantMath.calculateEMA(arr.closes, 20)[len - 1] || close;
+            const foundation = computeFullTechnicalFoundation(series.bars as unknown as FoundationCandle[]);
+            const ema200Bias = foundation.ema200.trendBias;
             const st = QuantMath.calculateSuperTrend(arr.highs, arr.lows, arr.closes, 10, 3.0);
-            const stDir = st.direction[len - 1] || (close > ema20 ? 'BUY' : 'SELL');
+            const stDir = st.direction[len - 1] || (ema200Bias === 'BEARISH' ? 'SELL' : 'BUY');
 
-            if (stDir === 'BUY' && close >= ema20) {
+            if (stDir === 'BUY' && ema200Bias === 'BULLISH') {
                 buyVotes += 2;
-                details.push({ tf: name, bias: 'BUY', reason: `SuperTrend BULLISH & Price > EMA20` });
+                details.push({ tf: name, bias: 'BUY', reason: `Above 200 EMA & SuperTrend BULLISH | RSI ${foundation.momentum.rsi14.toFixed(0)} | ${foundation.structure.bos.label}` });
             } else if (stDir === 'BUY') {
                 buyVotes += 1;
-                details.push({ tf: name, bias: 'BUY', reason: `SuperTrend BULLISH (Pullback to EMA)` });
-            } else if (stDir === 'SELL' && close <= ema20) {
+                details.push({ tf: name, bias: 'BUY', reason: `SuperTrend BULLISH vs ${ema200Bias} 200 EMA` });
+            } else if (stDir === 'SELL' && ema200Bias === 'BEARISH') {
                 sellVotes += 2;
-                details.push({ tf: name, bias: 'SELL', reason: `SuperTrend BEARISH & Price < EMA20` });
+                details.push({ tf: name, bias: 'SELL', reason: `Below 200 EMA & SuperTrend BEARISH | RSI ${foundation.momentum.rsi14.toFixed(0)} | ${foundation.structure.bos.label}` });
             } else {
                 sellVotes += 1;
-                details.push({ tf: name, bias: 'SELL', reason: `SuperTrend BEARISH (Rally into EMA)` });
+                details.push({ tf: name, bias: 'SELL', reason: `SuperTrend BEARISH vs ${ema200Bias} 200 EMA` });
             }
         };
 
@@ -1303,9 +1355,9 @@ export class MtfConvergenceEngine {
         const direction: 'BUY' | 'SELL' = isBullishDominant ? 'BUY' : 'SELL';
 
         if (dominantRatio >= 0.8) {
-            breakdown.push(`FULL MTF CONVERGENCE (${Math.round(dominantRatio * 100)}%): All execution and macro timeframes are 100% aligned in direction.`);
+            breakdown.push(`FULL MTF 200 EMA CONVERGENCE (${Math.round(dominantRatio * 100)}%): All execution and macro timeframes aligned.`);
         } else {
-            breakdown.push(`PARTIAL MTF ALIGNMENT (${Math.round(dominantRatio * 100)}%): Intraday pullback aligning into higher-timeframe trend.`);
+            breakdown.push(`PARTIAL MTF 200 EMA ALIGNMENT (${Math.round(dominantRatio * 100)}%): Pullback aligning into HTF 200 EMA trend.`);
         }
 
         const totalScore = Math.round(65 + dominantRatio * 25);

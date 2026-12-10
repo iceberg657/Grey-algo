@@ -24,14 +24,21 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateToSignUp, onLogi
         const checkConnectivity = async () => {
             try {
                 const { db } = await import('../firebase');
-                const { getDoc, doc } = await import('firebase/firestore');
+                const { getDocFromServer, doc } = await import('firebase/firestore');
                 await Promise.race([
-                    getDoc(doc(db, 'admin_settings', 'system')),
+                    getDocFromServer(doc(db, 'test', 'connection')),
                     new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
                 ]);
                 setIsFirebaseBlocked(false);
-            } catch (e) {
-                setIsFirebaseBlocked(true);
+            } catch (e: any) {
+                const code = e?.code || '';
+                const msg = (e?.message || '').toLowerCase();
+                if (code === 'permission-denied' || msg.includes('missing or insufficient permissions')) {
+                    // Permission rejection confirms Firestore is reachable over the network
+                    setIsFirebaseBlocked(false);
+                } else {
+                    setIsFirebaseBlocked(true);
+                }
             }
         };
         checkConnectivity();

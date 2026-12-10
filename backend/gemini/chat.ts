@@ -1,22 +1,28 @@
 import { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  getOrderedKeysForLane,
+  isKeyLevelError,
+  isModelLevelError,
+  keySuffix,
+  markKeyResult,
+  markModelResult,
+  MODEL_TIMEOUT_MS,
+  sortModelsByHealth,
+  withAbortableTimeout,
+} from '../utils/trafficController.js';
 
 const MODELS_TO_TRY = [
-  'gemini-3.8-flash',       // Model 3.8
-  'gemini-3.7-flash',       // Model 1
-  'gemini-3.6-flash',       // Model 2
-  'gemini-3.5-flash',       // Model 3
-  'gemini-3-flash-preview', // Model 4
-  'gemini-3.5-flash-lite',  // Model 5
-  'gemini-3.1-flash-lite',  // Model 6
-  'gemma-4-26b',            // Model 7
-  'gemma-4-31b',            // Model 8
+  'gemini-2.5-flash',       // Model 1
+  'gemini-2.5-flash-lite',  // Model 2
+  'gemini-3-flash-preview', // Model 3
+  'gemini-3.1-flash-lite',  // Model 4
+  'gemini-3.6-flash',       // Model 5
+  'gemini-3.8-flash',       // Model 6
+  'gemini-4-hydrogen',      // Model 7
 ];
 
 function getModelAliases(model: string): string[] {
-  const clean = model.replace(/^models\//, '');
-  if (clean === 'gemma-4-26b') return ['gemma-4-26b-a4b-it', 'models/gemma-4-26b-a4b-it'];
-  if (clean === 'gemma-4-31b') return ['gemma-4-31b-it', 'models/gemma-4-31b-it'];
   return [model];
 }
 
@@ -26,62 +32,57 @@ export default async function handler(req: Request, res: Response) {
   }
 
   const { contents, systemInstruction, temperature = 0.3, selectedModel, apiKey: clientApiKey } = req.body;
+  const orderedKeys = getOrderedKeysForLane('chat', clientApiKey);
 
-  const isValid = (k: any) => typeof k === 'string' && k.trim().length > 5 && k !== 'undefined' && k !== 'null';
-
-  // Explicit instruction: Use API Key 5 and 6 primarily for the Chat page, with reserve pool as fallback
-  const primaryChatKeys = [
-    process.env.API_KEY_5,
-    process.env.GEMINI_API_KEY_5,
-    process.env.API_KEY_6,
-    process.env.GEMINI_API_KEY_6,
-    clientApiKey,
-  ].filter(isValid).map((k: any) => k.trim());
-
-  // Reserve fallback keys in case keys 5 and 6 hit 429 quota exhaustion
-  const reserveKeys = [
-    process.env.API_KEY_1,
-    process.env.API_KEY_2,
-    process.env.API_KEY_3,
-    process.env.API_KEY_4,
-    process.env.API_KEY_7,
-    process.env.API_KEY_8,
-    process.env.API_KEY_9,
-    process.env.API_KEY_10,
-    process.env.GEMINI_API_KEY,
-    process.env.API_KEY,
-  ].filter(isValid).map((k: any) => k.trim());
-
-  // Deduplicate keys preserving primary order first
-  const uniqueKeys = Array.from(new Set([...primaryChatKeys, ...reserveKeys]));
-
-  if (uniqueKeys.length === 0) {
-    console.error('[ChatProxy] No valid API key (5 or 6) found.');
-    return res.status(400).json({ error: 'Gemini API key (Key 5 or 6) not configured or invalid on server.' });
+  if (orderedKeys.length === 0) {
+    console.error('[ChatProxy] No valid API key found.');
+    return res.status(400).json({ error: 'Gemini API key not configured or invalid on server.' });
   }
 
-  // Set up SSE headers for streaming
+  let clientAborted = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientAborted = true;
+    }
+  });
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
-    'Connection': 'keep-alive',
+    Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
 
-  // Ensure prompt structure
-  const formattedContents = Array.isArray(contents) 
-    ? (contents.length > 0 && contents[0].parts ? contents : [{ role: 'user', parts: contents }])
+  const safeWrite = (line: string) => {
+    if (!clientAborted && !res.writableEnded && !res.destroyed) {
+      res.write(line);
+      if (typeof (res as any).flush === 'function') {
+        (res as any).flush();
+      }
+    }
+  };
+
+  const heartbeat = setInterval(() => {
+    safeWrite(': ping\n\n');
+  }, 15000);
+
+  const formattedContents = Array.isArray(contents)
+    ? contents.length > 0 && contents[0].parts
+      ? contents
+      : [{ role: 'user', parts: contents }]
     : [{ role: 'user', parts: [{ text: String(contents) }] }];
 
-  // Prioritize selectedModel if requested by user, followed by the rest of the cascade pool
-  const chosenModel = typeof selectedModel === 'string' && selectedModel.trim().length > 0 ? selectedModel.trim() : 'gemini-3.7-flash';
-  const baseSequence = [
-    chosenModel,
-    ...MODELS_TO_TRY.filter(m => m !== chosenModel && !chosenModel.startsWith(m))
-  ];
+  const rawModel = typeof selectedModel === 'string' && selectedModel.trim().length > 0 ? selectedModel.trim() : 'gemini-2.5-flash';
+  const isAuto = rawModel === 'auto-select' || rawModel.toLowerCase().includes('auto');
+  const chosenModel = isAuto ? MODELS_TO_TRY[0] : rawModel;
+
+  const baseSequence = isAuto
+    ? sortModelsByHealth([...MODELS_TO_TRY])
+    : [chosenModel, ...sortModelsByHealth(MODELS_TO_TRY.filter((m) => m !== chosenModel && !chosenModel.startsWith(m)))];
 
   const modelSequence: string[] = [];
   for (const m of baseSequence) {
+    if (m === 'auto-select') continue;
     for (const alias of getModelAliases(m)) {
       if (!modelSequence.includes(alias)) modelSequence.push(alias);
     }
@@ -90,71 +91,112 @@ export default async function handler(req: Request, res: Response) {
   let success = false;
   let lastError: any = null;
 
-  for (const model of modelSequence) {
-    for (const apiKey of uniqueKeys) {
-      try {
-        console.log(`[ChatProxy] Streaming with model: ${model} (key: ...${apiKey.slice(-4)})`);
-        const ai = new GoogleGenAI({ apiKey });
-
-        const isGemma = model.includes('gemma');
-        let contentsForModel = formattedContents;
-
-        if (isGemma && systemInstruction) {
-          const systemPromptHeader = `[INSTITUTIONAL DIRECTIVES - MANDATORY PROTOCOL & FORMATTING]:\n${systemInstruction}\n\n[USER INQUIRY / TASK]:\n`;
-          if (Array.isArray(formattedContents) && formattedContents.length > 0) {
-            const firstTurn = formattedContents[0];
-            const parts = firstTurn.parts && Array.isArray(firstTurn.parts) ? firstTurn.parts : [{ text: String(firstTurn) }];
-            contentsForModel = [
-              {
-                role: 'user',
-                parts: [
-                  { text: systemPromptHeader },
-                  ...parts
-                ]
+  try {
+    for (const model of modelSequence) {
+      if (clientAborted) break;
+      for (const apiKey of orderedKeys.slice(0, 3)) {
+        if (clientAborted) break;
+        try {
+          console.log(`[ChatProxy] Streaming with model: ${model} (key: ${keySuffix(apiKey)})`);
+          const ai = new GoogleGenAI({
+            apiKey,
+            apiVersion: 'v1beta',
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
               },
-              ...formattedContents.slice(1)
-            ];
-          }
-        }
+            },
+          });
 
-        const stream = await ai.models.generateContentStream({
-          model: model,
-          contents: contentsForModel,
-          config: {
-            systemInstruction: isGemma ? undefined : systemInstruction,
-            temperature: temperature,
-          }
-        });
+          const isGemma = model.includes('gemma');
+          let contentsForModel = formattedContents;
 
-        let chunkCount = 0;
-        for await (const chunk of stream) {
-          if (chunk.text) {
-            chunkCount++;
-            res.write(`data: ${JSON.stringify({ text: chunk.text, model })}\n\n`);
-            if (typeof (res as any).flush === 'function') {
-              (res as any).flush();
+          if (isGemma && systemInstruction) {
+            const systemPromptHeader = `[INSTITUTIONAL DIRECTIVES - MANDATORY PROTOCOL & FORMATTING]:\n${systemInstruction}\n\n[USER INQUIRY / TASK]:\n`;
+            if (Array.isArray(formattedContents) && formattedContents.length > 0) {
+              const firstTurn = formattedContents[0];
+              const parts = firstTurn.parts && Array.isArray(firstTurn.parts) ? firstTurn.parts : [{ text: String(firstTurn) }];
+              contentsForModel = [
+                {
+                  role: 'user',
+                  parts: [{ text: systemPromptHeader }, ...parts],
+                },
+                ...formattedContents.slice(1),
+              ];
             }
           }
-        }
 
-        if (chunkCount > 0) {
-          success = true;
-          res.write(`data: [DONE]\n\n`);
-          res.end();
-          return;
+          const lower = model.toLowerCase();
+          const isGemini4 = lower.includes('gemini-4');
+          const isGemini3 = lower.includes('gemini-3');
+          const isGemini31Lite = lower.includes('3.1-flash-lite');
+          const chatConfig: any = {
+            systemInstruction: isGemma ? undefined : systemInstruction,
+          };
+          if (!isGemini4) {
+            chatConfig.temperature = temperature;
+          }
+          if (isGemini4) {
+            chatConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          } else if (isGemini3) {
+            chatConfig.thinkingConfig = {
+              thinkingLevel: isGemini31Lite ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+            };
+          }
+
+          const stream = await withAbortableTimeout<any>(
+            (signal) =>
+              ai.models.generateContentStream({
+                model,
+                contents: contentsForModel,
+                config: { ...chatConfig, abortSignal: signal },
+              }),
+            MODEL_TIMEOUT_MS,
+            `Chat ${model}`
+          );
+
+          let chunkCount = 0;
+          for await (const chunk of stream) {
+            if (clientAborted) break;
+            const parts = chunk?.candidates?.[0]?.content?.parts;
+            const chunkText = Array.isArray(parts)
+              ? parts.filter((p: any) => p && typeof p.text === 'string' && !p.thought).map((p: any) => p.text).join('') || chunk.text
+              : chunk.text;
+            if (chunkText) {
+              chunkCount++;
+              safeWrite(`data: ${JSON.stringify({ text: chunkText, model })}\n\n`);
+            }
+          }
+
+          if (clientAborted) return;
+
+          if (chunkCount > 0) {
+            markKeyResult(apiKey);
+            markModelResult(model);
+            success = true;
+            safeWrite(`data: [DONE]\n\n`);
+            if (!res.writableEnded) res.end();
+            return;
+          }
+        } catch (err: any) {
+          lastError = err;
+          markKeyResult(apiKey, err);
+          markModelResult(model, err);
+          console.warn(`[ChatProxy] Model ${model} note with key ${keySuffix(apiKey)}:`, err?.message || err);
+          if (isModelLevelError(err) || !isKeyLevelError(err)) {
+            break;
+          }
         }
-      } catch (err: any) {
-        lastError = err;
-        console.warn(`[ChatProxy] Model ${model} note with key ...${apiKey.slice(-4)}:`, err?.message || err);
-        // Continue to next key or next model
       }
     }
-  }
 
-  if (!success) {
-    console.error('[ChatProxy] All models exhausted on server:', lastError);
-    res.write(`data: ${JSON.stringify({ error: lastError?.message || 'All models exhausted' })}\n\n`);
-    res.write(`data: [DONE]\n\n`);
-    res.end();
+    if (!success && !clientAborted) {
+      console.error('[ChatProxy] All models exhausted on server:', lastError?.message || lastError);
+      safeWrite(`data: ${JSON.stringify({ error: lastError?.message || 'All models exhausted' })}\n\n`);
+      safeWrite(`data: [DONE]\n\n`);
+      if (!res.writableEnded) res.end();
+    }
+  } finally {
+    clearInterval(heartbeat);
   }
 }

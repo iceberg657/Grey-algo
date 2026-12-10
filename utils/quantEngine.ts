@@ -1,4 +1,5 @@
 import { calculateEMA, calculateRSI, findSwings } from './analyticsEngine';
+import type { Ema200FilterSummary } from '../types';
 import { calculateMarkovRegime, MarkovRegimeResult } from './markovEngine';
 import { analyzeOrderflow, OrderflowMetrics, predictStopClusters, StopCluster, calculateL2OrderbookMetrics, L2Metrics, calculateSessionOpeningAnchors } from './orderflowEngine';
 import { executeRiskOptimization, RiskOptimization } from './riskOptimizer';
@@ -9,6 +10,7 @@ import { calculateInstitutionalExecution, InstitutionalExecutionData } from './i
 import { KalmanFilter } from './kalmanFilter';
 import { GaussianMixtureModel, LSTMMath, MarkovDecisionProcess, MSGARCH } from './advancedMath';
 import { calculateGM11 } from './greyModel';
+import { computeFullTechnicalFoundation, detectRealVolumeAvailability } from './analyticsFoundation';
 
 export function getAssetPrecision(symbol: string = ''): number {
     const sym = symbol.toUpperCase();
@@ -708,7 +710,8 @@ export const calculateWeightedScore = (
     quantMath?: QuantMathematics,
     usedBroker: string = 'Deriv',
     direction?: 'BUY' | 'SELL' | 'NEUTRAL',
-    l2Metrics?: L2Metrics | null
+    l2Metrics?: L2Metrics | null,
+    volumeAvailable: boolean = true
 ): WeightedScore => {
     const breakdown: string[] = [];
 
@@ -742,14 +745,19 @@ export const calculateWeightedScore = (
     }
     smcScore = Math.max(0, Math.min(smcScore, 35));
 
-    // 2. VOLUME PROFILE / DOM DEPTH (25 pts max)
-    let volScore = usedBroker === 'cTrader' ? Math.min(vpScore, 13) : Math.min(Math.round(vpScore * 0.8), 10);
+    // 2. VOLUME PROFILE / DOM DEPTH (25 pts max ONLY when genuine volume or real L2 depth is active)
+    const hasVolumeOrL2 = volumeAvailable || Boolean(l2Metrics);
+    let volScore = volumeAvailable
+        ? (usedBroker === 'cTrader' ? Math.min(vpScore, 13) : Math.min(Math.round(vpScore * 0.8), 10))
+        : 0;
     let domDepthScore = 0;
 
-    if (volScore > 0) {
-        breakdown.push(`Volume Profile Confluence (${usedBroker === 'cTrader' ? 'cTrader Actual Vol' : 'Deriv Tick Vol'}) +${volScore}`);
-    } else {
-        breakdown.push(`${usedBroker} Vol Profile Aligned`);
+    if (!hasVolumeOrL2) {
+        breakdown.push('Volume telemetry unavailable on feed (weighted score normalized on price action + 200 EMA trend + RSI/ATR)');
+    } else if (volScore > 0) {
+        breakdown.push(`Volume Profile Confluence (${usedBroker === 'cTrader' ? 'cTrader Actual Vol' : 'Verified Tick Vol'}) +${volScore}`);
+    } else if (volumeAvailable) {
+        breakdown.push('Verified volume telemetry active');
     }
 
     if (l2Metrics && direction && direction !== 'NEUTRAL') {
@@ -772,7 +780,7 @@ export const calculateWeightedScore = (
             }
         }
     }
-    volScore = Math.max(0, Math.min(volScore + domDepthScore, 25));
+    volScore = hasVolumeOrL2 ? Math.max(0, Math.min(volScore + domDepthScore, 25)) : 0;
 
     // 3. GLOBAL TREND / CORRELATION / DOM CONFLUENCE (25 pts max)
     let trendScore = 0;
@@ -851,8 +859,10 @@ export const calculateWeightedScore = (
         }
     }
 
-    const rawTotal = smcScore + volScore + trendScore + newsScore + sessScore + liquiditySweptBonus;
-    let rawScore = Math.max(0, Math.min(rawTotal - correlationPenalty - quantPenalty, 100));
+    const maxDenominator = hasVolumeOrL2 ? 100 : 75;
+    const rawCore = smcScore + volScore + trendScore + newsScore + sessScore + liquiditySweptBonus;
+    const scaledTotal = Math.round((rawCore / maxDenominator) * 100);
+    let rawScore = Math.max(0, Math.min(scaledTotal - correlationPenalty - quantPenalty, 100));
 
     if (quantMath && quantMath.lstmState !== undefined) {
         if (quantMath.lstmState > 0.8 || quantMath.lstmState < -0.8) {
@@ -952,6 +962,483 @@ export const detectSMTDivergence = (
     return { divergence: false, reasoning: 'Correlated assets are structurally aligned.' };
 };
 
+function computeAtrSeriesWilder(
+    highs: number[],
+    lows: number[],
+    closes: number[],
+    period: number = 14
+): number[] {
+    const len = closes.length;
+    if (len < 2) return new Array(len).fill(0);
+    const tr: number[] = new Array(len).fill(0);
+    tr[0] = Math.max(0, highs[0] - lows[0]);
+    for (let i = 1; i < len; i++) {
+        tr[i] = Math.max(
+            highs[i] - lows[i],
+            Math.abs(highs[i] - closes[i - 1]),
+            Math.abs(lows[i] - closes[i - 1])
+        );
+    }
+    const p = Math.max(2, Math.min(period, len));
+    const atr: number[] = new Array(len).fill(0);
+    let seed = 0;
+    for (let i = 0; i < p; i++) {
+        seed += tr[i];
+        atr[i] = seed / (i + 1);
+    }
+    let prev = seed / p;
+    atr[p - 1] = prev;
+    for (let i = p; i < len; i++) {
+        prev = (prev * (p - 1) + tr[i]) / p;
+        atr[i] = prev;
+    }
+    return atr;
+}
+
+function computeAdxDmi(
+    highs: number[],
+    lows: number[],
+    closes: number[],
+    period: number = 14
+): { adx: number; plusDI: number; minusDI: number } {
+    const len = closes.length;
+    if (len < period + 2) return { adx: 0, plusDI: 0, minusDI: 0 };
+
+    const tr: number[] = [0];
+    const plusDM: number[] = [0];
+    const minusDM: number[] = [0];
+
+    for (let i = 1; i < len; i++) {
+        const upMove = highs[i] - highs[i - 1];
+        const downMove = lows[i - 1] - lows[i];
+        plusDM.push(upMove > downMove && upMove > 0 ? upMove : 0);
+        minusDM.push(downMove > upMove && downMove > 0 ? downMove : 0);
+        tr.push(
+            Math.max(
+                highs[i] - lows[i],
+                Math.abs(highs[i] - closes[i - 1]),
+                Math.abs(lows[i] - closes[i - 1])
+            )
+        );
+    }
+
+    let smTr = 0;
+    let smPlus = 0;
+    let smMinus = 0;
+    for (let i = 1; i <= period; i++) {
+        smTr += tr[i];
+        smPlus += plusDM[i];
+        smMinus += minusDM[i];
+    }
+
+    const dxList: number[] = [];
+    let lastPlusDI = smTr > 0 ? (smPlus / smTr) * 100 : 0;
+    let lastMinusDI = smTr > 0 ? (smMinus / smTr) * 100 : 0;
+    const initSum = lastPlusDI + lastMinusDI;
+    dxList.push(initSum > 0 ? (Math.abs(lastPlusDI - lastMinusDI) / initSum) * 100 : 0);
+
+    for (let i = period + 1; i < len; i++) {
+        smTr = smTr - smTr / period + tr[i];
+        smPlus = smPlus - smPlus / period + plusDM[i];
+        smMinus = smMinus - smMinus / period + minusDM[i];
+        lastPlusDI = smTr > 0 ? (smPlus / smTr) * 100 : 0;
+        lastMinusDI = smTr > 0 ? (smMinus / smTr) * 100 : 0;
+        const diSum = lastPlusDI + lastMinusDI;
+        dxList.push(diSum > 0 ? (Math.abs(lastPlusDI - lastMinusDI) / diSum) * 100 : 0);
+    }
+
+    let adx = dxList[0] || 0;
+    if (dxList.length >= period) {
+        adx = dxList.slice(0, period).reduce((a, b) => a + b, 0) / period;
+        for (let i = period; i < dxList.length; i++) {
+            adx = (adx * (period - 1) + dxList[i]) / period;
+        }
+    } else if (dxList.length > 0) {
+        adx = dxList.reduce((a, b) => a + b, 0) / dxList.length;
+    }
+
+    return {
+        adx: Number(adx.toFixed(1)),
+        plusDI: Number(lastPlusDI.toFixed(1)),
+        minusDI: Number(lastMinusDI.toFixed(1)),
+    };
+}
+
+function computeSuperTrendSignal(
+    highs: number[],
+    lows: number[],
+    closes: number[],
+    period: number = 10,
+    multiplier: number = 3.0
+): { bias: 'BULLISH' | 'BEARISH'; line: number } {
+    const len = closes.length;
+    if (len < period + 2) {
+        return { bias: 'BULLISH', line: closes[len - 1] ?? 0 };
+    }
+    const atr = computeAtrSeriesWilder(highs, lows, closes, period);
+    let finalUpper = highs[0];
+    let finalLower = lows[0];
+    let isBullish = true;
+
+    for (let i = 1; i < len; i++) {
+        const hl2 = (highs[i] + lows[i]) / 2;
+        const basicUpper = hl2 + multiplier * (atr[i] || 0);
+        const basicLower = hl2 - multiplier * (atr[i] || 0);
+
+        const prevFinalUpper = finalUpper;
+        const prevFinalLower = finalLower;
+        const prevClose = closes[i - 1];
+
+        finalUpper = basicUpper < prevFinalUpper || prevClose > prevFinalUpper ? basicUpper : prevFinalUpper;
+        finalLower = basicLower > prevFinalLower || prevClose < prevFinalLower ? basicLower : prevFinalLower;
+
+        if (isBullish) {
+            if (closes[i] < finalLower) {
+                isBullish = false;
+            }
+        } else {
+            if (closes[i] > finalUpper) {
+                isBullish = true;
+            }
+        }
+    }
+
+    return {
+        bias: isBullish ? 'BULLISH' : 'BEARISH',
+        line: isBullish ? finalLower : finalUpper,
+    };
+}
+
+function computeLinearRegressionSlopeBias(
+    closes: number[],
+    atrValue: number,
+    windowSize: number = 50
+): { bias: 'BULLISH' | 'BEARISH' | 'FLAT'; normalizedSlope: number } {
+    const n = Math.min(windowSize, closes.length);
+    if (n < 10) return { bias: 'FLAT', normalizedSlope: 0 };
+    const slice = closes.slice(-n);
+    const meanX = (n - 1) / 2;
+    const meanY = slice.reduce((a, b) => a + b, 0) / n;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < n; i++) {
+        const dx = i - meanX;
+        num += dx * (slice[i] - meanY);
+        den += dx * dx;
+    }
+    const slopePerBar = den > 0 ? num / den : 0;
+    const totalMove = slopePerBar * n;
+    const scale = atrValue > 0 ? atrValue : Math.max(1e-8, meanY * 0.002);
+    const normalizedSlope = totalMove / scale;
+    const bias: 'BULLISH' | 'BEARISH' | 'FLAT' =
+        normalizedSlope > 0.35 ? 'BULLISH' : normalizedSlope < -0.35 ? 'BEARISH' : 'FLAT';
+    return { bias, normalizedSlope: Number(normalizedSlope.toFixed(2)) };
+}
+
+export function computeEma200TrendFilter(
+    candles: any[],
+    confirmCandles?: any[],
+    htfCandles?: any[],
+    assetSymbol: string = ''
+): Ema200FilterSummary | null {
+    if (!Array.isArray(candles) || candles.length < 20) return null;
+
+    const getTfStats = (arr?: any[]) => {
+        if (!Array.isArray(arr) || arr.length < 20) return null;
+        const ordered = [...arr].sort((a: any, b: any) => {
+            const ta = Number(a?.epoch ?? a?.time ?? 0);
+            const tb = Number(b?.epoch ?? b?.time ?? 0);
+            return ta && tb ? ta - tb : 0;
+        });
+        const closes = ordered.map((c: any) => Number(c.close)).filter((n: number) => Number.isFinite(n));
+        const highs = ordered.map((c: any) => Number(c.high ?? c.close)).filter((n: number) => Number.isFinite(n));
+        const lows = ordered.map((c: any) => Number(c.low ?? c.close)).filter((n: number) => Number.isFinite(n));
+        if (closes.length < 20) return null;
+
+        const atrSeries = computeAtrSeriesWilder(highs, lows, closes, 14);
+        const atr = atrSeries[atrSeries.length - 1] || 0;
+
+        const period200 = closes.length >= 200 ? 200 : closes.length;
+        const period100 = closes.length >= 100 ? 100 : closes.length;
+        const period50 = closes.length >= 50 ? 50 : closes.length;
+
+        const ema200Series = calculateEMA(closes, period200);
+        const ema100Series = calculateEMA(closes, period100);
+        const ema50Series = calculateEMA(closes, period50);
+        if (ema200Series.length === 0 || ema100Series.length === 0) return null;
+
+        const latestEma200 = ema200Series[ema200Series.length - 1];
+        const lookback200 = Math.min(12, Math.max(1, ema200Series.length - 1));
+        const prevEma200 = ema200Series[Math.max(0, ema200Series.length - 1 - lookback200)];
+
+        const latestEma100 = ema100Series[ema100Series.length - 1];
+        const lookback100 = Math.min(10, Math.max(1, ema100Series.length - 1));
+        const prevEma100 = ema100Series[Math.max(0, ema100Series.length - 1 - lookback100)];
+
+        const latestEma50 = ema50Series.length > 0 ? ema50Series[ema50Series.length - 1] : latestEma100;
+        const latestPrice = closes[closes.length - 1];
+
+        const pos200: 'ABOVE' | 'BELOW' = latestPrice >= latestEma200 ? 'ABOVE' : 'BELOW';
+        const pos100: 'ABOVE' | 'BELOW' = latestPrice >= latestEma100 ? 'ABOVE' : 'BELOW';
+
+        const thresh200 = atr > 0 ? Math.max(atr * 0.06, prevEma200 * 0.00003) : prevEma200 * 0.00004;
+        const delta200 = latestEma200 - prevEma200;
+        const pct200 = prevEma200 > 0 ? (delta200 / prevEma200) * 100 : 0;
+        const slope200: 'RISING' | 'FALLING' | 'FLAT' =
+            delta200 > thresh200 || pct200 > 0.008 ? 'RISING' : delta200 < -thresh200 || pct200 < -0.008 ? 'FALLING' : 'FLAT';
+
+        const thresh100 = atr > 0 ? Math.max(atr * 0.08, prevEma100 * 0.00004) : prevEma100 * 0.00005;
+        const delta100 = latestEma100 - prevEma100;
+        const pct100 = prevEma100 > 0 ? (delta100 / prevEma100) * 100 : 0;
+        const slope100: 'RISING' | 'FALLING' | 'FLAT' =
+            delta100 > thresh100 || pct100 > 0.01 ? 'RISING' : delta100 < -thresh100 || pct100 < -0.01 ? 'FALLING' : 'FLAT';
+
+        return {
+            ema200: roundAssetPrice(latestEma200, assetSymbol),
+            ema100: roundAssetPrice(latestEma100, assetSymbol),
+            ema50: roundAssetPrice(latestEma50, assetSymbol),
+            rawEma200: latestEma200,
+            rawEma100: latestEma100,
+            rawEma50: latestEma50,
+            price: latestPrice,
+            pos200,
+            pos100,
+            slope200,
+            slope100,
+            isTrue200: closes.length >= 200,
+            closes,
+            highs,
+            lows,
+            atr,
+            barsCount: closes.length,
+        };
+    };
+
+    const entryStats = getTfStats(candles);
+    if (!entryStats) return null;
+
+    const confirmStats = getTfStats(confirmCandles);
+    const htfStats = getTfStats(htfCandles);
+
+    // Compute additional trend tools on entry timeframe
+    const emaStackBias: 'BULLISH_STACK' | 'BEARISH_STACK' | 'MIXED' =
+        entryStats.rawEma50 > entryStats.rawEma100 &&
+        entryStats.rawEma100 > entryStats.rawEma200 &&
+        entryStats.price >= entryStats.rawEma100
+            ? 'BULLISH_STACK'
+            : entryStats.rawEma50 < entryStats.rawEma100 &&
+              entryStats.rawEma100 < entryStats.rawEma200 &&
+              entryStats.price <= entryStats.rawEma100
+                ? 'BEARISH_STACK'
+                : 'MIXED';
+
+    const adxRes = computeAdxDmi(entryStats.highs, entryStats.lows, entryStats.closes, 14);
+    const stRes = computeSuperTrendSignal(entryStats.highs, entryStats.lows, entryStats.closes, 10, 3.0);
+    const regRes = computeLinearRegressionSlopeBias(entryStats.closes, entryStats.atr, 50);
+
+    // Weighted 6-Tool Confluence Score (-100 to +100)
+    let rawScore = 0;
+
+    // 1. 200 EMA (Entry + Slope + Confirm + HTF) — Max +/-35
+    rawScore += entryStats.pos200 === 'ABOVE' ? 12 : -12;
+    rawScore += entryStats.slope200 === 'RISING' ? 8 : entryStats.slope200 === 'FALLING' ? -8 : 0;
+    if (confirmStats) {
+        rawScore += confirmStats.pos200 === 'ABOVE' ? 5 : -5;
+        rawScore += confirmStats.slope200 === 'RISING' ? 2 : confirmStats.slope200 === 'FALLING' ? -2 : 0;
+    }
+    if (htfStats) {
+        rawScore += htfStats.pos200 === 'ABOVE' ? 6 : -6;
+        rawScore += htfStats.slope200 === 'RISING' ? 2 : htfStats.slope200 === 'FALLING' ? -2 : 0;
+    }
+
+    // 2. 100 EMA (Entry + Slope + HTF) — Max +/-20
+    rawScore += entryStats.pos100 === 'ABOVE' ? 8 : -8;
+    rawScore += entryStats.slope100 === 'RISING' ? 6 : entryStats.slope100 === 'FALLING' ? -6 : 0;
+    if (htfStats) {
+        rawScore += htfStats.pos100 === 'ABOVE' ? 4 : -4;
+        rawScore += htfStats.slope100 === 'RISING' ? 2 : htfStats.slope100 === 'FALLING' ? -2 : 0;
+    }
+
+    // 3. EMA Ribbon Stack (50 / 100 / 200) — Max +/-15
+    if (emaStackBias === 'BULLISH_STACK') rawScore += 15;
+    else if (emaStackBias === 'BEARISH_STACK') rawScore -= 15;
+    else if (entryStats.rawEma100 > entryStats.rawEma200 && entryStats.price > entryStats.rawEma50) rawScore += 6;
+    else if (entryStats.rawEma100 < entryStats.rawEma200 && entryStats.price < entryStats.rawEma50) rawScore -= 6;
+
+    // 4. ADX(14) & +DI/-DI — Max +/-10
+    let adxBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+    if (adxRes.adx >= 16) {
+        if (adxRes.plusDI > adxRes.minusDI + 1.5) {
+            adxBias = 'BULLISH';
+            rawScore += adxRes.adx >= 25 ? 10 : 6;
+        } else if (adxRes.minusDI > adxRes.plusDI + 1.5) {
+            adxBias = 'BEARISH';
+            rawScore -= adxRes.adx >= 25 ? 10 : 6;
+        }
+    }
+
+    // 5. SuperTrend(10,3) — Max +/-10
+    rawScore += stRes.bias === 'BULLISH' ? 10 : -10;
+
+    // 6. 50-Bar Linear Regression Slope — Max +/-10
+    if (regRes.bias === 'BULLISH') rawScore += 10;
+    else if (regRes.bias === 'BEARISH') rawScore -= 10;
+
+    const trendScore = Math.max(-100, Math.min(100, Math.round(rawScore)));
+
+    // Strict Anti-Contradiction Rules:
+    // - Price ABOVE 200 EMA & sloping UP (with 100 EMA supportive) => BULLISH (BUY_ONLY)
+    // - Price BELOW 200 EMA & sloping DOWN (with 100 EMA supportive) => BEARISH (SELL_ONLY)
+    // - If 100 & 200 EMAs are BOTH sloping down and stacked/below => NEVER output BUY_ONLY
+    // - If 100 & 200 EMAs are BOTH sloping up and stacked/above => NEVER output SELL_ONLY
+    let dominantTrendBias: 'BULLISH' | 'BEARISH';
+    const clearBullEmas =
+        entryStats.pos200 === 'ABOVE' &&
+        entryStats.slope200 === 'RISING' &&
+        (entryStats.pos100 === 'ABOVE' || entryStats.slope100 === 'RISING');
+    const clearBearEmas =
+        entryStats.pos200 === 'BELOW' &&
+        entryStats.slope200 === 'FALLING' &&
+        (entryStats.pos100 === 'BELOW' || entryStats.slope100 === 'FALLING');
+
+    const hardBearGuard =
+        entryStats.slope100 === 'FALLING' &&
+        entryStats.slope200 === 'FALLING' &&
+        (entryStats.pos100 === 'BELOW' || emaStackBias === 'BEARISH_STACK');
+    const hardBullGuard =
+        entryStats.slope100 === 'RISING' &&
+        entryStats.slope200 === 'RISING' &&
+        (entryStats.pos100 === 'ABOVE' || emaStackBias === 'BULLISH_STACK');
+
+    if (clearBullEmas && !hardBearGuard) {
+        dominantTrendBias = 'BULLISH';
+    } else if (clearBearEmas && !hardBullGuard) {
+        dominantTrendBias = 'BEARISH';
+    } else if (hardBearGuard) {
+        dominantTrendBias = 'BEARISH';
+    } else if (hardBullGuard) {
+        dominantTrendBias = 'BULLISH';
+    } else if (trendScore !== 0) {
+        dominantTrendBias = trendScore > 0 ? 'BULLISH' : 'BEARISH';
+    } else {
+        dominantTrendBias = entryStats.pos100 === 'ABOVE' || entryStats.pos200 === 'ABOVE' ? 'BULLISH' : 'BEARISH';
+    }
+
+    const tfPositions: ('ABOVE' | 'BELOW')[] = [entryStats.pos200];
+    if (confirmStats) tfPositions.push(confirmStats.pos200);
+    if (htfStats) tfPositions.push(htfStats.pos200);
+    const totalTimeframes = tfPositions.length;
+    const aboveCount = tfPositions.filter((p) => p === 'ABOVE').length;
+    const belowCount = tfPositions.filter((p) => p === 'BELOW').length;
+    const alignedTimeframes = dominantTrendBias === 'BULLISH' ? aboveCount : belowCount;
+    const allowedDirection: 'BUY_ONLY' | 'SELL_ONLY' =
+        dominantTrendBias === 'BULLISH' ? 'BUY_ONLY' : 'SELL_ONLY';
+
+    const toolsBreakdown: Ema200FilterSummary['toolsBreakdown'] = [
+        {
+            name: '200 EMA',
+            bias: entryStats.pos200 === 'ABOVE' && entryStats.slope200 !== 'FALLING'
+                ? 'BULLISH'
+                : entryStats.pos200 === 'BELOW' && entryStats.slope200 !== 'RISING'
+                    ? 'BEARISH'
+                    : entryStats.slope200 === 'RISING'
+                        ? 'BULLISH'
+                        : entryStats.slope200 === 'FALLING'
+                            ? 'BEARISH'
+                            : 'NEUTRAL',
+            detail: `${entryStats.pos200} @ ${entryStats.ema200} (${entryStats.slope200})`,
+        },
+        {
+            name: '100 EMA',
+            bias: entryStats.pos100 === 'ABOVE' && entryStats.slope100 !== 'FALLING'
+                ? 'BULLISH'
+                : entryStats.pos100 === 'BELOW' && entryStats.slope100 !== 'RISING'
+                    ? 'BEARISH'
+                    : entryStats.slope100 === 'RISING'
+                        ? 'BULLISH'
+                        : entryStats.slope100 === 'FALLING'
+                            ? 'BEARISH'
+                            : 'NEUTRAL',
+            detail: `${entryStats.pos100} @ ${entryStats.ema100} (${entryStats.slope100})`,
+        },
+        {
+            name: 'EMA Stack (50/100/200)',
+            bias: emaStackBias === 'BULLISH_STACK' ? 'BULLISH' : emaStackBias === 'BEARISH_STACK' ? 'BEARISH' : 'NEUTRAL',
+            detail: emaStackBias === 'BULLISH_STACK' ? '50 > 100 > 200 Bullish' : emaStackBias === 'BEARISH_STACK' ? '50 < 100 < 200 Bearish' : 'Transition / Mixed',
+        },
+        {
+            name: 'ADX (14) DMI',
+            bias: adxBias,
+            detail: `ADX ${adxRes.adx} (+DI ${adxRes.plusDI} / -DI ${adxRes.minusDI})`,
+        },
+        {
+            name: 'SuperTrend (10,3)',
+            bias: stRes.bias,
+            detail: `${stRes.bias} trailing @ ${roundAssetPrice(stRes.line, assetSymbol)}`,
+        },
+        {
+            name: 'Linear Reg (50)',
+            bias: regRes.bias === 'FLAT' ? 'NEUTRAL' : regRes.bias,
+            detail: `${regRes.bias} (${regRes.normalizedSlope >= 0 ? '+' : ''}${regRes.normalizedSlope} ATR)`,
+        },
+    ];
+
+    const agreeingTools = toolsBreakdown.filter((t) => t.bias === dominantTrendBias).length;
+
+    let alignmentLabel = '';
+    if (agreeingTools >= 5) {
+        alignmentLabel = `STRONG ${dominantTrendBias} (${agreeingTools}/6 Tools • Score ${trendScore >= 0 ? '+' : ''}${trendScore})`;
+    } else if (agreeingTools >= 3) {
+        alignmentLabel = `${dominantTrendBias} CONFLUENCE (${agreeingTools}/6 Tools • Score ${trendScore >= 0 ? '+' : ''}${trendScore})`;
+    } else {
+        alignmentLabel = `${dominantTrendBias} TRANSITION (${agreeingTools}/6 Tools • ${alignedTimeframes}/${totalTimeframes} TFs)`;
+    }
+
+    const distancePercent =
+        entryStats.ema200 > 0
+            ? Number((((entryStats.price - entryStats.ema200) / entryStats.ema200) * 100).toFixed(3))
+            : 0;
+
+    let whatToLookFor = '';
+    if (allowedDirection === 'BUY_ONLY') {
+        whatToLookFor = `Look for BUY setups only (${agreeingTools}/6 trend tools bullish, ${entryStats.barsCount} bars analyzed). Price is ${entryStats.pos100.toLowerCase()} ${entryStats.slope100.toLowerCase()} 100 EMA (${entryStats.ema100}) & ${entryStats.pos200.toLowerCase()} ${entryStats.slope200.toLowerCase()} 200 EMA (${entryStats.ema200}); Stack: ${emaStackBias.replace('_', ' ')}, SuperTrend: ${stRes.bias}, ADX: ${adxRes.adx}. Focus on Discount pullbacks, Bullish OBs/FVGs, or dynamic 100/200 EMA support bounces.`;
+    } else {
+        whatToLookFor = `Look for SELL setups only (${agreeingTools}/6 trend tools bearish, ${entryStats.barsCount} bars analyzed). Price is ${entryStats.pos100.toLowerCase()} ${entryStats.slope100.toLowerCase()} 100 EMA (${entryStats.ema100}) & ${entryStats.pos200.toLowerCase()} ${entryStats.slope200.toLowerCase()} 200 EMA (${entryStats.ema200}); Stack: ${emaStackBias.replace('_', ' ')}, SuperTrend: ${stRes.bias}, ADX: ${adxRes.adx}. Focus on Premium rallies, Bearish OBs/FVGs, or dynamic 100/200 EMA resistance rejections.`;
+    }
+
+    return {
+        enabled: true,
+        entryEma200: entryStats.ema200,
+        ...(confirmStats ? { confirmEma200: confirmStats.ema200 } : {}),
+        ...(htfStats ? { htfEma200: htfStats.ema200 } : {}),
+        entryEma100: entryStats.ema100,
+        ...(confirmStats ? { confirmEma100: confirmStats.ema100 } : {}),
+        ...(htfStats ? { htfEma100: htfStats.ema100 } : {}),
+        entryEma50: entryStats.ema50,
+        ema100Position: entryStats.pos100,
+        ema100Slope: entryStats.slope100,
+        emaStackBias,
+        adx: adxRes.adx,
+        plusDI: adxRes.plusDI,
+        minusDI: adxRes.minusDI,
+        supertrendBias: stRes.bias,
+        regressionBias: regRes.bias,
+        trendScore,
+        barsAnalyzed: entryStats.barsCount,
+        toolsBreakdown,
+        currentPrice: roundAssetPrice(entryStats.price, assetSymbol),
+        pricePosition: entryStats.pos200,
+        slope: entryStats.slope200,
+        trendBias: dominantTrendBias,
+        allowedDirection,
+        alignedTimeframes,
+        totalTimeframes,
+        alignmentLabel,
+        distancePercent,
+        whatToLookFor,
+    };
+}
+
 // Master SMC Analysis
 export function analyzeSMC(
     candles: any[], 
@@ -973,78 +1460,85 @@ export function analyzeSMC(
     const highs = candles.map(c => c.high);
     const lows = candles.map(c => c.low);
 
+    const hasRealL2Depth = Boolean(
+        depth &&
+        ((depth.bids?.length || 0) > 0 || (depth.asks?.length || 0) > 0) &&
+        usedBroker.toLowerCase().includes('ctrader')
+    );
+    const foundation = computeFullTechnicalFoundation(candles, {
+        confirmCandles,
+        htfCandles,
+        isRealL2Active: hasRealL2Depth
+    });
+    const ema200Filter = computeEma200TrendFilter(candles, confirmCandles, htfCandles, assetSymbol);
+
     const ema20Arr = calculateEMA(closes, 20);
     const ema50Arr = calculateEMA(closes, 50);
-    const ema200Arr = calculateEMA(closes, 200);
 
     const ema20 = ema20Arr.length > 0 ? ema20Arr[ema20Arr.length - 1] : closes[closes.length - 1];
     const prevEma20 = ema20Arr.length > 1 ? ema20Arr[ema20Arr.length - 2] : ema20;
-    
+
     const ema50 = ema50Arr.length > 0 ? ema50Arr[ema50Arr.length - 1] : closes[closes.length - 1];
     const prevEma50 = ema50Arr.length > 1 ? ema50Arr[ema50Arr.length - 2] : ema50;
-    
-    const ema200 = ema200Arr.length > 0 ? ema200Arr[ema200Arr.length - 1] : closes[closes.length - 1];
+
+    const ema100 = foundation.ema200.ema100 ?? closes[closes.length - 1];
+    const ema200 = foundation.ema200.ema200 ?? closes[closes.length - 1];
 
     const ema20Dir = ema20 > prevEma20 ? 'UP' : 'DOWN';
     const ema50Dir = ema50 > prevEma50 ? 'UP' : 'DOWN';
 
-    const rsiArr = calculateRSI(closes);
-    const rsi = rsiArr.length > 0 ? rsiArr[rsiArr.length - 1] : 50;
+    const rsi = foundation.momentum.rsi14;
 
-    // Swing Highs and Lows
-    const lastSwingHigh = Math.max(...highs.slice(-20));
-    const lastSwingLow = Math.min(...lows.slice(-20));
+    // Swing Highs and Lows from fractal structure + 20-bar bounds fallback
+    const lastSwingHigh = foundation.structure.lastSwingHigh ?? Math.max(...highs.slice(-20));
+    const lastSwingLow = foundation.structure.lastSwingLow ?? Math.min(...lows.slice(-20));
     const currentPrice = closes[closes.length - 1];
 
-    // Trend & Regime Detection
-    let trend = 'RANGING';
+    // Primary Trend & Regime Detection anchored on 6-Tool Multi-Indicator Trend Confluence (100/200 EMA, Stack, ADX, SuperTrend, LinReg)
+    let trend: 'BULLISH' | 'BEARISH' | 'RANGING' = ema200Filter?.trendBias ?? foundation.ema200.trendBias;
     let regime = 'CHOPPY';
-    
-    if (currentPrice > ema20 && ema20 > ema50 && ema20Dir === 'UP' && ema50Dir === 'UP') {
-        trend = 'BULLISH';
-        regime = 'STRONG_BULLISH';
-    } else if (currentPrice < ema20 && ema20 < ema50 && ema20Dir === 'DOWN' && ema50Dir === 'DOWN') {
-        trend = 'BEARISH';
-        regime = 'STRONG_BEARISH';
-    } else if (ema20Dir === 'UP' && ema50Dir === 'DOWN') {
-        trend = 'BEARISH'; // HTF is down
-        regime = 'COUNTER_TREND_PULLBACK';
-    } else if (ema20Dir === 'DOWN' && ema50Dir === 'UP') {
-        trend = 'BULLISH'; // HTF is up
-        regime = 'BULLISH_DIP';
+
+    if (trend === 'BULLISH') {
+        regime = (ema20 > ema50 && foundation.ema200.slopeDirection === 'RISING')
+            ? 'STRONG_BULLISH'
+            : (ema20Dir === 'DOWN' ? 'BULLISH_PULLBACK' : 'BULLISH_TREND');
+    } else if (trend === 'BEARISH') {
+        regime = (ema20 < ema50 && foundation.ema200.slopeDirection === 'FALLING')
+            ? 'STRONG_BEARISH'
+            : (ema20Dir === 'UP' ? 'BEARISH_PULLBACK' : 'BEARISH_TREND');
     } else {
         trend = 'RANGING';
         regime = 'CHOPPY';
     }
 
-    // BOS and CHoCH
+    // BOS and CHoCH (Price-action fractal structure + immediate break check)
     const prevHigh = Math.max(...highs.slice(-12, -1));
     const prevLow = Math.min(...lows.slice(-12, -1));
 
-    let bos = false;
-    let choch = false;
-    if (trend === 'BULLISH') {
-        bos = currentPrice > prevHigh;
-        choch = currentPrice < prevLow;
-    } else if (trend === 'BEARISH') {
-        bos = currentPrice < prevLow;
-        choch = currentPrice > prevHigh;
-    } else {
-        // In RANGING: BOS is a break of the local range
-        bos = currentPrice > prevHigh || currentPrice < prevLow;
+    let bos = foundation.structure.bos.detected;
+    let choch = foundation.structure.choch.detected;
+    if (!bos) {
+        if (trend === 'BULLISH') bos = currentPrice > prevHigh;
+        else if (trend === 'BEARISH') bos = currentPrice < prevLow;
+        else bos = currentPrice > prevHigh || currentPrice < prevLow;
+    }
+    if (!choch) {
+        if (trend === 'BULLISH') choch = currentPrice < prevLow;
+        else if (trend === 'BEARISH') choch = currentPrice > prevHigh;
     }
 
-    // Liquidity Sweep
+    // Liquidity Sweep (fractal BSL/SSL sweep & reclaim + latest candle check)
     const lastCandle = candles[candles.length - 1];
-    let liquiditySweep = false;
-    if (trend === 'BULLISH') {
-        liquiditySweep = lastCandle.low < prevLow && lastCandle.close > prevLow;
-    } else if (trend === 'BEARISH') {
-        liquiditySweep = lastCandle.high > prevHigh && lastCandle.close < prevHigh;
-    } else {
-        // In RANGING: Check both sides for sweeps
-        liquiditySweep = (lastCandle.low < prevLow && lastCandle.close > prevLow) ||
-            (lastCandle.high > prevHigh && lastCandle.close < prevHigh);
+    let liquiditySweep = foundation.structure.liquiditySweep.detected;
+    if (!liquiditySweep) {
+        if (trend === 'BULLISH') {
+            liquiditySweep = lastCandle.low < prevLow && lastCandle.close > prevLow;
+        } else if (trend === 'BEARISH') {
+            liquiditySweep = lastCandle.high > prevHigh && lastCandle.close < prevHigh;
+        } else {
+            liquiditySweep = (lastCandle.low < prevLow && lastCandle.close > prevLow) ||
+                (lastCandle.high > prevHigh && lastCandle.close < prevHigh);
+        }
     }
 
     // ✅ NEW: Premium/Discount Zone Calculation
@@ -1057,10 +1551,8 @@ export function analyzeSMC(
     const currentZone = currentPrice > midpoint ? 'PREMIUM' : 'DISCOUNT';
 
     // Zone validity check
-    // In Trends: Must be in discount for BUY, premium for SELL
-    // In Ranges: Must be in outer 30% for mean reversion
     const distFromMid = Math.abs(currentPrice - midpoint);
-    const rangeExtremity = distFromMid / (range / 2); // 0 at midpoint, 1 at edges
+    const rangeExtremity = range > 0 ? distFromMid / (range / 2) : 0;
 
     let zoneValid = false;
     if (trend === 'BULLISH') {
@@ -1068,44 +1560,26 @@ export function analyzeSMC(
     } else if (trend === 'BEARISH') {
         zoneValid = currentZone === 'PREMIUM';
     } else {
-        // Ranging: Valid if price is at the edges (outer 30%)
         zoneValid = rangeExtremity > 0.4;
     }
 
-    // ✅ NEW: 3 Timeframe Confirmation
+    // ✅ Multi-Timeframe 200 EMA Confirmation (safe on any candle count)
+    const mapBias = (b?: string) => (!b || b === 'UNAVAILABLE') ? 'UNKNOWN' : b;
     let tfConfirmation = {
         entryTrend: trend,
-        confirmTrend: 'UNKNOWN',
-        htfTrend: 'UNKNOWN',
-        allAligned: false
+        confirmTrend: mapBias(foundation.ema200.confirmTrendBias),
+        htfTrend: mapBias(foundation.ema200.htfTrendBias),
+        allAligned: foundation.ema200.mtfAligned
     };
 
-    if (confirmCandles && confirmCandles.length >= 50) {
-        const confirmCloses = confirmCandles.map((c: any) => c.close);
-        const confirmEma50 = calculateEMA(confirmCloses, 50);
-        const confirmEma200 = calculateEMA(confirmCloses, 200);
-        const confirmPrice = confirmCloses[confirmCloses.length - 1];
-        tfConfirmation.confirmTrend = confirmEma50[confirmEma50.length - 1] > confirmEma200[confirmEma200.length - 1] && confirmPrice > confirmEma50[confirmEma50.length - 1]
-            ? 'BULLISH' : confirmEma50[confirmEma50.length - 1] < confirmEma200[confirmEma200.length - 1] && confirmPrice < confirmEma50[confirmEma50.length - 1]
-                ? 'BEARISH' : 'RANGING';
+    // Keep explicit alignment flag strict when confirm & htf are available
+    if (tfConfirmation.confirmTrend !== 'UNKNOWN' && tfConfirmation.htfTrend !== 'UNKNOWN') {
+        tfConfirmation.allAligned = (
+            trend !== 'RANGING' &&
+            tfConfirmation.entryTrend === tfConfirmation.confirmTrend &&
+            tfConfirmation.confirmTrend === tfConfirmation.htfTrend
+        );
     }
-
-    if (htfCandles && htfCandles.length >= 50) {
-        const htfCloses = htfCandles.map((c: any) => c.close);
-        const htfEma50 = calculateEMA(htfCloses, 50);
-        const htfEma200 = calculateEMA(htfCloses, 200);
-        const htfPrice = htfCloses[htfCloses.length - 1];
-        tfConfirmation.htfTrend = htfEma50[htfEma50.length - 1] > htfEma200[htfEma200.length - 1] && htfPrice > htfEma50[htfEma50.length - 1]
-            ? 'BULLISH' : htfEma50[htfEma50.length - 1] < htfEma200[htfEma200.length - 1] && htfPrice < htfEma50[htfEma50.length - 1]
-                ? 'BEARISH' : 'RANGING';
-    }
-
-    // Require true macro alignment across timeframes to get the 10-point bonus
-    tfConfirmation.allAligned = (
-        (trend !== 'RANGING') &&
-        (tfConfirmation.entryTrend === tfConfirmation.confirmTrend) &&
-        (tfConfirmation.confirmTrend === tfConfirmation.htfTrend)
-    );
 
     // ATR Calculation
     const calculateATR = (c: any[], period = 14) => {
@@ -1825,8 +2299,22 @@ export function analyzeSMC(
 
     const supportResistanceLevels = calculateSupportAndResistance();
 
-    // B. Volume Voids, High Volume Reversal Nodes & Fading Momentum Engine
+    // B. Volume Voids, High Volume Reversal Nodes & Fading Momentum Engine (ONLY when real volume is available)
     const analyzeVolumeFadingAndNodes = () => {
+        if (!foundation.volume.available) {
+            return {
+                volumeAvailable: false,
+                weakVolumeVoids: [],
+                reversalVolumeNodes: [],
+                momentumFading: {
+                    isFading: false,
+                    direction: 'NONE' as const,
+                    text: foundation.volume.reason,
+                    confidence: 0
+                }
+            };
+        }
+
         const hvns = volumeProfile.hvns || [];
         const lvns = volumeProfile.lvns || [];
         
@@ -1852,8 +2340,8 @@ export function analyzeSMC(
         const recentCandles = candles.slice(-5);
         const lastC = recentCandles[recentCandles.length - 1];
         const prevC = recentCandles[recentCandles.length - 2];
-        const lastVol = (lastC as any).tick_volume || (lastC as any).volume || 1;
-        const prevVol = (prevC as any).tick_volume || (prevC as any).volume || 1;
+        const lastVol = Number((lastC as any).tick_volume ?? (lastC as any).volume ?? 0);
+        const prevVol = Number((prevC as any).tick_volume ?? (prevC as any).volume ?? 0);
         
         const topWickRatio = (lastC.high - Math.max(lastC.open, lastC.close)) / Math.max(0.00001, lastC.high - lastC.low);
         const bottomWickRatio = (Math.min(lastC.open, lastC.close) - lastC.low) / Math.max(0.00001, lastC.high - lastC.low);
@@ -1861,18 +2349,18 @@ export function analyzeSMC(
         let momentumFading: { isFading: boolean; direction: 'UPWARD_EXHAUSTION' | 'DOWNWARD_EXHAUSTION' | 'NONE'; text: string; confidence: number } = {
             isFading: false,
             direction: 'NONE',
-            text: 'Volume momentum is steady.',
+            text: `Volume telemetry active (RVOL ${foundation.volume.rvol ?? 1}x, trend: ${foundation.volume.volumeTrend}).`,
             confidence: 0
         };
 
-        if (rsi > 62 && topWickRatio > 0.40 && lastVol < prevVol * 0.9) {
+        if (rsi > 62 && topWickRatio > 0.40 && prevVol > 0 && lastVol < prevVol * 0.9) {
             momentumFading = {
                 isFading: true,
                 direction: 'UPWARD_EXHAUSTION',
                 text: `Upward momentum fading near ${lastC.high.toFixed(5)}. Declining volume & top wick rejection signal imminent BEARISH reversal.`,
                 confidence: 88
             };
-        } else if (rsi < 38 && bottomWickRatio > 0.40 && lastVol < prevVol * 0.9) {
+        } else if (rsi < 38 && bottomWickRatio > 0.40 && prevVol > 0 && lastVol < prevVol * 0.9) {
             momentumFading = {
                 isFading: true,
                 direction: 'DOWNWARD_EXHAUSTION',
@@ -1881,34 +2369,44 @@ export function analyzeSMC(
             };
         }
 
-        return { weakVolumeVoids, reversalVolumeNodes, momentumFading };
+        return { volumeAvailable: true, weakVolumeVoids, reversalVolumeNodes, momentumFading };
     };
 
     const volumeNodesAnalysis = analyzeVolumeFadingAndNodes();
 
-    // C. SMC Structures Summary (BOS, CHoCH, FVGs)
+    // C. SMC Structures Summary (BOS, CHoCH, FVGs, Swings, Liquidity Sweep)
     const smcStructuresSummary = {
         bos: {
             isDetected: bos,
-            type: trend === 'BULLISH' ? 'BULLISH_BOS' : trend === 'BEARISH' ? 'BEARISH_BOS' : 'RANGE_BREAK',
-            price: trend === 'BULLISH' ? prevHigh : prevLow,
-            label: trend === 'BULLISH' ? `Bullish BOS @ ${prevHigh.toFixed(5)}` : `Bearish BOS @ ${prevLow.toFixed(5)}`
+            type: foundation.structure.bos.direction !== 'NONE'
+                ? `${foundation.structure.bos.direction}_BOS`
+                : (trend === 'BULLISH' ? 'BULLISH_BOS' : trend === 'BEARISH' ? 'BEARISH_BOS' : 'RANGE_BREAK'),
+            price: foundation.structure.bos.level ?? (trend === 'BULLISH' ? prevHigh : prevLow),
+            label: foundation.structure.bos.detected
+                ? foundation.structure.bos.label
+                : (trend === 'BULLISH' ? `Bullish BOS @ ${prevHigh.toFixed(5)}` : `Bearish BOS @ ${prevLow.toFixed(5)}`)
         },
         choch: {
             isDetected: choch,
-            type: trend === 'BULLISH' ? 'BEARISH_CHOCH' : 'BULLISH_CHOCH',
-            price: trend === 'BULLISH' ? prevLow : prevHigh,
-            label: trend === 'BULLISH' ? `Bearish CHoCH Shift @ ${prevLow.toFixed(5)}` : `Bullish CHoCH Shift @ ${prevHigh.toFixed(5)}`
+            type: foundation.structure.choch.direction !== 'NONE'
+                ? `${foundation.structure.choch.direction}_CHOCH`
+                : (trend === 'BULLISH' ? 'BEARISH_CHOCH' : 'BULLISH_CHOCH'),
+            price: foundation.structure.choch.level ?? (trend === 'BULLISH' ? prevLow : prevHigh),
+            label: foundation.structure.choch.detected
+                ? foundation.structure.choch.label
+                : (trend === 'BULLISH' ? `Bearish CHoCH Shift @ ${prevLow.toFixed(5)}` : `Bullish CHoCH Shift @ ${prevHigh.toFixed(5)}`)
         },
+        liquiditySweep: foundation.structure.liquiditySweep,
+        swingRegime: foundation.structure.swingRegime,
         fvgs: luxAlgoFVGs
     };
 
     // 3. Session Killzone
     const killzone = getKillzoneScore();
 
-    // 4. OB Volume Confluence
-    let obVolConfluence = { aligned: false, score: 0, reason: 'No OB detected' };
-    if (orderBlock) {
+    // 4. OB Volume Confluence (gated strictly on real volume availability)
+    let obVolConfluence = { aligned: false, score: 0, reason: foundation.volume.available ? 'No OB detected' : 'Volume telemetry unavailable on feed' };
+    if (orderBlock && foundation.volume.available) {
         obVolConfluence = checkOBVolumeConfluence(orderBlock as any, volumeProfile);
     }
 
@@ -2038,7 +2536,8 @@ export function analyzeSMC(
         quantMath,
         usedBroker,
         directionOfSetup,
-        l2Metrics
+        l2Metrics,
+        foundation.volume.available
     );
 
     let signalValid = weightedScore.totalScore >= 50;
@@ -2226,32 +2725,40 @@ export function analyzeSMC(
 
     const greyModelPrediction = calculateGM11(closes.slice(-100), 3);
 
-    // Calibrated Stop Loss Distance & Breathing Room for lower timeframes / 1-minute chart
+    // Calibrated Stop Loss Distance & Breathing Room for 5m/15m Scalping & Intraday Ranges
     const upperSym = (assetSymbol || '').toUpperCase();
-    let minSafetyDist = currentPrice * 0.0008; // Base 8 pips default on 5-digit forex
+    let minSafetyDist = currentPrice * 0.0004; // Tight 4-6 pips floor for 5-digit forex on M5/M15
     if (upperSym.includes('JPY')) {
-        minSafetyDist = Math.max(minSafetyDist, 0.12); // At least 12-15 pips on JPY pairs
+        minSafetyDist = Math.max(minSafetyDist, 0.05); // 5-8 pips on JPY pairs
     } else if (upperSym.includes('XAU') || upperSym.includes('GOLD')) {
-        minSafetyDist = Math.max(minSafetyDist, 2.5); // At least $2.50 on Gold
+        minSafetyDist = Math.max(minSafetyDist, 1.20); // $1.20-$1.80 on Gold for M5/M15 scalps
+    } else if (upperSym.includes('XAG') || upperSym.includes('SILVER')) {
+        minSafetyDist = Math.max(minSafetyDist, 0.06); // 6-10 cents on Silver
     } else if (upperSym.includes('BTC')) {
-        minSafetyDist = Math.max(minSafetyDist, 200.0); // At least $200 on BTC
+        minSafetyDist = Math.max(minSafetyDist, 55.0); // $55-$90 on BTC for M5/M15
     } else if (upperSym.includes('ETH')) {
-        minSafetyDist = Math.max(minSafetyDist, 15.0);
+        minSafetyDist = Math.max(minSafetyDist, 3.20); // $3.20-$5.00 on ETH for M5/M15
+    } else if (upperSym.includes('SOL')) {
+        minSafetyDist = Math.max(minSafetyDist, 0.40);
     } else if (upperSym.includes('US30') || upperSym.includes('DJI') || upperSym.includes('DOW')) {
-        minSafetyDist = Math.max(minSafetyDist, 35.0); // At least 35 points on US30
+        minSafetyDist = Math.max(minSafetyDist, 14.0); // 14-22 points on US30
     } else if (upperSym.includes('NAS') || upperSym.includes('US100') || upperSym.includes('NDX')) {
-        minSafetyDist = Math.max(minSafetyDist, 20.0); // At least 20 points on NAS100
+        minSafetyDist = Math.max(minSafetyDist, 9.0); // 9-15 points on NAS100
     } else if (upperSym.includes('SPX') || upperSym.includes('US500')) {
-        minSafetyDist = Math.max(minSafetyDist, 6.0);
+        minSafetyDist = Math.max(minSafetyDist, 2.2); // 2.2-3.5 points on SP500
+    } else if (upperSym.includes('GER40') || upperSym.includes('DAX')) {
+        minSafetyDist = Math.max(minSafetyDist, 9.0);
+    } else if (upperSym.includes('UK100') || upperSym.includes('FTSE')) {
+        minSafetyDist = Math.max(minSafetyDist, 4.5);
     } else if (upperSym.includes('BOOM') || upperSym.includes('CRASH') || upperSym.includes('VOLATILITY') || upperSym.includes('V100') || upperSym.includes('V75')) {
-        minSafetyDist = Math.max(minSafetyDist, currentPrice * 0.003);
+        minSafetyDist = Math.max(1.0, Math.max(minSafetyDist, currentPrice * 0.0012));
     } else {
-        // Standard Forex pairs like EURUSD, AUDUSD, GBPUSD: minimum 8 to 12 pips (0.0008 - 0.0012)
-        minSafetyDist = Math.max(minSafetyDist, 0.0008);
+        // Standard Forex pairs like EURUSD, AUDUSD, GBPUSD: 4 to 7 pips (0.0004 - 0.0007)
+        minSafetyDist = Math.max(minSafetyDist, 0.00045);
     }
 
-    const effectiveAtr = Math.max(atr || 0, minSafetyDist * 0.8);
-    const calibratedAtrMultiplier = 1.8; // Calibrated breathing room for lower timeframes
+    const effectiveAtr = Math.max(atr || 0, minSafetyDist * 0.7);
+    const calibratedAtrMultiplier = 0.95; // Precise 5m/15m local structural swing multiplier
     const standardMinDist = Math.max(minSafetyDist, effectiveAtr * calibratedAtrMultiplier);
 
     // Level 2 Liquidity Shielded Stop Loss Protection
@@ -2261,7 +2768,7 @@ export function analyzeSMC(
         if (explicitSignal === 'BUY') {
             const supp = walls.find((w: any) => w.type === 'SUPPORT' && w.price < currentPrice);
             if (supp) {
-                const wallSL = supp.price - effectiveAtr * 0.5;
+                const wallSL = supp.price - effectiveAtr * 0.3;
                 // Ensure wall SL has adequate calibrated distance from entry
                 mathematicalSL = Math.min(currentPrice - standardMinDist, wallSL);
                 l2ShieldNote = `Shielded behind Level 2 Orderbook Support Wall @ ${formatAssetPrice(supp.price, assetSymbol)}`;
@@ -2269,7 +2776,7 @@ export function analyzeSMC(
         } else if (explicitSignal === 'SELL') {
             const res = walls.find((w: any) => w.type === 'RESISTANCE' && w.price > currentPrice);
             if (res) {
-                const wallSL = res.price + effectiveAtr * 0.5;
+                const wallSL = res.price + effectiveAtr * 0.3;
                 // Ensure wall SL has adequate calibrated distance from entry
                 mathematicalSL = Math.max(currentPrice + standardMinDist, wallSL);
                 l2ShieldNote = `Shielded behind Level 2 Orderbook Resistance Wall @ ${formatAssetPrice(res.price, assetSymbol)}`;
@@ -2280,7 +2787,7 @@ export function analyzeSMC(
             const sellStops = stopClusters.filter(s => s.type === 'SELL_STOP_LIQUIDITY' && s.price < currentPrice);
             if (sellStops.length > 0) {
                 const lowestStop = Math.min(...sellStops.map(s => s.price));
-                const clusterSL = lowestStop - effectiveAtr * 0.5;
+                const clusterSL = lowestStop - effectiveAtr * 0.3;
                 mathematicalSL = Math.min(currentPrice - standardMinDist, clusterSL);
                 l2ShieldNote = `Shielded behind Institutional Sell Stop Liquidity Pool @ ${formatAssetPrice(lowestStop, assetSymbol)}`;
             }
@@ -2288,7 +2795,7 @@ export function analyzeSMC(
             const buyStops = stopClusters.filter(s => s.type === 'BUY_STOP_LIQUIDITY' && s.price > currentPrice);
             if (buyStops.length > 0) {
                 const highestStop = Math.max(...buyStops.map(s => s.price));
-                const clusterSL = highestStop + effectiveAtr * 0.5;
+                const clusterSL = highestStop + effectiveAtr * 0.3;
                 mathematicalSL = Math.max(currentPrice + standardMinDist, clusterSL);
                 l2ShieldNote = `Shielded behind Institutional Buy Stop Liquidity Pool @ ${formatAssetPrice(highestStop, assetSymbol)}`;
             }
@@ -2300,7 +2807,7 @@ export function analyzeSMC(
     const fallbackSL = isBuy ? currentPrice - standardMinDist : currentPrice + standardMinDist;
     
     if (mathematicalSL > 0) {
-        // Enforce that mathematicalSL is not too tight
+        // Enforce that mathematicalSL is calibrated properly
         const currentDist = Math.abs(currentPrice - mathematicalSL);
         if (currentDist < standardMinDist || (isBuy && mathematicalSL >= currentPrice) || (!isBuy && mathematicalSL <= currentPrice)) {
             mathematicalSL = fallbackSL;
@@ -2310,7 +2817,7 @@ export function analyzeSMC(
         mathematicalSL = roundAssetPrice(fallbackSL, assetSymbol);
     }
 
-    // Calculate precision Scalp & Market Execution Targets (enforcing ALWAYS 1:2.0 minimum Risk-to-Reward ratio on lower timeframe)
+    // Calculate precision Scalp & Market Execution Targets (Tight 1:1.1 to 1:2.5 for 5m/15m range)
     const finalSL = mathematicalSL;
     const slDist = Math.abs(currentPrice - finalSL);
     const scalpRiskPips = Math.max(slDist, standardMinDist);
@@ -2318,31 +2825,53 @@ export function analyzeSMC(
     const scalpTargets = {
         entry: roundAssetPrice(currentPrice, assetSymbol),
         marketExecutionRange: {
-            minPrice: roundAssetPrice(isBuy ? currentPrice - effectiveAtr * 0.1 : currentPrice, assetSymbol),
-            maxPrice: roundAssetPrice(isBuy ? currentPrice : currentPrice + effectiveAtr * 0.1, assetSymbol),
+            minPrice: roundAssetPrice(isBuy ? currentPrice - effectiveAtr * 0.08 : currentPrice, assetSymbol),
+            maxPrice: roundAssetPrice(isBuy ? currentPrice : currentPrice + effectiveAtr * 0.08, assetSymbol),
             executionMode: 'IMMEDIATE_MARKET_EXECUTION',
-            maxAllowedSlippage: (effectiveAtr * 0.15).toFixed(getAssetPrecision(assetSymbol))
+            maxAllowedSlippage: (effectiveAtr * 0.10).toFixed(getAssetPrecision(assetSymbol))
         },
         stopLoss: finalSL,
         l2ShieldNote,
-        tp1: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 2.0 : currentPrice - scalpRiskPips * 2.0, assetSymbol),
-        tp2: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 3.0 : currentPrice - scalpRiskPips * 3.0, assetSymbol),
-        tp3: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 4.5 : currentPrice - scalpRiskPips * 4.5, assetSymbol),
-        riskRewardRatio: "1:2.0",
-        minScalpRR: "1:2.0 - 1:3.5 (Always 1:2.0 minimum on lower timeframe)",
+        tp1: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 1.1 : currentPrice - scalpRiskPips * 1.1, assetSymbol),
+        tp2: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 1.8 : currentPrice - scalpRiskPips * 1.8, assetSymbol),
+        tp3: roundAssetPrice(isBuy ? currentPrice + scalpRiskPips * 2.5 : currentPrice - scalpRiskPips * 2.5, assetSymbol),
+        riskRewardRatio: "1:1.8",
+        minScalpRR: "1:1.1 - 1:2.5 (High hit-rate 5m/15m scalp range)",
         pipsAtRisk: scalpRiskPips,
-        targetProfitPips: scalpRiskPips * 2.0
+        targetProfitPips: scalpRiskPips * 1.8
     };
 
     const sessionAnchors = calculateSessionOpeningAnchors(candles, currentPrice);
+
+    if (ema200Filter && weightedScore?.breakdown) {
+        weightedScore.breakdown.push(`100/200 EMA Trend Confluence: ${ema200Filter.alignmentLabel} (${ema200Filter.allowedDirection})`);
+    }
 
     return {
         trend,
         regime,
         ema20,
         ema50,
+        ema100,
         ema200,
+        emaStackBias: ema200Filter?.emaStackBias ?? foundation.ema200.emaStackBias,
+        trendScore: ema200Filter?.trendScore ?? 0,
+        barsAnalyzed: ema200Filter?.barsAnalyzed ?? candles.length,
+        adx: ema200Filter?.adx ?? 0,
+        supertrendBias: ema200Filter?.supertrendBias ?? (trend === 'BULLISH' ? 'BULLISH' : 'BEARISH'),
+        ema200IsExact: foundation.ema200.isTrue200EMA,
+        ema200Filter,
+        trend200Ema: trend,
         rsi,
+        rsiState: foundation.momentum.rsiState,
+        atrPct: foundation.momentum.atrPct,
+        volatilityRegime: foundation.momentum.volatilityRegime,
+        marketStructure: foundation.structure,
+        volumeAvailable: foundation.volume.available,
+        volumeSource: foundation.volume.source,
+        volumeSummary: foundation.volume.reason,
+        rvol: foundation.volume.rvol,
+        volumeTrend: foundation.volume.volumeTrend,
         lastSwingHigh,
         lastSwingLow,
         bos,

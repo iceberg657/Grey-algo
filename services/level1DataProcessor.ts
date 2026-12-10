@@ -7,10 +7,15 @@
  */
 
 import { extractAssetsFromText } from './chatMarketEngine';
+import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
+import { fetchBiQuoteQuote } from './biquoteService';
+import { biquoteSignalR } from './biquoteSignalRManager';
 
 export interface Level1Tick {
     symbol: string;
     displaySymbol: string;
+    provider?: 'BiQuote' | 'Deriv' | 'Yahoo' | 'cTrader';
+    timestampIso?: string;
     bid: number;
     ask: number;
     lastPrice: number;
@@ -104,6 +109,8 @@ export function processRawL1Tick(
     raw: {
         symbol: string;
         displaySymbol?: string;
+        provider?: 'BiQuote' | 'Deriv' | 'Yahoo' | 'cTrader';
+        timestampIso?: string;
         bid?: number;
         ask?: number;
         price?: number;
@@ -190,6 +197,8 @@ export function processRawL1Tick(
     return {
         symbol,
         displaySymbol,
+        provider: raw.provider,
+        timestampIso: raw.timestampIso || new Date(epoch * 1000).toISOString(),
         bid: Number(bid.toFixed(5)),
         ask: Number(ask.toFixed(5)),
         lastPrice: Number(price.toFixed(5)),
@@ -213,19 +222,52 @@ export function processRawL1Tick(
 }
 
 /**
- * Fetches real-time L1 tick data for a single symbol from the backend Deriv / market service
+ * Fetches real-time L1 tick data for a single symbol.
+ * Uses BiQuote (SignalR cache / REST) first for supported symbols, then falls back to Deriv / Yahoo.
  */
 export async function fetchLevel1Tick(symbol: string, displaySymbol?: string): Promise<Level1Tick | null> {
     const disp = displaySymbol || symbol;
+
+    // 1. Primary on Chat L1: BiQuote (if supported instrument)
+    const bqMapping = resolveBiQuoteInstrument(disp) || resolveBiQuoteInstrument(symbol);
+    if (bqMapping?.supportsBiQuote && bqMapping.biquoteSymbol) {
+        try {
+            const cachedSig = biquoteSignalR.getLatestQuote(bqMapping.biquoteSymbol);
+            const useCached =
+                cachedSig &&
+                (Date.now() - cachedSig.timestampUtcMs < 15000 || cachedSig.marketState === 'closed');
+            const bqQuote = useCached ? cachedSig : await fetchBiQuoteQuote(bqMapping.biquoteSymbol, true);
+
+            if (bqQuote && bqQuote.mid > 0) {
+                return processRawL1Tick({
+                    symbol: bqQuote.providerSymbol,
+                    displaySymbol: disp,
+                    provider: 'BiQuote',
+                    timestampIso: bqQuote.timestampIso,
+                    bid: bqQuote.bid,
+                    ask: bqQuote.ask,
+                    price: bqQuote.mid,
+                    high: bqQuote.high,
+                    low: bqQuote.low,
+                    epoch: Math.floor(bqQuote.timestampUtcMs / 1000),
+                });
+            }
+        } catch (bqErr) {
+            console.warn(`[level1DataProcessor] BiQuote fetch error for ${disp}, failing over to Deriv:`, bqErr);
+        }
+    }
+
+    // 2. Fallback (or Deriv Synthetics primary): Deriv API
     try {
         const url = `/api/derivData?symbol=${encodeURIComponent(symbol)}`;
         const res = await fetch(url, { cache: 'no-store' });
         if (res.ok) {
             const data = await res.json();
-            if (data && typeof data.price === 'number' && !isNaN(data.price)) {
+            if (data && !data.isAlgorithmicFallback && typeof data.price === 'number' && !isNaN(data.price)) {
                 return processRawL1Tick({
                     symbol: data.symbol || symbol,
                     displaySymbol: disp,
+                    provider: 'Deriv',
                     bid: data.bid,
                     ask: data.ask,
                     price: data.price,
@@ -234,7 +276,7 @@ export async function fetchLevel1Tick(symbol: string, displaySymbol?: string): P
             }
         }
     } catch (err) {
-        console.warn(`[level1DataProcessor] Backend fetch error for ${symbol}, attempting client direct quote:`, err);
+        console.warn(`[level1DataProcessor] Backend Deriv fetch error for ${symbol}, attempting client direct quote:`, err);
     }
 
     // Direct client-side quote fallback via Yahoo Finance
@@ -314,8 +356,11 @@ export function formatLevel1DataForGeminiLive(ticks: Level1Tick[]): string {
         const imbDesc = t.microImbalance > 0.3 ? 'Bid Aggression / Inflow' : t.microImbalance < -0.3 ? 'Ask Aggression / Outflow' : 'Balanced Flow';
         const chgSign = t.percentChange >= 0 ? '+' : '';
 
+        const providerTag = t.provider || 'L1 Feed';
+        const utcStr = t.timestampIso || new Date(t.tickTime).toISOString();
+
         lines.push(`
-**${t.displaySymbol.toUpperCase()}** [Feed: Real-Time BBO Tick Stream]
+**${t.displaySymbol.toUpperCase()}** [Provider: ${providerTag} | Timestamp UTC: ${utcStr}]
 - **Last Price**: ${t.lastPrice} ${dirSymbol} | **Net 24h**: ${chgSign}${t.percentChange}% (${chgSign}${t.netChange})
 - **Top of Book**: Bid: ${t.bid} | Ask: ${t.ask} | **Spread**: ${t.spreadPips} pips (${t.spreadBps} bps) [Liquidity: ${t.liquidityState}]
 - **Order Flow Microstructure**:

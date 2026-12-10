@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ChevronLeft, Compass, Calculator, BookOpen, Clock, Globe, RefreshCcw, Download, Newspaper, Calendar, TrendingUp } from 'lucide-react';
+import { ChevronLeft, Compass, Calculator, BookOpen, Clock, Globe, RefreshCcw, Download, Newspaper, Calendar, TrendingUp, Activity } from 'lucide-react';
 import { RiskCalculator } from './RiskCalculator';
 import { CheatSheet } from './CheatSheet';
 import { generateTradingBlueprint } from '../services/geminiService';
@@ -8,9 +8,10 @@ import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import ReactMarkdown from 'react-markdown';
 import { Loader } from './Loader';
-import { AutoBacktestPanel } from './AutoBacktestPanel';
-import { History } from 'lucide-react';
 import { TrendScannerPanel } from './TrendScannerPanel';
+import { BlueprintTechnicalTab } from './BlueprintTechnicalTab';
+import { extractAndRepairJson } from '../utils/jsonSanitizer';
+import { PacificTimeClock } from './PacificTimeClock';
 
 interface TradingBlueprintPageProps {
     onBack: () => void;
@@ -75,7 +76,7 @@ const AVAILABLE_ASSETS = [
 ];
 
 export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBack }) => {
-    const [activeTab, setActiveTab] = useState<'schedule' | 'backtest' | 'trend_scanner'>('schedule');
+    const [activeTab, setActiveTab] = useState<'schedule' | 'trend_scanner' | 'technical'>('schedule');
     const [showRiskCalc, setShowRiskCalc] = useState(false);
     const [showCheatSheet, setShowCheatSheet] = useState(false);
     
@@ -154,20 +155,9 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
     const parsedBlueprint = useMemo<BlueprintData | null>(() => {
         if (!blueprintStr) return null;
         try {
-            // Extract json array or object specifically
-            let rawStr = blueprintStr;
-            const jsonMatch = rawStr.match(/```json\s*(\{[\s\S]*\})\s*```/);
-            if (jsonMatch) {
-                rawStr = jsonMatch[1];
-            } else {
-                const parseMatch = rawStr.match(/(\{[\s\S]*\})/);
-                if (parseMatch) {
-                    rawStr = parseMatch[1];
-                }
-            }
-            const parsed = JSON.parse(rawStr);
+            const parsed = extractAndRepairJson<BlueprintData>(blueprintStr);
             if (parsed && Array.isArray(parsed.schedule)) {
-                return parsed as BlueprintData;
+                return parsed;
             }
             return null;
         } catch (e) {
@@ -257,47 +247,51 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
     };
 
     return (
-        <div className="min-h-screen bg-slate-50/10 dark:bg-slate-950/10 text-slate-800 dark:text-slate-200 p-6 flex flex-col relative backdrop-blur-3xl">
-            <header className="flex flex-col md:flex-row md:items-center justify-between mb-8 gap-5">
-                <div className="flex items-center gap-4">
+        <div className="min-h-screen w-full bg-slate-50/10 dark:bg-slate-950/10 text-slate-800 dark:text-slate-200 p-2.5 sm:p-6 lg:px-8 pb-24 md:pb-12 flex flex-col relative backdrop-blur-3xl">
+            <div className="w-full max-w-7xl mx-auto flex-grow flex flex-col">
+            <header className="flex flex-col md:flex-row md:items-center justify-between mb-4 sm:mb-8 gap-3 sm:gap-5 relative z-50">
+                <div className="flex items-center gap-2.5 sm:gap-4">
                     <motion.button 
                         whileHover={{ scale: 1.05 }}
                         whileTap={{ scale: 0.95 }}
                         onClick={onBack} 
-                        className="p-3 bg-white/40 dark:bg-slate-900/40 border border-slate-200/50 dark:border-slate-800/60 rounded-2xl hover:bg-white/60 dark:hover:bg-slate-800/60 transition-colors backdrop-blur-xl shadow-lg flex items-center justify-center text-slate-800 dark:text-slate-200"
+                        className="p-2 sm:p-3 bg-white/40 dark:bg-slate-900/40 border border-slate-200/50 dark:border-slate-800/60 rounded-xl sm:rounded-2xl hover:bg-white/60 dark:hover:bg-slate-800/60 transition-colors backdrop-blur-xl shadow-lg flex items-center justify-center text-slate-800 dark:text-slate-200 cursor-pointer"
                     >
-                        <ChevronLeft size={20} />
+                        <ChevronLeft size={18} />
                     </motion.button>
                     <div>
-                        <div className="flex items-center gap-2">
+                        <div className="hidden sm:flex items-center gap-2">
                             <span className="px-2 py-0.5 text-[9px] font-black tracking-widest text-blue-500 bg-blue-500/10 border border-blue-500/20 rounded-md uppercase">SYSTEM PORTAL</span>
                         </div>
-                        <h1 className="text-xl sm:text-2xl font-black uppercase tracking-tight flex items-center gap-2.5 text-slate-900 dark:text-white mt-1">
-                            <Compass className="text-blue-500 flex-shrink-0 animate-spin-slow" size={24} /> Trading Blueprint
+                        <h1 className="text-lg sm:text-2xl font-black uppercase tracking-tight flex items-center gap-2 text-slate-900 dark:text-white">
+                            <Compass className="text-blue-500 flex-shrink-0 animate-spin-slow" size={20} /> Trading Blueprint
                         </h1>
-                        <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium tracking-wide">YOUR EVERYDAY STRUCTURAL TRADING TIMETABLE</p>
+                        <p className="text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium tracking-wide hidden sm:block">YOUR EVERYDAY STRUCTURAL TRADING TIMETABLE</p>
                     </div>
                 </div>
                 
-                <div className="grid grid-cols-2 gap-3 w-full md:w-auto">
-                    <motion.button 
-                        whileHover={{ y: -1, scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => setShowRiskCalc(true)} 
-                        className="flex items-center justify-center gap-2 px-4 py-3 bg-indigo-500/10 hover:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 rounded-2xl transition-all border border-indigo-500/20 dark:border-indigo-500/30 text-xs font-black uppercase tracking-wider shadow-[0_8px_20px_-6px_rgba(99,102,241,0.15)] cursor-pointer"
-                    >
-                        <Calculator size={16} className="text-indigo-500" />
-                        <span>Risk Calc</span>
-                    </motion.button>
-                    <motion.button 
-                        whileHover={{ y: -1, scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => setShowCheatSheet(true)} 
-                        className="flex items-center justify-center gap-2 px-4 py-3 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 rounded-2xl transition-all border border-emerald-500/20 dark:border-emerald-500/30 text-xs font-black uppercase tracking-wider shadow-[0_8px_20px_-6px_rgba(16,185,129,0.15)] cursor-pointer"
-                    >
-                        <BookOpen size={16} className="text-emerald-500" />
-                        <span>Academy</span>
-                    </motion.button>
+                <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full md:w-auto justify-between md:justify-end">
+                    <PacificTimeClock />
+                    <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                        <motion.button 
+                            whileHover={{ y: -1, scale: 1.02 }}
+                            whileTap={{ scale: 0.98 }}
+                            onClick={() => setShowRiskCalc(true)} 
+                            className="flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-3 bg-indigo-500/10 hover:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 rounded-xl sm:rounded-2xl transition-all border border-indigo-500/20 dark:border-indigo-500/30 text-[11px] sm:text-xs font-black uppercase tracking-wider shadow-[0_8px_20px_-6px_rgba(99,102,241,0.15)] cursor-pointer"
+                        >
+                            <Calculator size={15} className="text-indigo-500" />
+                            <span>Risk Calc</span>
+                        </motion.button>
+                        <motion.button 
+                            whileHover={{ y: -1, scale: 1.02 }}
+                            whileTap={{ scale: 0.98 }}
+                            onClick={() => setShowCheatSheet(true)} 
+                            className="flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-3 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 rounded-xl sm:rounded-2xl transition-all border border-emerald-500/20 dark:border-emerald-500/30 text-[11px] sm:text-xs font-black uppercase tracking-wider shadow-[0_8px_20px_-6px_rgba(16,185,129,0.15)] cursor-pointer"
+                        >
+                            <BookOpen size={15} className="text-emerald-500" />
+                            <span>Academy</span>
+                        </motion.button>
+                    </div>
                 </div>
             </header>
 
@@ -305,8 +299,8 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
             <div className="relative p-1.5 bg-slate-200/50 dark:bg-slate-950/40 border border-slate-300/30 dark:border-slate-850/60 rounded-3xl mb-12 flex gap-1 overflow-x-auto scrollbar-none shadow-inner backdrop-blur-xl">
                 {[
                     { id: 'schedule', label: 'Trading Schedule', icon: Compass, color: 'text-blue-500' },
-                    { id: 'backtest', label: 'Mechanical Backtester', icon: History, color: 'text-indigo-500' },
-                    { id: 'trend_scanner', label: 'Trend Scanner', icon: TrendingUp, color: 'text-emerald-500' }].map(tab => {
+                    { id: 'trend_scanner', label: 'Trend Scanner', icon: TrendingUp, color: 'text-emerald-500' },
+                    { id: 'technical', label: 'Technical', icon: Activity, color: 'text-indigo-500' }].map(tab => {
                     const isActive = activeTab === tab.id;
                     const Icon = tab.icon;
                     return (
@@ -573,13 +567,13 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
                     </div>
                 </div>
             </div>
-            ) : activeTab === 'backtest' ? (
+            ) : activeTab === 'trend_scanner' ? (
                 <div className="w-full">
-                    <AutoBacktestPanel userId={auth.currentUser?.uid} />
+                    <TrendScannerPanel />
                 </div>
             ) : (
                 <div className="w-full">
-                    <TrendScannerPanel />
+                    <BlueprintTechnicalTab availableAssets={AVAILABLE_ASSETS} />
                 </div>
             )}
 
@@ -605,6 +599,7 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
                     </motion.div>
                 )}
             </AnimatePresence>
+            </div>
         </div>
     );
 };

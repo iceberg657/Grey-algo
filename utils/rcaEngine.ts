@@ -1,6 +1,6 @@
 
 import { detectFVG, detectOrderBlock } from './sharedEngine';
-import { calculateEMA, calculateRSI } from './analyticsEngine';
+import { computeFullTechnicalFoundation } from './analyticsFoundation';
 import { calculateMarkovRegime, MarkovRegimeResult } from './markovEngine';
 import { calculateQuantMathematics, QuantMathematics } from './quantEngine';
 
@@ -34,7 +34,15 @@ export interface RCAMetrics {
     ema50: number;
     ema200: number;
     rsi: number;
+    atr14: number;
+    atrPct: number;
     bos: boolean;
+    choch: boolean;
+    lastSwingHigh: number | null;
+    lastSwingLow: number | null;
+    liquiditySweep: string;
+    volumeAvailable: boolean;
+    volumeSummary: string;
     fvg: any;
     ob: any;
     fibonacciOTE: FibonacciLevels;
@@ -52,23 +60,27 @@ export function analyzeRCA(candles: any[]): RCAMetrics | null {
     const closes = candles.map(c => c.close);
     const highs = candles.map(c => c.high);
     const lows = candles.map(c => c.low);
-
-    // Standard indicator computations
-    const ema50 = calculateEMA(closes, 50)[calculateEMA(closes, 50).length - 1];
-    const ema200 = calculateEMA(closes, 200)[calculateEMA(closes, 200).length - 1];
-    const rsi = calculateRSI(closes)[calculateRSI(closes).length - 1];
     const currentPrice = closes[closes.length - 1];
 
-    const trend = ema50 > ema200 && currentPrice > ema50 ? 'BULLISH' :
-                  ema50 < ema200 && currentPrice < ema50 ? 'BEARISH' : 'RANGING';
+    const foundation = computeFullTechnicalFoundation(candles);
+    const ema50 = foundation.ema200.ema50 ?? currentPrice;
+    const ema200 = foundation.ema200.ema200 ?? currentPrice;
+    const rsi = foundation.momentum.rsi14;
+    const atr14 = foundation.momentum.atr14;
+    const atrPct = foundation.momentum.atrPct;
+
+    const trend = foundation.ema200.trendBias;
 
     const prevHigh = Math.max(...highs.slice(-12, -1));
     const prevLow = Math.min(...lows.slice(-12, -1));
     
-    let bos = false;
-    if (trend === 'BULLISH') bos = currentPrice > prevHigh;
-    else if (trend === 'BEARISH') bos = currentPrice < prevLow;
+    let bos = foundation.structure.bos.detected;
+    if (!bos) {
+        if (trend === 'BULLISH') bos = currentPrice > prevHigh;
+        else if (trend === 'BEARISH') bos = currentPrice < prevLow;
+    }
 
+    const choch = foundation.structure.choch.detected;
     const fvg = detectFVG(candles);
     const ob = detectOrderBlock(candles, trend, currentPrice);
 
@@ -232,7 +244,15 @@ export function analyzeRCA(candles: any[]): RCAMetrics | null {
         ema50,
         ema200,
         rsi,
+        atr14,
+        atrPct,
         bos,
+        choch,
+        lastSwingHigh: foundation.structure.lastSwingHigh,
+        lastSwingLow: foundation.structure.lastSwingLow,
+        liquiditySweep: foundation.structure.liquiditySweep.label,
+        volumeAvailable: foundation.volume.available,
+        volumeSummary: foundation.volume.reason,
         fvg,
         ob,
         fibonacciOTE,
@@ -241,7 +261,7 @@ export function analyzeRCA(candles: any[]): RCAMetrics | null {
         confluenceConfidence: Math.min(100, score),
         markovRegime,
         quantMath,
-        message: "RCA Advanced Confluence & Target Analysis Complete (with Markov Hedge Fund Logic)"
+        message: `RCA Analysis (200 EMA: ${trend} | RSI: ${rsi.toFixed(1)} | ATR: ${atr14.toFixed(5)} | Volume: ${foundation.volume.available ? 'Active' : 'Unavailable'})`
     };
 }
 

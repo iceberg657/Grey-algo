@@ -1,6 +1,4 @@
 
-import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
-import { executeLaneCall, getBetaPool, LEARNING_MODELS, runWithModelFallback, initializeApiKey } from './retryUtils.js';
 import { db, auth } from '../firebase';
 import { collectionGroup, getDocs, query, orderBy, limit, addDoc, collection, where } from 'firebase/firestore';
 import { Trade } from '../types';
@@ -131,14 +129,18 @@ const saveStrategy = (strategy: string) => {
 };
 
 export const performAutoLearning = async (): Promise<string | null> => {
-    if (!canLearnMoreToday()) return null;
+    const user = auth.currentUser;
+    if (!user || !canLearnMoreToday()) return null;
+
+    const isSuperAdmin = user.email?.toLowerCase() === 'ma8138498@gmail.com';
 
     try {
-        // 1. Fetch anonymized trade data from ALL users (Global Learning)
-        const tradesRef = collectionGroup(db, 'trades');
-        const q = query(tradesRef, orderBy('timestamp', 'desc'), limit(50));
-        const snapshot = await getDocs(q);
-        
+        // Admin reads cross-user trades; standard users inspect only their own trade log to comply with Firestore rules
+        const tradesQuery = isSuperAdmin
+            ? query(collectionGroup(db, 'trades'), orderBy('timestamp', 'desc'), limit(50))
+            : query(collection(db, 'users', user.uid, 'trades'), orderBy('timestamp', 'desc'), limit(50));
+        const snapshot = await getDocs(tradesQuery);
+
         const trades = snapshot.docs.map(doc => {
             const data = doc.data();
             return {
@@ -147,62 +149,74 @@ export const performAutoLearning = async (): Promise<string | null> => {
                 outcome: data.outcome,
                 confidence: data.signalData?.confidence,
                 timeframe: data.signalData?.timeframe,
-                reasoning: data.signalData?.reasoning?.slice(0, 2) // Keep it concise
+                reasoning: data.signalData?.reasoning?.slice(0, 2)
             };
         });
 
-        await initializeApiKey();
+        let prompt = `${GREYALPHA_IDENTITY}
+        
+        Discover a new actionable SMC/ICT trading rule or insight based on recent market behavior. Output strictly the rule in one concise sentence.`;
 
-        return await executeLaneCall<string>(async (apiKey) => {
-            const ai = new GoogleGenAI({ apiKey });
+        if (trades.length > 10) {
+            prompt = `${GREYALPHA_IDENTITY}
             
-            let prompt = `${GREYALPHA_IDENTITY}
-            
-            Discover a new actionable SMC/ICT trading rule or insight based on recent market behavior. Output strictly the rule in one concise sentence.`;
-            
-            if (trades.length > 10) {
-                prompt = `${GREYALPHA_IDENTITY}
-                
-                Analyze these ${trades.length} recent trades from multiple users: ${JSON.stringify(trades)}. 
-                Identify patterns in 'Win' vs 'Loss' trades. 
-                What specific market conditions or signal parameters lead to higher probability? 
-                What should we filter out? 
-                Provide ONE new concise, actionable trading rule to increase probability and filter out bad trades. 
-                Output strictly the rule in one sentence.`;
-            }
+            Analyze these ${trades.length} recent trades: ${JSON.stringify(trades)}. 
+            Identify patterns in 'Win' vs 'Loss' trades. 
+            What specific market conditions or signal parameters lead to higher probability? 
+            What should we filter out? 
+            Provide ONE new concise, actionable trading rule to increase probability and filter out bad trades. 
+            Output strictly the rule in one sentence.`;
+        }
 
-            const response = await runWithModelFallback<GenerateContentResponse>(LEARNING_MODELS, (modelId) => 
-                ai.models.generateContent({
-                    model: modelId,
-                    contents: prompt,
-                    config: { tools: [{ googleSearch: {} }], temperature: 0.7 },
-                })
-            );
-            
-            const strategy = response.text?.trim() || null;
-            if (strategy) {
-                saveStrategy(strategy);
-                
-                // Save to global strategies if it was a data-driven insight
-                if (trades.length > 10) {
-                    try {
-                        const globalStrategy = sanitizeForFirestore({
-                            rule: strategy,
-                            timestamp: Date.now(),
-                            sourceCount: trades.length,
-                            confidence: 85
-                        });
-                        await addDoc(collection(db, 'global_strategies'), globalStrategy);
-                    } catch (e) {
-                        console.error("Failed to save global strategy:", e);
-                    }
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
+        let data: any = null;
+        try {
+            const res = await fetch('/api/gemini/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: 'gemini-3.1-flash-lite',
+                    contents: [{ parts: [{ text: prompt }] }],
+                    config: {
+                        temperature: 0.7,
+                        maxOutputTokens: 1024,
+                        thinkingConfig: { thinkingLevel: 'MINIMAL' }
+                    },
+                    timeoutMs: 30000
+                }),
+                signal: controller.signal
+            });
+            if (!res.ok) return null;
+            data = await res.json();
+        } finally {
+            clearTimeout(timeoutId);
+        }
+
+        const { extractNonThoughtText } = await import('../utils/jsonSanitizer.js');
+        const strategy = extractNonThoughtText(data).trim() || null;
+
+        if (strategy) {
+            saveStrategy(strategy);
+
+            if (isSuperAdmin && trades.length > 10) {
+                try {
+                    const globalStrategy = sanitizeForFirestore({
+                        rule: strategy,
+                        timestamp: Date.now(),
+                        sourceCount: trades.length,
+                        confidence: 85
+                    });
+                    await addDoc(collection(db, 'global_strategies'), globalStrategy);
+                } catch (e) {
+                    console.warn("Notice saving global strategy:", e);
                 }
             }
-            return strategy;
-        }, getBetaPool);
-    } catch (e) { 
-        console.error("Global Learning Error:", e);
-        return null; 
+        }
+        return strategy;
+    } catch (e) {
+        console.warn("Learning cycle notice:", e);
+        return null;
     }
 };
 
@@ -226,11 +240,7 @@ export const generateLessonFromTradeLog = async (tradeId?: string) => {
            return null;
         }
 
-        await initializeApiKey();
-        return await executeLaneCall<any>(async (apiKey) => {
-            const ai = new GoogleGenAI({ apiKey });
-            
-            const metaPrompt = `
+        const metaPrompt = `
 You are an expert Meta-Cognitive Analyzer. Your job is to review the execution trajectory of a trading agent and extract architectural improvements, structural rules, or behavioral corrections to aggressively prevent losing streaks and shift towards absolute profitability.
 
 ### RECENT EXECUTION LOG:
@@ -254,36 +264,50 @@ ${JSON.stringify(trades, null, 2)}
   ]
 }`;
 
-            const response = await runWithModelFallback<GenerateContentResponse>(LEARNING_MODELS, (modelId) => 
-                ai.models.generateContent({
-                    model: modelId,
-                    contents: metaPrompt,
-                    config: { 
-                        responseMimeType: "application/json",
-                        temperature: 0.2
-                    }
-                })
-            );
-            
-            try {
-                const analysis = JSON.parse(response.text?.trim() || '{}');
-                if (analysis.newSkills && Array.isArray(analysis.newSkills)) {
-                    for (const skill of analysis.newSkills) {
-                        const globalSkill = sanitizeForFirestore({
-                            ...skill,
-                            timestamp: Date.now(),
-                            userId: user.uid,
-                            version: 1,
-                        });
-                        await addDoc(collection(db, 'learned_rules'), globalSkill);
-                    }
-                    return analysis.newSkills;
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
+
+        const res = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'gemini-3.1-flash-lite',
+                timeoutMs: 30000,
+                contents: [{ parts: [{ text: metaPrompt }] }],
+                config: {
+                    responseMimeType: 'application/json'
                 }
-            } catch (err) {
-                console.error("Failed to parse meta-analysis JSON:", err);
+            }),
+            signal: controller.signal
+        }).finally(() => clearTimeout(timeoutId));
+
+        if (!res.ok) return null;
+        const resData = await res.json();
+        const { extractAndRepairJson, extractNonThoughtText } = await import('../utils/jsonSanitizer.js');
+        const rawText = extractNonThoughtText(resData);
+
+        try {
+            const analysis = rawText ? extractAndRepairJson(rawText) : {};
+            if (analysis.newSkills && Array.isArray(analysis.newSkills)) {
+                for (const skill of analysis.newSkills) {
+                    const ruleText = `${skill.ruleName || 'Optimization'}: ${skill.condition || ''} -> ${skill.procedure || ''}`.slice(0, 950);
+                    const globalSkill = sanitizeForFirestore({
+                        ...skill,
+                        rule: ruleText,
+                        sourceCount: trades.length,
+                        confidence: 85,
+                        timestamp: Date.now(),
+                        userId: user.uid,
+                        version: 1,
+                    });
+                    await addDoc(collection(db, 'learned_rules'), globalSkill);
+                }
+                return analysis.newSkills;
             }
-            return null;
-        }, getBetaPool);
+        } catch (err) {
+            console.error("Failed to parse meta-analysis JSON:", err);
+        }
+        return null;
 
     } catch (e) {
         console.error("Failed to generate lesson from trade log:", e);

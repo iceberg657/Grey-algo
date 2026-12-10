@@ -31,9 +31,11 @@ import {
   flushLevel1Stream, 
   flushLevel2Stream, 
   flushMasterStream, 
+  pingLevel2StreamWithRetries,
   normalizeStreamAsset 
 } from '../services/sniperDataStreamService';
 import { modelHealthService, ModelHealthReport } from '../services/modelHealthService';
+import { findSniperModelConfig } from '../services/retryUtils';
 
 interface SniperDataStreamHUDProps {
   currentAsset: string;
@@ -56,7 +58,7 @@ const WATCHLIST_ASSETS = [
 
 export const SniperDataStreamHUD: React.FC<SniperDataStreamHUDProps> = ({
   currentAsset,
-  activeModel = 'gemini-3.5-flash',
+  activeModel = 'gemini-4-hydrogen',
   onFlushComplete,
   className = '',
   isAdvancedGranted = true
@@ -176,20 +178,35 @@ export const SniperDataStreamHUD: React.FC<SniperDataStreamHUDProps> = ({
     }
   };
 
-  // Flush Level 2 (Depth-of-Market + Absorptions)
+  // Flush Level 2 (Depth-of-Market + Absorptions with Hold-Up Ping Protocol)
   const handleFlushL2 = async () => {
+    if (!isAdvancedGranted) {
+      setStatusMessage('Level 2 stream is restricted: Contact administrator for cTrader L2 access.');
+      return;
+    }
     if (isFlushingL2 || isFlushingMaster) return;
     setIsFlushingL2(true);
-    setStatusMessage(`Flushing Level 2 orderbook depth for ${selectedAsset}...`);
+    setStatusMessage(`Pinging Level 2 orderbook stream for ${selectedAsset}...`);
     try {
-      const res = await flushLevel2Stream(selectedAsset, { currentPrice: l1Data?.price });
-      setL2Data(res);
-      setStatusMessage(`Level 2 flush complete: ${res.depthLevelsCount.bids + res.depthLevelsCount.asks} DOM levels synced in ${res.latencyMs}ms.`);
+      const { level2, fellBackToL1, attemptsMade } = await pingLevel2StreamWithRetries(selectedAsset, {
+        currentPrice: l1Data?.price,
+        maxAttempts: 3,
+        timeoutPerPingMs: 2000,
+        onPingUpdate: (_attempt, _max, msg) => {
+          setStatusMessage(msg);
+        }
+      });
+      setL2Data(level2);
+      if (fellBackToL1) {
+        setStatusMessage(`L2 ping timed out after ${attemptsMade} attempts (2s each) • Switched to Level 1 stream.`);
+      } else {
+        setStatusMessage(`Level 2 ping acquired: ${level2.depthLevelsCount.bids + level2.depthLevelsCount.asks} DOM levels synced in ${level2.latencyMs}ms.`);
+      }
       if (onFlushComplete && l1Data) {
-        onFlushComplete({ level1: l1Data, level2: res });
+        onFlushComplete({ level1: l1Data, level2 });
       }
     } catch (e: any) {
-      setStatusMessage(`Level 2 flush warning: ${e.message || 'Stream timeout'}`);
+      setStatusMessage(`Level 2 stream notice: ${e.message || 'Stream fallback applied'}`);
     } finally {
       setIsFlushingL2(false);
     }
@@ -198,6 +215,10 @@ export const SniperDataStreamHUD: React.FC<SniperDataStreamHUDProps> = ({
   // Master Synchronized Flush (L1 + L2 simultaneous)
   const handleMasterFlush = async (isBackground = false) => {
     if (isFlushingMaster) return;
+    if (!isAdvancedGranted) {
+      // If L2 is restricted, only flush L1 feed
+      return handleFlushL1();
+    }
     if (!isBackground) setIsFlushingMaster(true);
     setStatusMessage(`Pumping & Flushing Dual-Level (L1 + L2) streams for ${selectedAsset}...`);
     try {
@@ -448,8 +469,8 @@ export const SniperDataStreamHUD: React.FC<SniperDataStreamHUDProps> = ({
                     <span>•</span>
                     <span>Throughput: <strong className="text-slate-800 dark:text-slate-200">{Number(throughputVal || 0).toLocaleString()} tok/s</strong></span>
                     <span>•</span>
-                    <span className="text-slate-400 font-mono truncate max-w-[120px]" title={modelHealth.model}>
-                      {(modelHealth.model || activeModel || '').replace('gemini-', '')}
+                    <span className="text-slate-400 font-mono truncate max-w-[120px]" title={findSniperModelConfig(modelHealth.model || activeModel).label}>
+                      {findSniperModelConfig(modelHealth.model || activeModel).label}
                     </span>
                   </div>
                 )}
@@ -522,39 +543,55 @@ export const SniperDataStreamHUD: React.FC<SniperDataStreamHUDProps> = ({
               </div>
 
               {/* Level 2 Stream Box */}
-              <div className="p-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.03] dark:bg-indigo-950/10 flex flex-col justify-between">
+              <div className={`p-2.5 rounded-xl border flex flex-col justify-between transition-all ${
+                !isAdvancedGranted
+                  ? 'border-slate-300 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 opacity-50 grayscale'
+                  : 'border-indigo-500/20 bg-indigo-500/[0.03] dark:bg-indigo-950/10'
+              }`}>
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <div className="flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-indigo-500" />
-                      <span className="text-[11px] font-black uppercase tracking-wider text-slate-800 dark:text-slate-200">
+                      <Layers className={`w-3.5 h-3.5 ${!isAdvancedGranted ? 'text-slate-400' : 'text-indigo-500'}`} />
+                      <span className="text-[11px] font-black uppercase tracking-wider text-slate-800 dark:text-slate-200 flex items-center gap-1">
                         Level 2 Depth-of-Market (DOM)
+                        {!isAdvancedGranted && <span className="text-[9px] text-amber-500 font-bold">🔒 LOCKED</span>}
                       </span>
                     </div>
-                    <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
-                      {l2Data?.latencyMs ?? 0}ms
+                    <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-full border ${
+                      !isAdvancedGranted
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 border-slate-300 dark:border-slate-700'
+                        : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'
+                    }`}>
+                      {!isAdvancedGranted ? 'RESTRICTED' : `${l2Data?.latencyMs ?? 0}ms`}
                     </span>
                   </div>
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed mb-2">
-                    Flushes cTrader Open API depth levels, order absorption nodes, stop liquidity clusters, and orderbook bid/ask volume ratios.
+                    {!isAdvancedGranted 
+                      ? 'Level 2 Depth-of-Market streaming is restricted by administrator. Contact admin to unlock access.'
+                      : 'Flushes cTrader Open API depth levels, order absorption nodes, stop liquidity clusters, and orderbook bid/ask volume ratios.'}
                   </p>
 
                   <div className="grid grid-cols-2 gap-1.5 text-[9px] font-mono text-slate-600 dark:text-slate-300 mb-2.5 bg-white/60 dark:bg-slate-900/60 p-2 rounded-lg border border-slate-200/50 dark:border-slate-800/50">
-                    <div>Bid Depth: <strong className="text-emerald-500">{l2Data?.totalBidDepth ?? 0} lots</strong></div>
-                    <div>Ask Depth: <strong className="text-rose-500">{l2Data?.totalAskDepth ?? 0} lots</strong></div>
-                    <div>DOM Levels: <strong>{l2Data ? l2Data.depthLevelsCount.bids + l2Data.depthLevelsCount.asks : 20}</strong></div>
-                    <div>Absorptions: <strong>{l2Data?.absorptions?.length ?? 0} detected</strong></div>
+                    <div>Bid Depth: <strong className={!isAdvancedGranted ? 'text-slate-400' : 'text-emerald-500'}>{!isAdvancedGranted ? 'Locked' : `${l2Data?.totalBidDepth ?? 0} lots`}</strong></div>
+                    <div>Ask Depth: <strong className={!isAdvancedGranted ? 'text-slate-400' : 'text-rose-500'}>{!isAdvancedGranted ? 'Locked' : `${l2Data?.totalAskDepth ?? 0} lots`}</strong></div>
+                    <div>DOM Levels: <strong>{!isAdvancedGranted ? 'Locked' : (l2Data ? l2Data.depthLevelsCount.bids + l2Data.depthLevelsCount.asks : 20)}</strong></div>
+                    <div>Absorptions: <strong>{!isAdvancedGranted ? 'Locked' : `${l2Data?.absorptions?.length ?? 0} detected`}</strong></div>
                   </div>
                 </div>
 
                 <button
                   id="btn-flush-level2"
                   onClick={handleFlushL2}
-                  disabled={isFlushing}
-                  className="w-full flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border border-indigo-500/30 text-[11px] font-mono font-bold tracking-wider transition-all cursor-pointer"
+                  disabled={isFlushing || !isAdvancedGranted}
+                  title={!isAdvancedGranted ? 'Level 2 streaming restricted by admin' : undefined}
+                  className={`w-full flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono font-bold tracking-wider transition-all ${
+                    !isAdvancedGranted
+                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border-slate-300 dark:border-slate-700 cursor-not-allowed opacity-60'
+                      : 'bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border-indigo-500/30 cursor-pointer'
+                  }`}
                 >
                   <RefreshCw className={`w-3 h-3 ${isFlushingL2 ? 'animate-spin' : ''}`} />
-                  <span>{isFlushingL2 ? 'FLUSHING L2 DEPTH...' : 'FORCE FLUSH LEVEL 2 DEPTH'}</span>
+                  <span>{!isAdvancedGranted ? 'L2 STREAM RESTRICTED (LOCKED)' : isFlushingL2 ? 'FLUSHING L2 DEPTH...' : 'FORCE FLUSH LEVEL 2 DEPTH'}</span>
                 </button>
               </div>
             </div>

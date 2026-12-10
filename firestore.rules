@@ -61,11 +61,21 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'email', 'role', 'analysisCount', 'access', 'createdAt']) &&
              data.keys().size() >= 6 &&
              data.uid is string && data.uid == request.auth.uid &&
-             data.email is string && data.email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$") &&
+             data.email is string && data.email.size() <= 320 && data.email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$") &&
              data.role in ['user', 'admin'] &&
-             data.analysisCount is number &&
+             data.analysisCount is number && data.analysisCount >= 0 &&
              data.access is map &&
+             (!data.keys().hasAny(['fcmToken']) || (data.fcmToken is string && data.fcmToken.size() <= 4096)) &&
              data.createdAt is number;
+    }
+
+    function isSafeNonAdminAccessUpdate() {
+      return !incoming().diff(existing()).affectedKeys().hasAny(['access']) || (
+        (incoming().access.get('autoTrade', 'locked') in ['locked', 'pending'] || incoming().access.get('autoTrade', 'locked') == existing().access.get('autoTrade', 'locked')) &&
+        (incoming().access.get('products', 'locked') in ['locked', 'pending'] || incoming().access.get('products', 'locked') == existing().access.get('products', 'locked')) &&
+        (incoming().access.get('sniperLiveTrade', 'locked') in ['locked', 'pending'] || incoming().access.get('sniperLiveTrade', 'locked') == existing().access.get('sniperLiveTrade', 'locked')) &&
+        (incoming().access.get('advancedStreaming', 'locked') in ['locked', 'pending'] || incoming().access.get('advancedStreaming', 'locked') == existing().access.get('advancedStreaming', 'locked'))
+      );
     }
 
     function isValidSignal(data) {
@@ -123,10 +133,18 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidUser(incoming()) && (incoming().role == 'user' || isSuperAdmin());
       
       allow update: if (
-        (isOwner(userId) && isValidUser(incoming()) && incoming().role == existing().role) || 
+        (
+          isOwner(userId) &&
+          isValidUser(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().get('isRevoked', false) == existing().get('isRevoked', false) &&
+          isSafeNonAdminAccessUpdate()
+        ) ||
         isAdmin()
       ) && incoming().diff(existing()).affectedKeys().hasOnly([
-        'email', 'role', 'analysisCount', 'isRevoked', 'access', 'mt5Credentials', 'updatedAt'
+        'email', 'role', 'analysisCount', 'isRevoked', 'access', 'mt5Credentials', 'fcmToken', 'updatedAt'
       ]);
 
       // Settings subcollection
@@ -142,7 +160,7 @@ service cloud.firestore {
 
       // Trades subcollection
       match /trades/{tradeId} {
-        allow read: if isSignedIn();
+        allow read: if isOwner(userId) || isAdmin();
         allow create: if isOwner(userId) && isValidTrade(incoming());
         allow update: if (isOwner(userId) && isValidTrade(incoming())) || isAdmin();
         allow delete: if isOwner(userId) || isAdmin();
@@ -172,11 +190,11 @@ service cloud.firestore {
       match /trade_notifications/{notificationId} {
         allow read, write: if isOwner(userId);
       }
+    }
 
-      // Chat Messages
-      match /chat_messages/{messageId} {
-        allow read, write: if isOwner(userId);
-      }
+    // CollectionGroup read support for admin cross-user trade aggregation
+    match /{path=**}/trades/{tradeId} {
+      allow read: if isAdmin();
     }
 
     // --- Signals ---
@@ -212,7 +230,8 @@ service cloud.firestore {
 
     // --- Market Regimes ---
     match /market_regimes/{regimeId} {
-      allow read, write: if true;
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
     }
 
     // --- Learned Rules ---

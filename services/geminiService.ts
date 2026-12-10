@@ -1,21 +1,24 @@
-
-import { GoogleGenAI, GenerateContentResponse, ThinkingLevel } from "@google/genai";
+export const ThinkingLevel = {
+    MINIMAL: 'MINIMAL',
+    LOW: 'LOW',
+    MEDIUM: 'MEDIUM',
+    HIGH: 'HIGH',
+    XHIGH: 'XHIGH',
+} as const;
+export type ThinkingLevel = (typeof ThinkingLevel)[keyof typeof ThinkingLevel];
 import type { AnalysisRequest, SignalData, UserSettings, TradingStyle, AntigravityVerdict } from '../types';
 import { 
     runWithModelFallback, 
-    executeLaneCall, 
-    getAnalysisPool, 
-    getSniperPool,
-    getAntigravityPool,
-    getPilotPool, getBetaPool, 
-    ANALYSIS_MODELS, 
-    SNIPER_MODELS,
-    PILOT_MODELS, 
+    getApiKey,
+    ANALYSIS_MODELS,
+    LITE_ANALYSIS_MODELS,
+    SNIPER_MODELS, 
     initializeApiKey, 
     getChatPool, 
     CHAT_MODELS,
     findSniperModelConfig
 } from './retryUtils.js';
+import { extractAndRepairJson, extractNonThoughtText } from '../utils/jsonSanitizer.js';
 import { validateAndFixTPSL } from '../utils/riskRewardCalculator.js';
 import { buildCompleteTradeSetup } from '../utils/tradeSetup.js';
 import { MARKET_CONFIGS } from '../utils/marketConfigs.js';
@@ -27,6 +30,7 @@ import { detectMarketRegime, MarketRegime } from '../utils/marketRegime.js';
 import { GREYALPHA_IDENTITY } from './identity.js';
 import { SignalDataSchema, SniperDataSchema, AntigravityVerdictSchema } from './schema.js';
 import { QuantMath } from '../utils/advancedExecutionEngines.js';
+import { computeEma200TrendFilter } from '../utils/quantEngine.js';
 export const smcCandlestickLogic = ``;
 export const retailCandlestickLogic = ``;
 export const combinedCandlestickLogic = ``;
@@ -1222,45 +1226,44 @@ You MUST localize the exact text outputs inside fields such as "reasoning", "bia
 };
 
 async function callGeminiDirectly(request: AnalysisRequest): Promise<Omit<SignalData, 'id' | 'timestamp'>> {
-    return await executeLaneCall<Omit<SignalData, 'id' | 'timestamp'>>(async (apiKey) => {
-        const ai = new GoogleGenAI({ apiKey });
+    const apiKey = await getApiKey();
+    const isDeepThinking = !!request.userSettings?.deepThinking;
+    const models = request.liteAnalysis ? LITE_ANALYSIS_MODELS : ANALYSIS_MODELS;
 
-        const isDeepThinking = !!request.userSettings?.deepThinking;
-        const models = request.liteAnalysis ? [
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite'
-        ] : isDeepThinking ? [
-            'gemini-3.6-flash',
-            'gemini-3.5-flash',
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite'
-        ] : ANALYSIS_MODELS;
-
-        let searchContext = "";
-        if (request.liteAnalysis) {
-            try {
-                const proxyRes = await fetch('/api/gemini/analyze', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        model: 'gemini-3.5-flash-lite',
-                        contents: [{ parts: [{ text: `Search for recent market news, economic events, and sentiment for ${request.asset || 'this asset'} and provide a brief summary.` }] }],
-                        config: {
-                            temperature: 0.1
-                        },
-                        apiKey: apiKey
-                    })
-                });
-                if (proxyRes.ok) {
-                    const data = await proxyRes.json();
-                    if (data.text || data.candidates?.[0]?.content?.parts?.find(p => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text) {
-                        searchContext = `\n[SEARCH GROUNDING FROM GEMINI 2.5 FLASH]:\n${data.text || data.candidates?.[0]?.content?.parts?.find(p => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text}\n`;
-                    }
+    let searchContext = "";
+    if (request.liteAnalysis) {
+        const searchController = new AbortController();
+        const searchTimeoutId = setTimeout(() => searchController.abort(new Error('timeout')), 36000);
+        try {
+            const proxyRes = await fetch('/api/gemini/analyze', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: 'gemini-3.1-flash-lite',
+                    contents: [{ parts: [{ text: `Search for recent market news, economic events, and sentiment for ${request.asset || 'this asset'} and provide a brief summary.` }] }],
+                    config: {
+                        maxOutputTokens: 1024,
+                        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }
+                    },
+                    singleModel: true,
+                    timeoutMs: 30000,
+                    apiKey: apiKey
+                }),
+                signal: searchController.signal
+            });
+            if (proxyRes.ok) {
+                const data = await proxyRes.json();
+                const searchText = extractNonThoughtText(data);
+                if (searchText) {
+                    searchContext = `\n[SEARCH GROUNDING]:\n${searchText}\n`;
                 }
-            } catch (e) {
-                console.warn("Lite analysis search grounding failed", e);
             }
+        } catch (e) {
+            console.warn("Lite analysis search grounding failed", e);
+        } finally {
+            clearTimeout(searchTimeoutId);
         }
+    }
 
         const uniqueSessionId = `SESSION-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
         const currentTime = new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }); // Or use a generic format
@@ -1339,11 +1342,15 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
             models,
             async (modelId) => {
                 const isGemmaModel = modelId.toLowerCase().includes('gemma');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const isLiteModel = modelId.toLowerCase().includes('lite');
                 const config: any = {
-                    temperature: 0.0,
-                    maxOutputTokens: isGemmaModel ? 900 : 2048,
+                    maxOutputTokens: isGemmaModel ? 2048 : 8192,
                     responseMimeType: "application/json"
                 };
+                if (!isGemini4Model) {
+                    config.temperature = 0.0;
+                }
                 let finalPromptParts = promptParts;
                 if (!isGemmaModel) {
                     config.responseSchema = SignalDataSchema;
@@ -1351,20 +1358,34 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
                     finalPromptParts = [{ text: promptParts[0].text + "\n[MANDATORY JSON RESPONSE SCHEMA]:\n" + JSON.stringify(SignalDataSchema) + "\n\nYou must return a valid JSON object matching the above schema.\n\n" }, ...promptParts.slice(1)];
                 }
 
-                if (isDeepThinking && (modelId.includes('pro') || modelId.includes('thinking'))) {
+                if (isDeepThinking && (modelId.includes('pro') || modelId.includes('thinking') || isGemini4Model)) {
                     config.thinkingConfig = {
                         thinkingLevel: ThinkingLevel.HIGH
                     };
+                } else if (isGemini4Model) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.LOW
+                    };
+                } else if (modelId.includes('3.1-flash-lite')) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.MINIMAL
+                    };
+                } else if (modelId.includes('gemini-3')) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.LOW
+                    };
                 }
 
+                const perModelServerTimeoutMs = 30000;
+                const perModelClientAbortMs = 36000;
                 let responseText = '';
                 let candidates = [];
                 let promptFeedback = null;
 
-                try {
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 50000); // 50s timeout limit
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), perModelClientAbortMs);
 
+                try {
                     console.log(`[Gemini] Calling proxy for model ${modelId}...`);
                     const proxyRes = await fetch('/api/gemini/analyze', {
                         method: 'POST',
@@ -1373,19 +1394,20 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
                             model: modelId,
                             contents: [{ parts: finalPromptParts }],
                             config: config,
+                            singleModel: true,
+                            timeoutMs: perModelServerTimeoutMs,
                             apiKey: apiKey
                         }),
                         signal: controller.signal
                     }).catch(err => {
                         if (err.name === 'AbortError' || err.message === 'timeout') {
-                            throw new Error('Timeout: Proxy took too long (>50s). The model might be overloaded. Try again.');
+                            throw new Error(`Timeout: Proxy took too long (>${Math.round(perModelClientAbortMs / 1000)}s). The model might be overloaded. Try again.`);
                         }
                         if (err.message === 'Failed to fetch' || err.message.includes('fetch')) {
                             throw new Error(`Network Error: Failed to fetch from proxy. VPN or firewall may be blocking the request, or payload is too large.`);
                         }
                         throw err;
                     });
-                    clearTimeout(timeoutId);
 
                     if (!proxyRes.ok) {
                         let errorMsg = 'Proxy analysis failed';
@@ -1402,34 +1424,14 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
                     }
 
                     const data = await proxyRes.json();
-                    responseText = data.text || data.candidates?.[0]?.content?.parts?.find(p => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    responseText = extractNonThoughtText(data);
                     candidates = data.candidates;
                     promptFeedback = data.promptFeedback;
                 } catch (proxyError: any) {
-                    console.warn(`[Gemini] Proxy inference failed (${proxyError.message}), checking fallbacks...`);
-                    const errorMsg = (proxyError.message || '').toLowerCase();
-
-                    if (
-                        errorMsg.includes('quota') ||
-                        errorMsg.includes('429') ||
-                        errorMsg.includes('400') ||
-                        errorMsg.includes('unexpected token') ||
-                        errorMsg.includes('not valid json') ||
-                        errorMsg.includes('failed to parse')
-                    ) {
-                        throw proxyError;
-                    }
-
-                    console.log('[Gemini] Falling back to direct SDK call...');
-                    const fallbackResponse = await ai.models.generateContent({
-                        model: modelId,
-                        contents: [{ parts: finalPromptParts }],
-                        config: config,
-                    });
-
-                    responseText = fallbackResponse.text || '';
-                    candidates = fallbackResponse.response?.candidates || [];
-                    promptFeedback = fallbackResponse.response?.promptFeedback;
+                    console.warn(`[Gemini] Proxy inference failed for ${modelId} (${proxyError.message}), trying next model...`);
+                    throw proxyError;
+                } finally {
+                    clearTimeout(timeoutId);
                 }
 
                 if (!responseText) {
@@ -1471,7 +1473,8 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
                 return {
                     data,
                     candidates,
-                    promptFeedback
+                    promptFeedback,
+                    modelId
                 };
             }
         );
@@ -1562,7 +1565,7 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
             originalReasoning = [...data.reasoning];
         } else if (typeof data.reasoning === 'string') {
             try {
-                const parsed = JSON.parse(data.reasoning);
+                const parsed = extractAndRepairJson(data.reasoning);
                 if (Array.isArray(parsed)) originalReasoning = parsed;
                 else originalReasoning = [data.reasoning];
             } catch (e) {
@@ -1627,70 +1630,84 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
             contractSize: data.contractSize,
             pipValue: data.pipValue,
             tradeMode: request.userSettings?.tradeMode || 'Aggressive',
-            twelveDataQuote: request.twelveDataQuote
+            twelveDataQuote: request.twelveDataQuote,
+            model: response.modelId
         };
 
         return validateAndFixTPSL(rawSignal, request.riskRewardRatio, request.tradingStyle, request.twelveDataQuote);
-    }, getAnalysisPool);
 }
 
 async function detectAssetFromImage(image: { data: string, mimeType: string }): Promise<string | null> {
     try {
         console.log('[AssetDetection] Attempting to detect symbol from image...');
+        const apiKey = await getApiKey();
         const promptParts = [
             { text: "Look at this trading chart. Identify the asset symbol (e.g., EURUSD, BTCUSD, XAUUSD, GOLD, US30). Return ONLY the symbol name, nothing else. If you cannot find it, return 'UNKNOWN'." },
             { inlineData: { data: image.data, mimeType: image.mimeType } }
         ];
 
-        const response = await executeLaneCall<GenerateContentResponse>(async (apiKey) => {
-            return await runWithModelFallback<GenerateContentResponse>(
-                ANALYSIS_MODELS,
-                async (modelId) => {
-                    const config = { temperature: 0.1 };
-                    try {
-                        const controller = new AbortController();
-                        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 50000); // 50s limit
-
-                        const proxyRes = await fetch('/api/gemini/analyze', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                model: modelId,
-                                contents: [{ parts: promptParts }],
-                                config: config,
-                                apiKey: apiKey
-                            }),
-                            signal: controller.signal
-                        }).catch(err => {
-                            if (err.name === 'AbortError' || err.message === 'timeout') {
-                                throw new Error('Timeout: Proxy took too long (>50s). The model might be overloaded. Try again.');
-                            }
-                            if (err.message === 'Failed to fetch' || err.message.includes('fetch')) {
-                                throw new Error(`Network Error: Failed to fetch from proxy. VPN or firewall may be blocking the request, or payload is too large.`);
-                            }
-                            throw err;
-                        });
-                        clearTimeout(timeoutId);
-                        if (!proxyRes.ok) {
-                            let errorMsg = 'Asset detection failed';
-                            try {
-                                const errorData = await proxyRes.json();
-                                errorMsg = errorData.error?.message || errorData.error || errorMsg;
-                            } catch (e) {
-                                const text = await proxyRes.text();
-                                errorMsg = `Asset detection error (${proxyRes.status}): ${text.substring(0, 100)}...`;
-                            }
-                            throw new Error(errorMsg);
-                        }
-                        const data = await proxyRes.json();
-                        return { text: data.text || data.candidates?.[0]?.content?.parts?.find((p: any) => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text || '' } as any;
-                    } catch (e) {
-                        console.warn(`[AssetDetection] Model ${modelId} failed. Attempting fallback if available...`);
-                        throw e;
-                    }
+        const orderedModels = [...LITE_ANALYSIS_MODELS, ...ANALYSIS_MODELS.filter(m => !LITE_ANALYSIS_MODELS.includes(m))];
+        const response = await runWithModelFallback<{ text: string }>(
+            orderedModels,
+            async (modelId) => {
+                const isGemini4 = modelId.toLowerCase().includes('gemini-4');
+                const config: any = { maxOutputTokens: 1024 };
+                if (!isGemini4) {
+                    config.temperature = 0.1;
                 }
-            );
-        }, getAnalysisPool);
+                if (isGemini4) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+                } else if (modelId.includes('3.1-flash-lite')) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+                } else if (modelId.includes('gemini-3')) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+                }
+
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 36000);
+                try {
+                    const proxyRes = await fetch('/api/gemini/analyze', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            model: modelId,
+                            contents: [{ parts: promptParts }],
+                            config: config,
+                            singleModel: true,
+                            timeoutMs: 30000,
+                            apiKey: apiKey
+                        }),
+                        signal: controller.signal
+                    }).catch(err => {
+                        if (err.name === 'AbortError' || err.message === 'timeout') {
+                            throw new Error('Timeout: Proxy took too long (>36s). The model might be overloaded. Try again.');
+                        }
+                        if (err.message === 'Failed to fetch' || err.message.includes('fetch')) {
+                            throw new Error(`Network Error: Failed to fetch from proxy. VPN or firewall may be blocking the request, or payload is too large.`);
+                        }
+                        throw err;
+                    });
+                    if (!proxyRes.ok) {
+                        let errorMsg = 'Asset detection failed';
+                        try {
+                            const errorData = await proxyRes.json();
+                            errorMsg = errorData.error?.message || errorData.error || errorMsg;
+                        } catch (e) {
+                            const text = await proxyRes.text();
+                            errorMsg = `Asset detection error (${proxyRes.status}): ${text.substring(0, 100)}...`;
+                        }
+                        throw new Error(errorMsg);
+                    }
+                    const data = await proxyRes.json();
+                    return { text: extractNonThoughtText(data) };
+                } catch (e) {
+                    console.warn(`[AssetDetection] Model ${modelId} failed. Attempting fallback if available...`);
+                    throw e;
+                } finally {
+                    clearTimeout(timeoutId);
+                }
+            }
+        );
 
         const symbol = response.text?.trim().toUpperCase().replace(/[^A-Z0-9/]/g, '');
         if (symbol && symbol !== 'UNKNOWN' && symbol.length >= 3) {
@@ -2051,20 +2068,32 @@ export function validateSL(
     asset: string = 'EURUSD'
 ) {
     const slDistance = Math.abs(entry - sl);
-    const minSL = atr * 0.8;
+    const upperSym = (asset || '').toUpperCase();
+    let minFloor = entry * 0.0010; // Healthy 10-12 pips floor for forex
+    if (upperSym.includes('JPY')) minFloor = Math.max(minFloor, 0.12);
+    else if (upperSym.includes('XAU') || upperSym.includes('GOLD')) minFloor = Math.max(minFloor, 3.5);
+    else if (upperSym.includes('BTC')) minFloor = Math.max(minFloor, 250.0);
+    else if (upperSym.includes('ETH')) minFloor = Math.max(minFloor, 15.0);
+    else if (upperSym.includes('US30') || upperSym.includes('DJI') || upperSym.includes('DOW')) minFloor = Math.max(minFloor, 38.0);
+    else if (upperSym.includes('NAS') || upperSym.includes('NDX') || upperSym.includes('US100')) minFloor = Math.max(minFloor, 22.0);
+    else if (upperSym.includes('SPX') || upperSym.includes('US500')) minFloor = Math.max(minFloor, 5.5);
+    else if (upperSym.includes('BOOM') || upperSym.includes('CRASH')) minFloor = Math.max(minFloor, 3.5);
+    else minFloor = Math.max(minFloor, 0.0010);
+
+    const minSL = Math.max(minFloor, (atr || 0) * 1.25);
     const precision = getAssetPrecision(asset);
 
-    // SURGICAL CAP: Prevent overly wide stops (Max 2.2x ATR or tight pip limits)
-    const maxSL = atr * 2.2;
+    // Prevent overly wide stops (Max 2.8x ATR or reasonable wide limits)
+    const maxSL = Math.max(minSL * 2.5, (atr || 0) * 2.8);
     let finalSl = sl;
 
-    if (slDistance < minSL && atr > 0) {
-        console.warn(`[SL] Too tight (${slDistance}) — expanding to 0.8x ATR (${minSL})`);
+    if (slDistance < minSL) {
+        console.warn(`[SL] Too tight (${slDistance}) — opening up to healthy breathing distance (${minSL})`);
         finalSl = signal === 'BUY'
             ? entry - minSL
             : entry + minSL;
     } else if (slDistance > maxSL && atr > 0) {
-        console.warn(`[SL] Too wide (${slDistance}) — capping to 2.2x ATR (${maxSL})`);
+        console.warn(`[SL] Too wide (${slDistance}) — capping to max distance (${maxSL})`);
         finalSl = signal === 'BUY'
             ? entry - maxSL
             : entry + maxSL;
@@ -2074,9 +2103,9 @@ export function validateSL(
     const isForex = asset.length === 6 || asset.toUpperCase().startsWith('FRX') || asset.toUpperCase().endsWith('USD') || asset.toUpperCase().endsWith('JPY');
     if (isForex) {
         const pips = Math.abs(entry - finalSl) * 10000;
-        if (pips > 30) { // Tight 30 pip cap for sniper precision
-            console.warn(`[SL] 30 pip cap hit (${pips.toFixed(1)})`);
-            finalSl = signal === 'BUY' ? entry - 0.0030 : entry + 0.0030;
+        if (pips > 45) { // Sensible 45 pip cap to prevent runaway stops
+            console.warn(`[SL] 45 pip cap hit (${pips.toFixed(1)})`);
+            finalSl = signal === 'BUY' ? entry - 0.0045 : entry + 0.0045;
         }
     }
 
@@ -2171,40 +2200,87 @@ export function generateQuantitativeFallbackSignal(
     derivData: any,
     style: TradingStyle = 'day trading(1 to 2hrs)',
     userSettings?: UserSettings,
-    antigravityVerdict?: AntigravityVerdict
+    _unusedVerdict?: AntigravityVerdict
 ): SignalData {
     const candles = derivData?.candles || derivData?.multiTimeframe?.entry?.candles || [];
     const lastCandle = candles.length > 0 ? candles[candles.length - 1] : { close: livePrice, high: livePrice * 1.002, low: livePrice * 0.998, open: livePrice };
     const referencePrice = Number(lastCandle.close || livePrice || 100);
     
-    // Determine trend bias using momentum / moving average on candle history
+    const emaFilterEnabled = userSettings?.sniperEma200Filter !== false;
+    const ema200Filter = computeEma200TrendFilter(
+        candles,
+        derivData?.multiTimeframe?.confirm?.candles,
+        derivData?.multiTimeframe?.htf?.candles,
+        asset
+    );
+
+    // Pure price action & trend bias using 200 EMA trend filter + swing structure + moving average on live stream history
     let bias: 'BUY' | 'SELL' = 'BUY';
-    if (candles.length >= 10) {
+    let structureNote = 'Short-term momentum alignment';
+    if (candles.length >= 20) {
+        const recent = candles.slice(-20);
+        const recentCloses = recent.map((c: any) => Number(c.close));
+        const sma20 = recentCloses.reduce((a: number, b: number) => a + b, 0) / recentCloses.length;
+        const firstHalf = recent.slice(0, 10);
+        const secondHalf = recent.slice(10);
+        const firstHigh = Math.max(...firstHalf.map((c: any) => Number(c.high)));
+        const firstLow = Math.min(...firstHalf.map((c: any) => Number(c.low)));
+        const secondHigh = Math.max(...secondHalf.map((c: any) => Number(c.high)));
+        const secondLow = Math.min(...secondHalf.map((c: any) => Number(c.low)));
+        const hhHl = secondHigh > firstHigh && secondLow >= firstLow;
+        const lhLl = secondLow < firstLow && secondHigh <= firstHigh;
+
+        if (hhHl && referencePrice >= sma20) {
+            bias = 'BUY';
+            structureNote = 'Bullish Higher-High / Higher-Low swing structure above 20-bar mean';
+        } else if (lhLl && referencePrice <= sma20) {
+            bias = 'SELL';
+            structureNote = 'Bearish Lower-High / Lower-Low swing structure below 20-bar mean';
+        } else {
+            bias = referencePrice >= sma20 ? 'BUY' : 'SELL';
+            structureNote = referencePrice >= sma20 ? 'Price holding above 20-bar structural mean' : 'Price trading below 20-bar structural mean';
+        }
+    } else if (candles.length >= 10) {
         const recentCloses = candles.slice(-10).map((c: any) => Number(c.close));
         const sma10 = recentCloses.reduce((a: number, b: number) => a + b, 0) / recentCloses.length;
         bias = referencePrice >= sma10 ? 'BUY' : 'SELL';
     }
-    
-    // If Antigravity suggested an adversarial direction with high confidence, align with it
-    if (antigravityVerdict?.verdict === 'PROCEED_SELL') bias = 'SELL';
-    if (antigravityVerdict?.verdict === 'PROCEED_BUY') bias = 'BUY';
 
-    // Calculate realistic tight ATR
-    let atr = referencePrice * 0.0015;
+    if (emaFilterEnabled && ema200Filter) {
+        bias = ema200Filter.trendBias === 'BULLISH' ? 'BUY' : 'SELL';
+        structureNote = `200 EMA Trend Filter (${ema200Filter.alignmentLabel}): ${ema200Filter.whatToLookFor}`;
+    }
+
+    // Calculate realistic tight ATR for intraday setups
+    let atr = referencePrice * 0.0006;
     if (candles.length >= 14) {
         const ranges = candles.slice(-14).map((c: any) => Math.abs(Number(c.high) - Number(c.low)));
         const avgRange = ranges.reduce((a: number, b: number) => a + b, 0) / ranges.length;
         if (avgRange > 0) atr = avgRange;
     }
 
-    const slDistance = Math.max(atr * 0.8, referencePrice * 0.0006);
+    const upper = (asset || '').toUpperCase();
+    let minFallbackDist = referencePrice * 0.0004;
+    if (upper.includes('JPY')) minFallbackDist = Math.max(minFallbackDist, 0.05);
+    else if (upper.includes('XAU') || upper.includes('GOLD')) minFallbackDist = Math.max(minFallbackDist, 1.20);
+    else if (upper.includes('XAG') || upper.includes('SILVER')) minFallbackDist = Math.max(minFallbackDist, 0.06);
+    else if (upper.includes('BTC')) minFallbackDist = Math.max(minFallbackDist, 55.0);
+    else if (upper.includes('ETH')) minFallbackDist = Math.max(minFallbackDist, 3.20);
+    else if (upper.includes('SOL')) minFallbackDist = Math.max(minFallbackDist, 0.40);
+    else if (upper.includes('US30')) minFallbackDist = Math.max(minFallbackDist, 14.0);
+    else if (upper.includes('NAS') || upper.includes('US100')) minFallbackDist = Math.max(minFallbackDist, 9.0);
+    else if (upper.includes('SPX') || upper.includes('US500')) minFallbackDist = Math.max(minFallbackDist, 2.2);
+    else if (upper.includes('BOOM') || upper.includes('CRASH')) minFallbackDist = Math.max(minFallbackDist, 1.5);
+    else minFallbackDist = Math.max(minFallbackDist, 0.00045);
+
+    const slDistance = Math.max(atr * 0.95, minFallbackDist);
     const stopLoss = bias === 'BUY' 
         ? Number((referencePrice - slDistance).toFixed(5))
         : Number((referencePrice + slDistance).toFixed(5));
 
     const tp1 = bias === 'BUY'
-        ? Number((referencePrice + slDistance * 1.0).toFixed(5))
-        : Number((referencePrice - slDistance * 1.0).toFixed(5));
+        ? Number((referencePrice + slDistance * 1.1).toFixed(5))
+        : Number((referencePrice - slDistance * 1.1).toFixed(5));
     const tp2 = bias === 'BUY'
         ? Number((referencePrice + slDistance * 1.8).toFixed(5))
         : Number((referencePrice - slDistance * 1.8).toFixed(5));
@@ -2215,7 +2291,7 @@ export function generateQuantitativeFallbackSignal(
     const signal: SignalData = {
         id: `sig-${Date.now()}`,
         asset: asset,
-        timeframe: 'M15',
+        timeframe: style.includes('scalping') ? 'M5' : style.includes('swing') ? 'H4' : 'M15',
         signal: bias,
         entryPoints: [
             bias === 'BUY' ? Number((referencePrice - atr * 0.1).toFixed(5)) : Number((referencePrice + atr * 0.1).toFixed(5)),
@@ -2228,26 +2304,31 @@ export function generateQuantitativeFallbackSignal(
         },
         stopLoss: stopLoss,
         takeProfits: [tp1, tp2, tp3],
-        confidence: 82,
+        confidence: 78,
         analysisBreakdown: [
-            `Institutional SMC Algorithm identified key liquidity sweep on ${asset}.`,
-            `Market structure shift confirmed on ${style} entry timeframe.`,
-            `Risk-to-reward ratio calibrated with close achievable TP1 (1:1.0) and tight SL protection.`
+            `Pure Price Action & Multi-Indicator Trend Engine evaluated ${ema200Filter?.barsAnalyzed || candles.length} live streaming bars on ${asset}.`,
+            `${structureNote} supporting ${bias} directional flow on ${style}.`,
+            ...(ema200Filter ? [`100/200 EMA & Trend Confluence (${emaFilterEnabled ? 'ON' : 'ADVISORY'}): ${ema200Filter.alignmentLabel} — ${ema200Filter.allowedDirection.replace('_', ' ')} setups prioritized (100 EMA: ${ema200Filter.entryEma100 ?? 'N/A'}, 200 EMA: ${ema200Filter.entryEma200}, Stack: ${ema200Filter.emaStackBias || 'MIXED'}, ADX: ${ema200Filter.adx ?? 'N/A'}, SuperTrend: ${ema200Filter.supertrendBias || 'N/A'}).`] : []),
+            `Stop loss anchored beyond ATR structural noise with close achievable TP1 (1:1.1) and TP2 (1:1.8) targets.`
         ],
         reasoning: [
-            `Order flow imbalance mitigation at current market level (${referencePrice}).`,
-            `High-probability continuation following higher timeframe structure alignment.`,
-            `Close Take Profit targets calibrated for quick profit locking (TP1: 1:1.0, TP2: 1:1.8).`
+            `Trend & Structure Bias: ${structureNote} around live price (${referencePrice}).`,
+            ...(ema200Filter ? [`100/200 EMA Trend Confluence (What To Look For): ${ema200Filter.whatToLookFor}`] : []),
+            `Market Structure Alignment: ${bias === 'BUY' ? 'Demand holding below current swing low' : 'Supply capping below current swing high'} on ${style} flow.`,
+            `Structural Risk Management: Stop loss placed with ATR breathing cushion; fast-to-hit targets at TP1/TP2.`
         ],
         checklist: [
-            'Market Structure & Liquidity Sweep Confirmation',
-            'Fair Value Gap (FVG) Mitigation Zone',
+            `Live Stream Multi-Bar Trend Alignment (${ema200Filter?.barsAnalyzed || candles.length} bars)`,
+            ...(ema200Filter && emaFilterEnabled ? [`100/200 EMA + Multi-Tool Confluence (${ema200Filter.alignmentLabel})`] : []),
+            'Swing High / Swing Low Market Structure Check',
             'Close Achievable 1:1.0 - 1:1.8 Risk-to-Reward Ratio',
-            'Volatility / ATR Spread Protection'
+            'ATR Structural Invalidation Buffer'
         ],
-        candlestickPatterns: ['Institutional Order Block', 'Fair Value Gap Mitigation'],
-        insight: `Quantitative Smart Money Setup for ${asset} generated via algorithmic market structure validator.`,
-        grade: 'A+',
+        candlestickPatterns: [bias === 'BUY' ? 'Bullish Structural Continuation' : 'Bearish Structural Continuation'],
+        confirmationPattern: bias === 'BUY' ? 'Higher-Low Support Hold' : 'Lower-High Supply Rejection',
+        insight: `Pure Price Action & Trend Structure Setup for ${asset} synthesized directly from live streaming candle data.`,
+        grade: 'A',
+        ema200Filter: ema200Filter ? { ...ema200Filter, enabled: emaFilterEnabled } : undefined,
         timestamp: Date.now()
     };
 
@@ -2269,19 +2350,24 @@ export async function generateRegularRetailSignal(
     const livePrice = derivData?.price || 0;
     const assetName = derivData?.symbol || 'Asset';
     
-    // Slice multiTimeframe candles to last 300 for the "Regular" view
+    // Compute full-history 6-tool trend confluence BEFORE slicing compact prompt preview bars
+    const fullEntryCandles = derivData?.multiTimeframe?.entry?.candles || derivData?.candles || [];
+    const fullConfirmCandles = derivData?.multiTimeframe?.confirm?.candles || [];
+    const fullHtfCandles = derivData?.multiTimeframe?.htf?.candles || [];
+
+    // Slice multiTimeframe candles to last 300 for prompt compactness
     const slicedMultiTimeframe = derivData?.multiTimeframe ? {
         entry: {
             ...derivData.multiTimeframe.entry,
-            candles: derivData.multiTimeframe.entry?.candles ? derivData.multiTimeframe.entry.candles.slice(-300) : []
+            candles: fullEntryCandles ? fullEntryCandles.slice(-300) : []
         },
         confirm: {
             ...derivData.multiTimeframe.confirm,
-            candles: derivData.multiTimeframe.confirm?.candles ? derivData.multiTimeframe.confirm.candles.slice(-300) : []
+            candles: fullConfirmCandles ? fullConfirmCandles.slice(-300) : []
         },
         htf: {
             ...derivData.multiTimeframe.htf,
-            candles: derivData.multiTimeframe.htf?.candles ? derivData.multiTimeframe.htf.candles.slice(-300) : []
+            candles: fullHtfCandles ? fullHtfCandles.slice(-300) : []
         }
     } : undefined;
 
@@ -2289,17 +2375,30 @@ export async function generateRegularRetailSignal(
     const confirmCandles = slicedMultiTimeframe?.confirm?.candles || [];
     const htfCandles = slicedMultiTimeframe?.htf?.candles || [];
 
+    const emaFilterEnabled = userSettings?.sniperEma200Filter !== false;
+    const ema200Filter = computeEma200TrendFilter(fullEntryCandles, fullConfirmCandles, fullHtfCandles, assetName);
+
     const compactBars = (candles: any[], max: number = 80) => {
         if (!candles || candles.length === 0) return 'None';
         const sample = candles.slice(-max);
         return sample.map(c => `[O:${c.open},H:${c.high},L:${c.low},C:${c.close}]`).join(';');
     };
 
+    const emaDirective = ema200Filter ? `
+6-Tool Multi-Indicator Trend Confluence (${emaFilterEnabled ? 'ACTIVE' : 'ADVISORY'} — ${ema200Filter.barsAnalyzed || fullEntryCandles.length} Full Bars Analyzed):
+- 200 EMA: ${ema200Filter.pricePosition} @ ${ema200Filter.entryEma200.toFixed(5)} (Slope: ${ema200Filter.slope})
+- 100 EMA: ${ema200Filter.ema100Position || 'N/A'} @ ${ema200Filter.entryEma100?.toFixed(5) || 'N/A'} (Slope: ${ema200Filter.ema100Slope || 'N/A'})
+- EMA Ribbon Stack (50/100/200): ${ema200Filter.emaStackBias || 'MIXED'} | SuperTrend(10,3): ${ema200Filter.supertrendBias || 'N/A'} | ADX(14): ${ema200Filter.adx ?? 'N/A'} (+DI ${ema200Filter.plusDI ?? 0} / -DI ${ema200Filter.minusDI ?? 0}) | LinearReg(50): ${ema200Filter.regressionBias || 'N/A'}
+- Composite Trend Score: ${ema200Filter.trendScore ?? 0}/100 (${ema200Filter.alignmentLabel})
+- Allowed Setup Rule: ${ema200Filter.allowedDirection} — Never contradict the moving average slopes & 6-tool trend consensus.
+- What To Look For: ${ema200Filter.whatToLookFor}` : '';
+
     const prompt = `You are the Regular Technical Analysis Model.
 Your perspective is comprehensive. You evaluate trends, key support/resistance zones, and indicators.
 
 Asset: ${assetName}
 Current Price: ${livePrice}
+${emaDirective}
 
 Market Structure (Compact Candles [Open, High, Low, Close]):
 - Entry Timeframe (${derivData?.multiTimeframe?.entry?.granularity}s): ${compactBars(entryCandles, 80)}
@@ -2310,10 +2409,10 @@ Trading Style requested: ${style}
 
 Your task:
 1. Conduct standard technical analysis on this 300-candle history. Look for key trend structures, moving average alignments/crossings, key support/resistance levels, and structural candlestick patterns (e.g., engulfing, head and shoulders, double bottom/top).
-2. Formulate a robust trading signal: BUY or SELL. (Neutral is NOT allowed; you must lean to a bias based on technical evidence).
+2. Formulate a robust trading signal: BUY or SELL. (Neutral is NOT allowed; you must lean to a bias based on technical evidence). ${emaFilterEnabled && ema200Filter ? `Strictly respect the 200 EMA Trend Filter (${ema200Filter.allowedDirection}) unless the user explicitly asks for a counter-trend setup.` : ''}
 3. Set your confidence level (base it on the alignment of the trend and key structure: 50% - 90% maximum).
 4. Provide a simple reasoning of 2-3 bullet points describing what a professional chart analyst would see here.
-5. Provide Stop Loss and Take Profit levels that are standard technical targets based on the 300-candle structure. Take Profit targets MUST follow the standard Risk-to-Reward (R:R) range of 1:2 to 1:3.5 (minimum 1:2.0 for TP1). Never output a Take Profit that is closer to entry than 2x Stop Loss distance. Always ensure BUY TP > Entry > SL and SELL TP < Entry < SL.
+5. Provide Stop Loss and Take Profit levels that are standard technical targets calibrated for the 5-minute and 15-minute timeframe range. Ensure Stop Loss is tight and logical (anchored to immediate structural swing invalidation with 4-8 pips on Forex, $1.20-$1.80 on Gold, $50-$90 on BTC, $3-$5 on ETH, 10-20 pts on Indices). Take Profit targets MUST be fast-to-hit and achievable (TP1 at 1:1.0 to 1:1.2 RR for fast profit locking, TP2 at 1:1.5 to 1:1.8 RR, TP3 at 1:2.0 to 1:2.5 RR). Do NOT set distant macro targets that take days or weeks. Always ensure BUY TP > Entry > SL and SELL TP < Entry < SL.
 
 Return ONLY a JSON object matching the SniperDataSchema. Do NOT add any extra text or markdown formatting.
 
@@ -2323,30 +2422,41 @@ Return ONLY a JSON object matching the SniperDataSchema. Do NOT add any extra te
 - **Do not output HTML.** Do not include any HTML tags, styles, or formatted snippets in any text fields.
 - **Do not include unrelated news** or irrelevant gossip in any analyzed output.`;
 
-    const models = SNIPER_MODELS;
+    const models = SNIPER_MODELS.filter(m => m !== 'auto-select');
+    const apiKey = await getApiKey();
     
     try {
-        return await executeLaneCall<SignalData>(async (apiKey) => {
-            return await runWithModelFallback<SignalData>(
-                models,
-                async (modelId) => {
-                    const isGemmaModel = modelId.toLowerCase().includes('gemma');
-                    const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
-                    const config: any = {
-                        temperature: 0.1,
-                        maxOutputTokens: isGemmaModel ? 900 : 2048,
-                        responseMimeType: "application/json"
-                    };
-                    let finalPromptText = activePrompt;
-                    if (!isGemmaModel) {
-                        config.responseSchema = SniperDataSchema;
-                    } else {
-                        finalPromptText = activePrompt + "\n[MANDATORY JSON RESPONSE SCHEMA]:\n" + JSON.stringify(SniperDataSchema) + "\n\nYou must return a valid JSON object matching the above schema.\n\n";
-                    }
+        return await runWithModelFallback<SignalData>(
+            models,
+            async (modelId) => {
+                const isGemmaModel = modelId.toLowerCase().includes('gemma');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
+                const config: any = {
+                    maxOutputTokens: isGemmaModel ? 2048 : 8192,
+                    responseMimeType: "application/json"
+                };
+                if (!isGemini4Model) {
+                    config.temperature = 0.1;
+                }
+                if (isGemini4Model) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+                } else if (modelId.includes('3.1-flash-lite')) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+                } else if (modelId.includes('gemini-3')) {
+                    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+                }
+                let finalPromptText = activePrompt;
+                if (!isGemmaModel) {
+                    config.responseSchema = SniperDataSchema;
+                } else {
+                    finalPromptText = activePrompt + "\n[MANDATORY JSON RESPONSE SCHEMA]:\n" + JSON.stringify(SniperDataSchema) + "\n\nYou must return a valid JSON object matching the above schema.\n\n";
+                }
 
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 30000);
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 36000);
 
+                try {
                     const proxyRes = await fetch('/api/gemini/analyze', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -2354,14 +2464,15 @@ Return ONLY a JSON object matching the SniperDataSchema. Do NOT add any extra te
                             model: modelId,
                             contents: [{ parts: [{ text: finalPromptText }] }],
                             config: config,
+                            singleModel: true,
+                            timeoutMs: 30000,
                             apiKey: apiKey
                         }),
                         signal: controller.signal
                     });
-                    clearTimeout(timeoutId);
                     if (!proxyRes.ok) throw new Error(`Proxy failed: ${proxyRes.status}`);
                     const data = await proxyRes.json();
-                    const text = data.text || data.candidates?.[0]?.content?.parts?.find((p: any) => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    const text = extractNonThoughtText(data);
 
                     const signal = extractJson(text);
                     if (!signal || Object.keys(signal).length === 0) {
@@ -2375,11 +2486,29 @@ Return ONLY a JSON object matching the SniperDataSchema. Do NOT add any extra te
                         throw new Error(`Invalid or degenerate model output (failed to parse): ${scanResult.reason}`);
                     }
 
+                    if (emaFilterEnabled && ema200Filter) {
+                        const lowerQ = (cleanQuery || '').toLowerCase();
+                        const asksBuy = /\b(buy|bullish|long)\b/.test(lowerQ);
+                        const asksSell = /\b(sell|bearish|short)\b/.test(lowerQ);
+                        const reqDir: 'BUY' | 'SELL' = ema200Filter.trendBias === 'BULLISH' ? 'BUY' : 'SELL';
+                        const counterRequested = (reqDir === 'BUY' && asksSell && !asksBuy) || (reqDir === 'SELL' && asksBuy && !asksSell);
+                        if (!counterRequested && signal.signal !== reqDir) {
+                            signal.signal = reqDir;
+                            signal.reasoning = [
+                                ...(Array.isArray(signal.reasoning) ? signal.reasoning : []),
+                                `📈 200 EMA Trend Filter (${ema200Filter.alignmentLabel}): Direction aligned to ${reqDir}. ${ema200Filter.whatToLookFor}`
+                            ];
+                        }
+                        signal.ema200Filter = { ...ema200Filter, enabled: emaFilterEnabled };
+                    }
+
                     autoCorrectSignalDirectionality(signal, livePrice);
                     return signal as SignalData;
-                }, getSniperPool
-            );
-        });
+                } finally {
+                    clearTimeout(timeoutId);
+                }
+            }
+        );
     } catch (err) {
         console.warn("[GeminiService] Retail model unavailable, synthesizing quantitative fallback signal:", err);
         return generateQuantitativeFallbackSignal(assetName, livePrice, derivData, style, userSettings);
@@ -2464,36 +2593,37 @@ Return your response in a structured JSON object matching the AntigravityVerdict
 - **Do not include unrelated news** or irrelevant gossip in any analyzed output.`;
 
     try {
-        return await executeLaneCall<AntigravityVerdict>(async (apiKey) => {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 35000);
+        const apiKey = await getApiKey();
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
 
-            const config = {
-                temperature: 0.7,
-                maxOutputTokens: 2048,
-                responseMimeType: "application/json",
-                responseSchema: AntigravityVerdictSchema
-            };
+        const config = {
+            maxOutputTokens: 8192,
+            responseMimeType: "application/json",
+            responseSchema: AntigravityVerdictSchema,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+        };
 
+        try {
             const proxyRes = await fetch('/api/gemini/analyze', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    model: 'gemini-2.5-flash',
+                    model: 'gemini-4-hydrogen',
                     contents: [{ parts: [{ text: prompt }] }],
                     config: config,
+                    timeoutMs: 30000,
                     apiKey: apiKey
                 }),
                 signal: controller.signal
             });
-            clearTimeout(timeoutId);
 
             if (!proxyRes.ok) {
                 throw new Error(`Proxy failed with status ${proxyRes.status}`);
             }
 
             const data = await proxyRes.json();
-            const text = data?.text || data?.candidates?.[0]?.content?.parts?.find((p: any) => p.text && !p.thought)?.text || data?.candidates?.[0]?.content?.parts?.[0]?.text;
+            const text = extractNonThoughtText(data);
             const parsed = extractJson(text);
             if (!parsed) throw new Error("Failed to parse Antigravity verdict JSON.");
 
@@ -2505,7 +2635,9 @@ Return your response in a structured JSON object matching the AntigravityVerdict
             }
 
             return parsed as AntigravityVerdict;
-        }, getAntigravityPool);
+        } finally {
+            clearTimeout(timeoutId);
+        }
     } catch (err) {
         console.warn("[GeminiService] Antigravity model call failed, generating deterministic institutional audit:", err);
         const resolvedSignal = (initialAnalysis?.signal || retailSignal?.signal || 'BUY').toUpperCase();
@@ -2526,6 +2658,86 @@ Return your response in a structured JSON object matching the AntigravityVerdict
     }
 }
 
+function buildStreamingPriceActionSummary(derivData: any, assetName: string): string {
+    const livePrice = Number(derivData?.price || 0);
+    const decimals = livePrice > 1000 ? 2 : livePrice > 10 ? 4 : 5;
+    const fmt = (n: any) => {
+        const v = Number(n);
+        return Number.isFinite(v) ? v.toFixed(decimals) : 'N/A';
+    };
+    const formatTfLabel = (g: any) => {
+        const str = String(g || '');
+        if (/^(M|H|D|W)\d+/i.test(str)) return str.toUpperCase();
+        const sec = Number(g);
+        switch (sec) {
+            case 60: return 'M1';
+            case 180: return 'M3';
+            case 300: return 'M5';
+            case 900: return 'M15';
+            case 1800: return 'M30';
+            case 3600: return 'H1';
+            case 14400: return 'H4';
+            case 86400: return 'D1';
+            case 604800: return 'W1';
+            default: return sec ? `${sec}s` : 'TF';
+        }
+    };
+
+    const summarizeTimeframe = (label: string, tfObj: any, barCountToShow: number) => {
+        const candles = Array.isArray(tfObj?.candles) ? tfObj.candles : [];
+        if (candles.length === 0) return `- ${label}: No streaming candles received.`;
+        const tfName = formatTfLabel(tfObj?.granularity);
+        const slice = candles.slice(-Math.min(60, candles.length));
+        const highs = slice.map((c: any) => Number(c.high));
+        const lows = slice.map((c: any) => Number(c.low));
+        const periodHigh = Math.max(...highs);
+        const periodLow = Math.min(...lows);
+        const firstClose = Number(slice[0].close || slice[0].open);
+        const lastCandle = slice[slice.length - 1];
+        const lastClose = Number(lastCandle.close);
+        const netPct = firstClose > 0 ? (((lastClose - firstClose) / firstClose) * 100).toFixed(3) : '0.000';
+        const range = periodHigh - periodLow;
+        const posPct = range > 0 ? Math.round(((lastClose - periodLow) / range) * 100) : 50;
+        const zoneTag = posPct >= 62 ? 'PREMIUM' : posPct <= 38 ? 'DISCOUNT' : 'EQUILIBRIUM';
+
+        // Compare recent halves for HH/HL vs LH/LL swing progression
+        const mid = Math.floor(slice.length / 2);
+        const early = slice.slice(0, mid);
+        const late = slice.slice(mid);
+        let swingStructure = 'CONSOLIDATING';
+        if (early.length >= 3 && late.length >= 3) {
+            const eHigh = Math.max(...early.map((c: any) => Number(c.high)));
+            const eLow = Math.min(...early.map((c: any) => Number(c.low)));
+            const lHigh = Math.max(...late.map((c: any) => Number(c.high)));
+            const lLow = Math.min(...late.map((c: any) => Number(c.low)));
+            if (lHigh > eHigh && lLow >= eLow) swingStructure = 'BULLISH (HH / HL)';
+            else if (lLow < eLow && lHigh <= eHigh) swingStructure = 'BEARISH (LH / LL)';
+            else if (lHigh > eHigh && lLow < eLow) swingStructure = 'EXPANSION / VOLATILE SWEEP';
+        }
+
+        const recentBars = candles.slice(-barCountToShow).map((c: any) =>
+            `[O:${fmt(c.open)},H:${fmt(c.high)},L:${fmt(c.low)},C:${fmt(c.close)}]`
+        ).join(';');
+
+        return `- **${label} (${tfName}, ${candles.length} streamed bars)** | Structure: ${swingStructure} | Window Range: ${fmt(periodLow)}–${fmt(periodHigh)} (Price @ ${posPct}% [${zoneTag}], Net: ${Number(netPct) >= 0 ? '+' : ''}${netPct}%)
+  Recent ${Math.min(barCountToShow, candles.length)} OHLC Candles: ${recentBars}`;
+    };
+
+    const mtf = derivData?.multiTimeframe;
+    const bidAsk = (derivData?.bid && derivData?.ask)
+        ? `Bid: ${fmt(derivData.bid)} | Ask: ${fmt(derivData.ask)} | Spread: ${fmt(Math.abs(Number(derivData.ask) - Number(derivData.bid)))}`
+        : `Spot: ${fmt(livePrice)}`;
+    const tickSummary = Array.isArray(derivData?.ctraderTicks) && derivData.ctraderTicks.length > 0
+        ? ` | Live L2 Ticks Captured: ${derivData.ctraderTicks.length}`
+        : '';
+
+    return `**LIVE STREAMING PRICE ACTION DATA (${assetName} via ${derivData?.usedBroker || 'Deriv'}):**
+- Current Stream Price: ${fmt(livePrice)} (${bidAsk}${tickSummary})
+${mtf?.htf ? summarizeTimeframe('Higher Timeframe (HTF Bias)', mtf.htf, 12) : ''}
+${mtf?.confirm ? summarizeTimeframe('Confirmation Timeframe (Structure)', mtf.confirm, 12) : ''}
+${mtf?.entry ? summarizeTimeframe('Entry Timeframe (Execution)', mtf.entry, 16) : (derivData?.candles ? summarizeTimeframe('Entry Timeframe (Execution)', { granularity: 900, candles: derivData.candles }, 16) : '')}`;
+}
+
 export async function generateSniperLiveSignal(
     query: string,
     style: TradingStyle,
@@ -2535,7 +2747,7 @@ export async function generateSniperLiveSignal(
     advancedQuantSignal?: any,
     userSettings?: UserSettings,
     regime?: MarketRegime,
-    antigravityVerdict?: AntigravityVerdict,
+    _disabledAntigravityVerdict?: AntigravityVerdict,
     selectedModel?: string
 ): Promise<SignalData> {
     const livePrice = derivData?.price || 0;
@@ -2545,18 +2757,39 @@ export async function generateSniperLiveSignal(
     const cleanQueryForLLM = cleanBrokerQuery(strippedQuery);
 
     const isDeepThinking = !!userSettings?.deepThinking;
-    const baseModels = SNIPER_MODELS; // [gemini-3.5-flash-lite, gemini-3.1-flash-lite]
-    const chosenModel = selectedModel || 'gemini-3.5-flash-lite';
-    const models = [
-        chosenModel,
-        ...baseModels.filter(m => m !== chosenModel)
-    ];
+    const isAutoSelect = !selectedModel || selectedModel === 'auto-select' || selectedModel.toLowerCase().includes('auto');
+    const baseModels = SNIPER_MODELS.filter(m => m !== 'auto-select');
+    const chosenModel = isAutoSelect ? 'gemini-4-hydrogen' : selectedModel;
+    const models = isAutoSelect
+        ? baseModels
+        : [chosenModel, ...baseModels.filter(m => m !== chosenModel)];
 
     const timeframesContext = derivData?.multiTimeframe ? `
 **SELECTED TIMEFRAMES FOR ANALYSIS:**
 - Entry Timeframe: ${derivData.multiTimeframe.entry?.granularity}s
 - Confirmation Timeframe: ${derivData.multiTimeframe.confirm?.granularity}s
 - Higher Timeframe: ${derivData.multiTimeframe.htf?.granularity}s
+` : '';
+
+    const streamingPriceActionContext = buildStreamingPriceActionSummary(derivData, assetName);
+    const emaFilterEnabled = userSettings?.sniperEma200Filter !== false;
+    const ema200Filter = quantData?.ema200Filter || computeEma200TrendFilter(
+        derivData?.candles || derivData?.multiTimeframe?.entry?.candles || [],
+        derivData?.multiTimeframe?.confirm?.candles,
+        derivData?.multiTimeframe?.htf?.candles,
+        assetName
+    );
+    const ema200PromptBlock = ema200Filter ? `
+**6-TOOL MULTI-INDICATOR TREND CONFLUENCE (100 EMA + 200 EMA — ${emaFilterEnabled ? 'ACTIVE ENFORCEMENT' : 'ADVISORY ONLY'}):**
+- Filter Status: ${emaFilterEnabled ? 'ENABLED (Strictly trade WITH the 100/200 EMA & Multi-Tool trend unless user explicitly requests counter-trend)' : 'DISABLED (Advisory macro reference)'}
+- Alignment Summary: ${ema200Filter.alignmentLabel} (${ema200Filter.alignedTimeframes}/${ema200Filter.totalTimeframes} TFs aligned | Bars Analyzed: ${ema200Filter.barsAnalyzed || 'N/A'})
+- 200 EMA Anchor Levels: Entry 200 EMA = ${ema200Filter.entryEma200.toFixed(5)} (${ema200Filter.pricePosition}, Slope: ${ema200Filter.slope})${ema200Filter.confirmEma200 ? ` | Confirm 200 EMA = ${ema200Filter.confirmEma200.toFixed(5)}` : ''}${ema200Filter.htfEma200 ? ` | HTF 200 EMA = ${ema200Filter.htfEma200.toFixed(5)}` : ''}
+- 100 EMA Anchor Levels: Entry 100 EMA = ${ema200Filter.entryEma100?.toFixed(5) || 'N/A'} (${ema200Filter.ema100Position || 'N/A'}, Slope: ${ema200Filter.ema100Slope || 'N/A'})${ema200Filter.confirmEma100 ? ` | Confirm 100 EMA = ${ema200Filter.confirmEma100.toFixed(5)}` : ''}${ema200Filter.htfEma100 ? ` | HTF 100 EMA = ${ema200Filter.htfEma100.toFixed(5)}` : ''}
+- Additional Trend Tools: EMA Stack (50/100/200) = ${ema200Filter.emaStackBias || 'MIXED'} | ADX(14) = ${ema200Filter.adx ?? 'N/A'} (+DI ${ema200Filter.plusDI ?? 0} / -DI ${ema200Filter.minusDI ?? 0}) | SuperTrend(10,3) = ${ema200Filter.supertrendBias || 'N/A'} | LinearReg(50) = ${ema200Filter.regressionBias || 'N/A'}
+- Tool Votes Breakdown: ${ema200Filter.toolsBreakdown?.map(t => `${t.name}: ${t.bias} (${t.detail})`).join(' | ') || 'N/A'}
+- Live Price vs 200 EMA: ${ema200Filter.pricePosition} (${ema200Filter.distancePercent >= 0 ? '+' : ''}${ema200Filter.distancePercent.toFixed(2)}% from Entry 200 EMA)
+- Allowed Setup Direction: ${ema200Filter.allowedDirection}
+- EXACTLY WHAT TO LOOK FOR: ${ema200Filter.whatToLookFor}
 ` : '';
 
     // CRITICAL DATA STARVATION CHECK
@@ -2573,7 +2806,7 @@ export async function generateSniperLiveSignal(
              takeProfits: [0, 0],
              confidence: 0,
              reasoning: [
-                 `⚠️ DATA STARVATION ERROR: The quant engine was unable to fetch any live pricing or historical data for ticker symbol "${assetName}". Because the Engine had a true price of 0.00, we forcefully veto the setup rather than allowing hallucinated coordinates.`
+                 `⚠️ DATA STARVATION ERROR: The streaming pipeline was unable to fetch live pricing or candle history for "${assetName}". We veto the setup rather than hallucinating levels.`
              ],
              confluenceMatrix: {
                  reasoning: `⚠️ DATA STARVATION ERROR.`
@@ -2582,45 +2815,29 @@ export async function generateSniperLiveSignal(
     }
 
     const quantContext = quantData ? `
-**ADVANCED AUTO-SELECTED QUANT STRATEGY SIGNAL:**
+${streamingPriceActionContext}
+
+**STRUCTURAL ENGINE ALIGNMENT:**
 ${advancedQuantSignal ? `
-- **Selected Strategy Name**: ${advancedQuantSignal.strategyName || advancedQuantSignal.strategy || 'UNKNOWN'}
-- **Strategy Suitability Score**: ${advancedQuantSignal.suitabilityScore || 100}%
-- **Suitability Rationale**: ${advancedQuantSignal.suitabilityRationale || 'Auto-selected based on asset and regime alignment.'}
-- **Signal**: ${advancedQuantSignal.signal}
-- **Grade/Tier**: ${advancedQuantSignal.tier} (Score: ${advancedQuantSignal.totalScore}/100)
-- **Breakdown**: ${advancedQuantSignal.scoreBreakdown?.join('\\n  * ')}
-- **Entry Zone**: ${advancedQuantSignal.entry}
-- **Stop Loss**: ${advancedQuantSignal.stopLoss}
-- **Take Profits**: TP1: ${advancedQuantSignal.tp1}, TP2: ${advancedQuantSignal.tp2}, TP3: ${advancedQuantSignal.tp3}
-` : 'NO ACTIVE ADVANCED QUANT SIGNAL'}
+- **Structural Regime Profile**: ${advancedQuantSignal.strategyName || advancedQuantSignal.strategy || 'PRICE_ACTION_STRUCTURE'}
+- **Alignment Score**: ${advancedQuantSignal.suitabilityScore || 100}%
+- **Signal**: ${advancedQuantSignal.signal} (Grade: ${advancedQuantSignal.tier}, Score: ${advancedQuantSignal.totalScore}/100)
+- **Key Structure Notes**: ${advancedQuantSignal.scoreBreakdown?.join('\\n  * ')}
+- **Reference Levels**: Entry ${advancedQuantSignal.entry} | SL ${advancedQuantSignal.stopLoss} | TP1 ${advancedQuantSignal.tp1} | TP2 ${advancedQuantSignal.tp2}
+` : 'Direct Live-Stream Price Action & Market Structure Evaluation Active'}
 
-${antigravityVerdict ? `
-**LONG-TERM INSTITUTIONAL MACRO RESEARCH (ANTIGRAVITY DEVIL'S ADVOCATE VERDICT):**
-- **Verdict**: ${antigravityVerdict.verdict}
-- **Confidence**: ${antigravityVerdict.confidence}%
-- **Matched QuantConnect Strategy**: ${antigravityVerdict.quantConnectStrategyId}
-- **Identified Structural/Orderflow Flaws**:
-${antigravityVerdict.flawsFound?.map((f: string) => `  * ${f}`).join('\n') || '  * None'}
-- **Dynamic Sizing Guidance**: Multiplier: ${antigravityVerdict.dynamicLotMultiplier} | R:R: ${antigravityVerdict.dynamicRiskReward}
-- **Executive Summary**: ${antigravityVerdict.executiveSummary}
-
-**DEEP ANTIMARKET ANALYSIS REPORT:**
-${antigravityVerdict.deepAnalysisMarkdown}
-
-*CRITICAL MANDATE*: The Antigravity Agent has conducted deep, multi-timeframe analysis across 1,000 candles to find flaws and invalidate/confirm setups. You MUST heavily weight this devil's advocate context. If the Antigravity Agent raised serious flaws or confirmed a direction (PROCEED_BUY / PROCEED_SELL), you MUST NOT flip direction to a counter-trend trade based on single M1 candle noise. Maintain strict directional alignment with the Antigravity Verdict and Quantitative Signal!
-` : ''}
 ${learnedStrategies && learnedStrategies.length > 0 ? `
 **ACTIVE LEARNED STRATEGIES & NEURAL LESSONS (APPLY THESE STRICTLY):**
 ${learnedStrategies.join('\n')}
-*These rules are derived from real trading history. You MUST strictly obey them. If a setup violates these learned rules, VETO the trade.*
+*These rules are derived from real trading history. You MUST strictly obey them.*
 ` : ''}
 ${timeframesContext}
 **ALGORITHMIC QUANT ENGINE DATA (MATHEMATICAL FACTS):**
+${ema200PromptBlock}
 - Trend Bias: ${quantData.trend}
 - Mathematical Regime: ${quantData.regime || 'UNKNOWN'}
-- EMA 20: ${quantData.ema20} | EMA 50: ${quantData.ema50} | EMA 200: ${quantData.ema200}
-- Current RSI: ${quantData.rsi}
+- EMA 20: ${quantData.ema20} | EMA 50: ${quantData.ema50} | EMA 100: ${quantData.ema100 || ema200Filter?.entryEma100 || 'N/A'} | EMA 200: ${quantData.ema200}
+- Current RSI: ${quantData.rsi} | ADX(14): ${quantData.adx || ema200Filter?.adx || 'N/A'} | SuperTrend: ${quantData.supertrendBias || ema200Filter?.supertrendBias || 'N/A'}
 - Last Swing High: ${quantData.lastSwingHigh} | Last Swing Low: ${quantData.lastSwingLow}
 - BOS Structure: ${quantData.smcStructuresSummary?.bos?.label || (quantData.bos ? 'YES' : 'NO')}
 - CHoCH Structure: ${quantData.smcStructuresSummary?.choch?.label || (quantData.choch ? 'YES' : 'NO')}
@@ -2761,21 +2978,22 @@ ${quantData.orderflowMetrics?.l2Metrics ? `
 
 *CRITICAL MATH COMPLIANCE INSTRUCTIONS:*
 - **STRICT PRICE BOUNDS (NO GUESSING):** You are strictly FORBIDDEN from guessing random Stop Loss and Take Profit levels based on visual charting habits. 
-- You MUST anchor your Stop Loss EXACTLY using the engine mathematical SL or the Monte Carlo bounds (Lower Bound for BUY, Upper Bound for SELL). 
+- You MUST anchor your Stop Loss using the engine mathematical SL or the Monte Carlo bounds (Lower Bound for BUY, Upper Bound for SELL), ensuring adequate breathing room.
+- **BALANCED & BREATHING STOP LOSS (NEVER SUFFOCATINGLY TIGHT):** Ensure your Stop Loss distance is at least a little bit open rather than too tight. Never set micro-stops (e.g. 3-5 pips or $1 on Gold) that get knocked out by natural spreads or noise. Give the trade healthy breathing space (at least 1.5x - 2.0x ATR or structural swing invalidation).
 - **CLOSE & ACHIEVABLE R:R RATIO TARGETS (HIGH HIT-RATE CALIBRATION):** For the Sniper page and live executions, you MUST design close, achievable Take Profit targets so price does NOT take forever to hit TP or pull back into SL.
   - Set Take Profit 1 (TP1) at **1:1.0 to 1:1.2 RR** to quickly lock in initial profits on the first impulse move and immediately enable moving SL to breakeven.
   - Set Take Profit 2 (TP2) at **1:1.8 to 1:2.0 RR** as the primary intraday session target.
   - Set Take Profit 3 (TP3) at **1:2.5 to 1:2.8 RR** as a structural runner.
-  - Do NOT set distant or extreme Take Profit targets that take hours/days to hit. Keep targets tight, surgical, and realistic for immediate intraday execution.
+  - Do NOT set distant or extreme Take Profit targets that take hours/days to hit. Keep targets realistic for immediate intraday execution.
 - Your Take Profits MUST align with Expected Median Price, the 1:1.2 to 1:2.0 target, and the structural Liquidity targets provided. If a user asks for statistical/mathematical projections, ONLY use the Monte Carlo bounds.
-- **BINARY DECISION MATRIX:** The Quant Engine and Antigravity Research have analyzed displacement, orderbook depth, and macro structure. If the Antigravity Research or Advanced Engine Signal gives a confirmed direction (e.g., PROCEED_SELL or SELL), you MUST output exactly that directional bias ("SELL"). Do NOT issue a counter-trend signal based on single-candle M1 lower/upper wicks. Align the final execution card with the higher-timeframe institutional bias!
-- **NO NEUTRAL RULE:** Neutrality is a failure state. If the mathematical logic states BUY or SELL, your response MUST be BUY or SELL. You may not choose Neutral unless the engine explicitly gives Neutral.
+- **PURE PRICE ACTION & STRUCTURAL ALIGNMENT MATRIX:** Base your directional decision strictly on the live streaming OHLC price action, 200 EMA Trend Filter, Higher-Timeframe & Entry-Timeframe Trend alignment, BOS/CHoCH swing structure, Order Blocks, Fair Value Gaps, and Liquidity Sweeps. ${emaFilterEnabled && ema200Filter ? `When the 200 EMA Trend Filter is active (${ema200Filter.allowedDirection}), focus exclusively on setups matching what to look for (${ema200Filter.whatToLookFor}) unless the user explicitly demands a counter-trend setup.` : ''} Do NOT issue a counter-trend signal based on single-candle M1 wick noise unless a confirmed Change of Character (CHoCH) + displacement close is visible in the live stream.
+- **NO NEUTRAL RULE:** Neutrality is a failure state. If the trend and market structure indicate BUY or SELL, your response MUST be BUY or SELL. You may not choose Neutral unless the streaming market is closed or structurally unreadable.
 - **EXECUTION COMPLIANCE:** If the ENGINE MANDATED EXECUTION is "LIMIT", you MUST use Pending Orders ("Buy Limit" or "Sell Limit") instead of Market Execution to protect against overextension traps.
-- **GRADE PENALTY:** If the Grade is "C", you MUST warn the user about the low confluence but provide the best possible execution setup if forced by the query.
-- **LONDON/EUR PROTECTION:** If the asset is UK100, FTSE, or EUR-based and the session is LONDON, you MUST prioritize the Mathematical Strict SL provided (${quantData.mathematicalSL}).
-- You MUST use the **Mathematical Strict SL** provided above (${quantData.mathematicalSL}) or something very close to it. It already accounts for the Displacement wick and ATR noise.
-- **UK100 PROFIT ACCELERATOR:** For UK100, TP1 should be set aggressively at the first local friction point to ensure profits are locked in during volatile London moves.
-` : '';
+- **GRADE PENALTY:** If the Grade is "C", warn the user about reduced structural confluence while still providing the cleanest structural entry/invalidation setup.
+- **LONDON/EUR PROTECTION:** If the asset is UK100, FTSE, or EUR-based and the session is LONDON, prioritize the Mathematical Strict SL provided (${quantData.mathematicalSL}) anchored beyond structural noise.
+- You MUST use the **Mathematical Strict SL** provided above (${quantData.mathematicalSL}) or anchor directly behind the invalidating structural swing high/low with proper ATR breathing room.
+- **UK100 PROFIT ACCELERATOR:** For UK100, TP1 should be set conservatively at the first local structural friction point to lock in profits quickly during volatile London swings.
+` : `${streamingPriceActionContext}\n${ema200PromptBlock}`;
 
     const date = new Date();
     const isWeekend = date.getDay() === 0 || date.getDay() === 6; // Sunday or Saturday
@@ -2826,8 +3044,8 @@ Historical performance shows traditional models fail today. Activating **ADAPTIV
 - **DAY TRADING:** For day trading setups, your EXCLUSIVE objective is catching SPIKES in the dominant direction (Buy for Boom, Sell for Crash). You MUST NOT catch candles when day trading.
 ` : "";
 
-    const prompt = `[SYSTEM: NEW SNIPER SESSION. CURRENT LOCAL TIME: ${currentTime}]
-System Role: You are a High-Frequency Institutional Execution Bot.
+    const prompt = `[SYSTEM: NEW SNIPER PURE PRICE ACTION SESSION. CURRENT LOCAL TIME: ${currentTime}]
+System Role: You are an Elite Pure Price Action, Multi-Timeframe Trend & Market Structure Execution Analyst. Analyze ONLY the live streaming candle data, structural swings (HH/HL/LH/LL), BOS/CHoCH breaks, Supply/Demand Order Blocks, Fair Value Gaps, Liquidity Sweeps, EMA trend alignment, and candlestick confirmations provided below.
 
 Data:
 ${quantContext}
@@ -2847,7 +3065,7 @@ ${style.includes('scalping') ? `
 - CONFIRMATION TIMEFRAME: 15min
 - STRUCTURE/CONTEXT: 1hr (Use for trend and major levels)
 - **PROP FIRM SCALPING MANDATE**: To achieve consistent daily targets, you must hunt for a quick "scalp" displacement leg and secure the daily target.
-- **RISK TO REWARD SHIFT**: Shift the mathematical engine to high precision with CLOSE, FAST-TO-HIT TARGETS. Target **1:1.0 to 1:1.2 for TP1**, **1:1.8 to 1:2.0 for TP2**, and **1:2.5 for TP3**, optimizing for a **75-85% win rate**. Do NOT use excessively wide stop losses or distant targets.` :
+- **RISK TO REWARD SHIFT**: Shift the mathematical engine to high precision with CLOSE, FAST-TO-HIT TARGETS. Target **1:1.0 to 1:1.2 for TP1**, **1:1.8 to 1:2.0 for TP2**, and **1:2.5 for TP3**, optimizing for a **75-85% win rate**. Do NOT use excessively wide stop losses or distant targets, but keep the Stop Loss at least a little bit open with adequate breathing room (avoid suffocatingly tight 3-5 pip stops) to withstand normal market spread and minor fluctuations.` :
             style.includes('day trading') ? `
 - ENTRY TIMEFRAMES: 15min, 30min, 1hr (Prioritize for entry confirmation)
 - STRUCTURE/CONTEXT: 4hrs (Use for daily bias and institutional zones)` :
@@ -2858,7 +3076,7 @@ ${style.includes('scalping') ? `
 **MEAN REVERSION & HIGH WIN-RATE OPTIMIZATION (THE MATH OF SCALPING):**
 ${style.includes('scalping') ? `
 1. **THE "ONE AND DONE" TARGET:** To win every day and protect prop firm accounts, you must secure a daily target and close exposure. You hunt for a quick "scalp" displacement leg or a short-term rotation back to the average.
-2. **HIGH WIN RATE (75-85%):** You MUST aim for close, realistic Risk-to-Reward ratios (TP1 at 1:1.0 - 1:1.2) to ensure high statistical probability of price reaching Take Profit 1 swiftly before market structure reverses. Stop loss must be tightly calibrated around structural invalidation.
+2. **HIGH WIN RATE (75-85%):** You MUST aim for close, realistic Risk-to-Reward ratios (TP1 at 1:1.0 - 1:1.2) to ensure high statistical probability of price reaching Take Profit 1 swiftly before market structure reverses. Stop loss must have healthy breathing room (never overly tight) anchored safely around structural invalidation.
 3. **PRICE LEVEL MEAN REVERSION (Category 1):** Use dynamic Z-scores, Bollinger Bands, and RSI/Stochastic overextensions. If price wicks outside the 3rd Standard Deviation band and oscillators flash overbought/oversold, generate a "Sniper Entry Range".
 4. **RETURN MEAN REVERSION (Category 2):** Track behavioral overreaction. Scan for high-displacing institutional "Signature Legs" where price moves out of bounds in a single session. Fade the overextension for a liquidity pullback.
 5. **REGIME-DEPENDENT KILL SWITCH:** If the market regime is "Highly Trending" or breaking out into a heavy one-way institutional trend, you MUST DEACTIVATE mean reversion signals and output a setup that aligns with the trend (or output NEUTRAL to avoid catching a falling knife).
@@ -2886,7 +3104,7 @@ ${style.includes('scalping') ? `
     - Break of Structure (BOS) / Change of Character (CHoCH)
     - Liquidity Pools (Equal Highs/Lows)
 8. **DECISIVE BIAS MANDATE:** You are STRICTLY FORBIDDEN from issuing a 'NEUTRAL' signal. You MUST choose a side (BUY or SELL) based on the dominant market structure and institutional flow.
-9. **SHORT INTRADAY MOVES (15m/1H):** You are actively encouraged to capture short, highly-probable momentum shifts and reaction bounces on the 15-minute and 1-hour timeframes. You do not need to wait for macro shifts. A clean liquidity sweep, order block tap, or FVG fill on the 15m/1H is a highly valid setup for a short, surgical trade with tight Risk/Reward (using tighter Stop Loss and conservative Take Profits reflecting the intraday structural swing).
+9. **SHORT INTRADAY MOVES (15m/1H):** You are actively encouraged to capture short, highly-probable momentum shifts and reaction bounces on the 15-minute and 1-hour timeframes. You do not need to wait for macro shifts. A clean liquidity sweep, order block tap, or FVG fill on the 15m/1H is a highly valid setup for a short, surgical trade with well-calibrated Risk/Reward (using balanced, breathing Stop Loss and conservative Take Profits reflecting the intraday structural swing).
 10. **CANDLESTICK PATTERN RECOGNITION & CONFIRMATION:** You MUST perform candlestick pattern recognition on the chart structure and include identified patterns (e.g. Bullish Engulfing, Hammer, Shooting Star, etc.) in the 'candlestickPatterns' array. You MUST also identify and specify a key confirmation pattern (e.g., Wick rejection, Engulfing candle, MSS, or Order Block tap) in the 'confirmationPattern' string.
 
 **CRITICAL DATA (SMC BASIS):**
@@ -2910,10 +3128,11 @@ You MUST localize the exact text outputs inside fields such as "reasoning", "bia
 1. **MATHEMATICAL CONFIDENCE SCORING:** Your confidence score MUST be explicitly calculated based on confluence, not chosen randomly. 
    - Base score: start at 50%.
    - +10% if Trend Bias aligns perfectly.
+   - +5% if setup strictly obeys the 200 EMA Trend Filter ("What To Look For").
    - +10% if Displacement is YES.
    - +10% if Current Price is in OTE (Optimal Trade Entry) or valid Premium/Discount zone.
    - +5% if BOS/CHoCH confirms the direction.
-   - Penalties: Deduct heavily (-20%) if trading against HTF Bias or outside of optimal zones.
+   - Penalties: Deduct heavily (-20%) if trading against HTF Bias / 200 EMA Trend or outside of optimal zones.
    - CAP: Your final score MUST NOT exceed 85% to reflect inherent market risk.
 2. **TIMEFRAME PRECISION & ACTIVE VISUAL SYNCHRONIZATION:** Your selected \`timeframe\` output must be perfectly synchronized with the market structure:
     - If the style is Scalping, you MUST output '5m' or '3m' as the timeframe, never '15m'.
@@ -2925,8 +3144,8 @@ You MUST localize the exact text outputs inside fields such as "reasoning", "bia
    - **Pending Orders / Trapping:** If the current price is floating in the middle of a range, or approaching a key level but hasn't swept liquidity yet, you MUST use Pending Orders ("Buy Limit", "Sell Limit", "Buy Stop", "Sell Stop"). Set the entry range to the precise mathematical boundary of the target quant zone.
    - **Time-Weighted Structural Breaks:** Avoid entering at the very start of a major session if there's no volume.
    - **Volatility Stop Buffers:** The Stop Loss MUST incorporate an algorithmic Z-Score or ATR buffer to immune the trade against spread widening and stop hunts.
-4. **INTELLIGENT & TIGHT STOP LOSS:** 
-   - Use "Structural Invalidation" points. Protect against noise but keep it surgical.
+4. **BALANCED & BREATHING STOP LOSS (NEVER OVERLY TIGHT):** 
+   - Use "Structural Invalidation" points with open breathing room. Never choke the trade with ultra-tight micro-stops (e.g., 3-5 pips or $1 on Gold). Ensure the Stop Loss distance is at least a little bit open (minimum 1.5x - 2.0x ATR or standard institutional buffer beyond the invalidation level) so natural spread and noise do not trigger premature stop-outs.
    - **Neural Precision:** In your reasoning, provide deep, institutional-grade logic for your SL placement. Explain why it separates you from retail "noise" and prevents fake breakouts.
 5. **SOLID REASONING & ALGORITHMIC FADE:** Your reasoning MUST be extremely robust. Explain exactly how this setup mathematically fades retail behavior (e.g., catching false breakouts via limit orders) and aligns with the dominant Smart Money order book imbalance.
 6. **POSITION MANAGEMENT & LOT SIZING:**
@@ -3018,72 +3237,90 @@ JSON Structure:
 - **Do not include unrelated news** or irrelevant gossip in any analyzed output.`;
 
     try {
-        return await executeLaneCall<SignalData>(async (apiKey) => {
-            return await runWithModelFallback<SignalData>(
-                models,
-                async (modelId) => {
-                    const isGemmaModel = modelId.toLowerCase().includes('gemma');
-                    const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
-                    const config: any = {
-                        temperature: 0.1,
-                        maxOutputTokens: isGemmaModel ? 900 : 2048,
-                        responseMimeType: "application/json"
+        const apiKey = await getApiKey();
+        return await runWithModelFallback<SignalData>(
+            models,
+            async (modelId) => {
+                const isGemmaModel = modelId.toLowerCase().includes('gemma');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const isLite = modelId.toLowerCase().includes('lite');
+                const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
+                const config: any = {
+                    maxOutputTokens: isGemmaModel ? 2048 : 8192,
+                    responseMimeType: "application/json"
+                };
+                if (!isGemini4Model) {
+                    config.temperature = 0.1;
+                }
+                let finalPromptText = activePrompt;
+                if (!isGemmaModel) {
+                    config.responseSchema = SniperDataSchema;
+                } else {
+                    finalPromptText = activePrompt + "\n[MANDATORY JSON RESPONSE SCHEMA]:\n" + JSON.stringify(SniperDataSchema) + "\n\nYou must return a valid JSON object matching the above schema.\n\n";
+                }
+
+                if (isDeepThinking && (modelId.includes('pro') || modelId.includes('thinking') || isGemini4Model)) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.HIGH
                     };
-                    let finalPromptText = activePrompt;
-                    if (!isGemmaModel) {
-                        config.responseSchema = SniperDataSchema;
-                    } else {
-                        finalPromptText = activePrompt + "\n[MANDATORY JSON RESPONSE SCHEMA]:\n" + JSON.stringify(SniperDataSchema) + "\n\nYou must return a valid JSON object matching the above schema.\n\n";
+                } else if (isGemini4Model) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.LOW
+                    };
+                } else if (modelId.includes('3.1-flash-lite')) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.MINIMAL
+                    };
+                } else if (modelId.includes('gemini-3')) {
+                    config.thinkingConfig = {
+                        thinkingLevel: ThinkingLevel.LOW
+                    };
+                }
+
+                const perModelServerTimeoutMs = 30000;
+                const perModelClientAbortMs = 36000;
+                let text = '';
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), perModelClientAbortMs);
+
+                try {
+                    const proxyRes = await fetch('/api/gemini/analyze', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            model: modelId,
+                            contents: [{ parts: [{ text: finalPromptText }] }],
+                            config: config,
+                            singleModel: true,
+                            timeoutMs: perModelServerTimeoutMs,
+                            apiKey: apiKey
+                        }),
+                        signal: controller.signal
+                    });
+
+                    if (!proxyRes.ok) {
+                        let errMsg = `Proxy failed: ${proxyRes.status}`;
+                        try {
+                            const errData = await proxyRes.json();
+                            if (errData?.details || errData?.error) errMsg = errData.details || errData.error;
+                        } catch {}
+                        throw new Error(errMsg);
                     }
 
-                    if (isDeepThinking && (modelId.includes('pro') || modelId.includes('thinking'))) {
-                        config.thinkingConfig = {
-                            thinkingLevel: ThinkingLevel.HIGH
-                        };
+                    const data = await proxyRes.json();
+                    text = extractNonThoughtText(data);
+                    if (!text) {
+                        const finishReason = data.candidates?.[0]?.finishReason;
+                        throw new Error(`Empty response from model. Finish reason: ${finishReason || 'Unknown'}`);
                     }
+                } finally {
+                    clearTimeout(timeoutId);
+                }
 
-                    let text = '';
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 45000);
-
-                    try {
-                        const proxyRes = await fetch('/api/gemini/analyze', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                model: modelId,
-                                contents: [{ parts: [{ text: finalPromptText }] }],
-                                config: config,
-                                apiKey: apiKey
-                            }),
-                            signal: controller.signal
-                        });
-                        clearTimeout(timeoutId);
-
-                        if (!proxyRes.ok) {
-                            let errMsg = `Proxy failed: ${proxyRes.status}`;
-                            try {
-                                const errData = await proxyRes.json();
-                                if (errData?.details || errData?.error) errMsg = errData.details || errData.error;
-                            } catch {}
-                            throw new Error(errMsg);
-                        }
-
-                        const data = await proxyRes.json();
-                        text = data.text || data.candidates?.[0]?.content?.parts?.find((p: any) => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                        if (!text) {
-                            const finishReason = data.candidates?.[0]?.finishReason;
-                            throw new Error(`Empty response from model. Finish reason: ${finishReason || 'Unknown'}`);
-                        }
-                    } catch (e: any) {
-                        clearTimeout(timeoutId);
-                        throw e;
-                    }
-
-                    const signal = extractJson(text);
-                    if (!signal || Object.keys(signal).length === 0) {
-                        throw new Error(`Failed to parse valid JSON from ${modelId} response.`);
-                    }
+                const signal = extractJson(text);
+                if (!signal || Object.keys(signal).length === 0) {
+                    throw new Error(`Failed to parse valid JSON from ${modelId} response.`);
+                }
 
                     // AI SLOP & REPETITION DETECTOR
                     const scanResult = scanObjectForIssues(signal);
@@ -3155,7 +3392,7 @@ JSON Structure:
                     originalReasoning = [...signal.reasoning];
                 } else if (typeof signal.reasoning === 'string') {
                     try {
-                        const parsed = JSON.parse(signal.reasoning);
+                        const parsed = extractAndRepairJson(signal.reasoning);
                         if (Array.isArray(parsed)) originalReasoning = parsed;
                         else originalReasoning = [signal.reasoning];
                     } catch (e) {
@@ -3189,9 +3426,25 @@ JSON Structure:
 
                 // --- FINAL SNIPER CONSTRAINTS ---
                 let enforcedByEngine = false;
+                const lowerQuery = (cleanQueryForLLM || '').toLowerCase();
+                const userExplicitlyAskedBuy = /\b(buy|bullish|long)\b/.test(lowerQuery);
+                const userExplicitlyAskedSell = /\b(sell|bearish|short)\b/.test(lowerQuery);
+                const emaAllowedDirection: 'BUY' | 'SELL' | null = (emaFilterEnabled && ema200Filter)
+                    ? (ema200Filter.trendBias === 'BULLISH' ? 'BUY' : 'SELL')
+                    : null;
+                const userExplicitlyDemandsCounterTrend = Boolean(
+                    emaAllowedDirection && (
+                        (emaAllowedDirection === 'BUY' && userExplicitlyAskedSell && !userExplicitlyAskedBuy) ||
+                        (emaAllowedDirection === 'SELL' && userExplicitlyAskedBuy && !userExplicitlyAskedSell)
+                    )
+                );
 
-                // Strict Math Engine Enforcement Override
-                if (advancedQuantSignal?.signal && advancedQuantSignal.signal !== 'NEUTRAL') {
+                // Strict Math Engine Enforcement Override (respecting 200 EMA Trend Filter when active)
+                if (
+                    advancedQuantSignal?.signal &&
+                    advancedQuantSignal.signal !== 'NEUTRAL' &&
+                    (!emaAllowedDirection || userExplicitlyDemandsCounterTrend || advancedQuantSignal.signal === emaAllowedDirection)
+                ) {
                     finalSignal = advancedQuantSignal.signal;
                     enforcedByEngine = true;
                     finalReasoning.push(`⚙️ ADVANCED QUANT ENGINE: Direction mathematically locked to ${finalSignal} via algorithmic arbitrage analysis.`);
@@ -3203,6 +3456,22 @@ JSON Structure:
                         finalTPs = [advancedQuantSignal.tp1, advancedQuantSignal.tp2, advancedQuantSignal.tp3].filter(t => t && t > 0);
                         if (finalTPs.length === 0) finalTPs = originalTPs;
                         finalReasoning.push(`🎯 QUANT TARGETS ENFORCED: Entry, Stop Loss, and Take Profits overwritten using precise algorithmic bounds.`);
+                    }
+                } else if (emaAllowedDirection && !userExplicitlyDemandsCounterTrend) {
+                    if (finalSignal !== emaAllowedDirection) {
+                        finalSignal = emaAllowedDirection;
+                        enforcedByEngine = true;
+                        // Ensure SL & TPs reset cleanly to the enforced direction when flipped
+                        const riskDistance = Math.max(Math.abs(midEntry - finalSL), scaledAtr ? scaledAtr * 1.3 : midEntry * 0.0015);
+                        if ((finalSignal === 'BUY' && finalSL >= midEntry) || (finalSignal === 'SELL' && finalSL <= midEntry)) {
+                            finalSL = finalSignal === 'BUY' ? midEntry - riskDistance : midEntry + riskDistance;
+                            finalTPs = finalSignal === 'BUY'
+                                ? [midEntry + riskDistance * 1.1, midEntry + riskDistance * 1.8, midEntry + riskDistance * 2.5]
+                                : [midEntry - riskDistance * 1.1, midEntry - riskDistance * 1.8, midEntry - riskDistance * 2.5];
+                        }
+                        finalReasoning.push(`📈 200 EMA Trend Filter (${ema200Filter.alignmentLabel}): Direction locked to ${finalSignal}. ${ema200Filter.whatToLookFor}`);
+                    } else {
+                        finalReasoning.push(`📈 200 EMA Trend Filter Confirmed (${ema200Filter.alignmentLabel}): ${ema200Filter.whatToLookFor}`);
                     }
                 } else if (quantData?.explicitSignal && quantData.explicitSignal !== 'NEUTRAL') {
                     finalSignal = quantData.explicitSignal;
@@ -3230,32 +3499,42 @@ JSON Structure:
                         }
                         finalReasoning.push(`🎯 Directional bias inferred from structural trend (${finalSignal}).`);
                     }
+                } else if (ema200Filter) {
+                    finalReasoning.push(`📊 200 EMA Reference (${ema200Filter.alignmentLabel}): ${ema200Filter.whatToLookFor}`);
                 }
 
-                // Calibrated Stop Loss Distance & Breathing Room for lower timeframes / 1-minute charts
+                // Calibrated Stop Loss Distance for 5m/15m Scalping & Intraday Execution
                 const upperSym = (signal.asset || assetName || '').toUpperCase();
-                let calibratedMinSL = midEntry * 0.0003; // 3 pips default on 5-digit forex
+                let calibratedMinSL = midEntry * 0.0004; // Tight 4-6 pips floor for 5-digit forex on M5/M15
                 if (upperSym.includes('JPY')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 0.04); // 4-6 pips on JPY pairs
+                    calibratedMinSL = Math.max(calibratedMinSL, 0.05); // 5-8 pips on JPY pairs
                 } else if (upperSym.includes('XAU') || upperSym.includes('GOLD')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 1.0); // $1.00 on Gold
+                    calibratedMinSL = Math.max(calibratedMinSL, 1.20); // $1.20-$1.80 on Gold
+                } else if (upperSym.includes('XAG') || upperSym.includes('SILVER')) {
+                    calibratedMinSL = Math.max(calibratedMinSL, 0.06);
                 } else if (upperSym.includes('BTC')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 75.0); // $75 on BTC
+                    calibratedMinSL = Math.max(calibratedMinSL, 55.0); // $55-$90 on BTC for M5/M15
                 } else if (upperSym.includes('ETH')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 5.0);
+                    calibratedMinSL = Math.max(calibratedMinSL, 3.20); // $3.20-$5.00 on ETH for M5/M15
+                } else if (upperSym.includes('SOL')) {
+                    calibratedMinSL = Math.max(calibratedMinSL, 0.40);
                 } else if (upperSym.includes('US30') || upperSym.includes('DJI') || upperSym.includes('DOW')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 12.0); // 12-15 points on US30
+                    calibratedMinSL = Math.max(calibratedMinSL, 14.0); // 14-22 points on US30
                 } else if (upperSym.includes('NAS') || upperSym.includes('NDX') || upperSym.includes('US100')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 8.0); // 8-10 points on NAS100
+                    calibratedMinSL = Math.max(calibratedMinSL, 9.0); // 9-15 points on NAS100
                 } else if (upperSym.includes('SPX') || upperSym.includes('US500')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 2.0);
+                    calibratedMinSL = Math.max(calibratedMinSL, 2.2); // 2.2-3.5 points on SP500
+                } else if (upperSym.includes('GER40') || upperSym.includes('DAX')) {
+                    calibratedMinSL = Math.max(calibratedMinSL, 9.0);
+                } else if (upperSym.includes('UK100') || upperSym.includes('FTSE')) {
+                    calibratedMinSL = Math.max(calibratedMinSL, 4.5);
                 } else if (upperSym.includes('BOOM') || upperSym.includes('CRASH') || upperSym.includes('VOLATILITY') || upperSym.includes('V100') || upperSym.includes('V75')) {
-                    calibratedMinSL = Math.max(calibratedMinSL, 1.5);
+                    calibratedMinSL = Math.max(1.0, Math.max(calibratedMinSL, midEntry * 0.0012));
                 } else {
-                    calibratedMinSL = Math.max(calibratedMinSL, 0.0003);
+                    calibratedMinSL = Math.max(calibratedMinSL, 0.00045);
                 }
 
-                const minSLDistance = Math.max(calibratedMinSL, (scaledAtr ? scaledAtr * 0.8 : calibratedMinSL * 1.0));
+                const minSLDistance = Math.max(calibratedMinSL, (scaledAtr ? scaledAtr * 0.95 : calibratedMinSL * 1.0));
                 const isAiSlValid = originalSL > 0 &&
                     ((finalSignal === 'BUY' && finalSL < midEntry) || (finalSignal === 'SELL' && finalSL > midEntry)) &&
                     Math.abs(midEntry - finalSL) >= minSLDistance;
@@ -3278,15 +3557,20 @@ JSON Structure:
                     const scaledUpperBound = mc.upperBound ? mc.upperBound * finalScale : undefined;
 
                     if (quantData.scalpTargets?.stopLoss || quantData.mathematicalSL) {
-                        finalSL = quantData.scalpTargets?.stopLoss || quantData.mathematicalSL;
+                        const engineCandidate = quantData.scalpTargets?.stopLoss || quantData.mathematicalSL;
+                        if (Math.abs(midEntry - engineCandidate) >= minSLDistance) {
+                            finalSL = engineCandidate;
+                        } else {
+                            finalSL = finalSignal === 'BUY' ? midEntry - minSLDistance : midEntry + minSLDistance;
+                        }
                     } else if (finalSignal === 'BUY') {
-                        finalSL = scaledMathematicalSL || scaledLowerBound || (midEntry - (scaledAtr ? scaledAtr * 0.9 : calibratedMinSL * 1.0));
+                        finalSL = scaledMathematicalSL || scaledLowerBound || (midEntry - (scaledAtr ? scaledAtr * 1.3 : calibratedMinSL * 1.0));
                     } else if (finalSignal === 'SELL') {
-                        finalSL = scaledMathematicalSL || scaledUpperBound || (midEntry + (scaledAtr ? scaledAtr * 0.9 : calibratedMinSL * 1.0));
+                        finalSL = scaledMathematicalSL || scaledUpperBound || (midEntry + (scaledAtr ? scaledAtr * 1.3 : calibratedMinSL * 1.0));
                     }
-                    finalReasoning.push(`🛡️ Stop loss anchored to Quant Analysis Engine's tight ATR floor @ ${formatPrice(finalSL, assetName)}.`);
+                    finalReasoning.push(`🛡️ Stop loss anchored to Quant Analysis Engine's ATR buffer @ ${formatPrice(finalSL, assetName)}.`);
                 } else if (isAiSlValid) {
-                    finalReasoning.push(`🎯 Retaining high-precision AI-generated Stop Loss coordinate at ${finalSL}.`);
+                    finalReasoning.push(`🎯 Retaining balanced AI-generated Stop Loss coordinate at ${finalSL} with healthy breathing cushion.`);
                 }
 
                 // Recalibrate Take Profits using Monte Carlo expected paths if AI TPs are invalid (Close targets: 1:1.0, 1:1.8, 1:2.5)
@@ -3326,14 +3610,14 @@ JSON Structure:
                 const isSlTooTight = Math.abs(midEntry - finalSL) < minSLDistance;
                 
                 if (finalSL <= 0 || isSlWrongDirection || isSlTooFar || isSlTooTight) {
-                    const atrFallback = Math.max(minSLDistance, (scaledAtr && scaledAtr > 0) ? scaledAtr * 0.9 : calibratedMinSL * 1.0);
+                    const atrFallback = Math.max(minSLDistance, (scaledAtr && scaledAtr > 0) ? scaledAtr * 1.3 : calibratedMinSL * 1.0);
                     finalSL = finalSignal === 'BUY' ? midEntry - atrFallback : midEntry + atrFallback;
                     if (finalSL <= 0 || (finalSignal === 'BUY' && finalSL >= midEntry) || (finalSignal === 'SELL' && finalSL <= midEntry)) {
-                        finalSL = finalSignal === 'BUY' ? midEntry * 0.99 : midEntry * 1.01; // absolute 1% stop as final resort
+                        finalSL = finalSignal === 'BUY' ? midEntry * 0.985 : midEntry * 1.015; // healthy stop as final resort
                     }
                     const decimals = livePrice > 1000 ? 2 : livePrice > 10 ? 4 : 5;
                     finalSL = parseFloat(finalSL.toFixed(decimals));
-                    finalReasoning.push(`🛡️ Stop loss tightly calibrated (${formatPrice(finalSL, assetName)}) with surgical precision.`);
+                    finalReasoning.push(`🛡️ Stop loss calibrated with healthy breathing cushion (${formatPrice(finalSL, assetName)}) to avoid premature stop-outs.`);
                 }
 
                 // Apply mathematical RR overrides (Close fast-to-hit targets)
@@ -3501,6 +3785,9 @@ Move SL to entry immediately after TP1 or when price is 50% of the way to TP1.
 
             const sanitizedReasoning = (finalReasoning || []).map(r => sanitizeTextOutput(r)).filter(Boolean);
             const sanitizedChecklist = (Array.isArray(signal.checklist) ? signal.checklist : []).map(c => sanitizeTextOutput(c)).filter(Boolean);
+            if (ema200Filter && emaFilterEnabled && finalSignal === (ema200Filter.trendBias === 'BULLISH' ? 'BUY' : 'SELL')) {
+                sanitizedChecklist.unshift(`200 EMA Trend Filter Aligned (${ema200Filter.alignmentLabel})`);
+            }
             const sanitizedCandlesticks = (Array.isArray(signal.candlestickPatterns) ? signal.candlestickPatterns : []).map(p => sanitizeTextOutput(p)).filter(Boolean);
             const sanitizedConfirmation = sanitizeTextOutput(signal.confirmationPattern || "None");
             const sanitizedTrigger = signal.triggerConditions ? {
@@ -3531,7 +3818,7 @@ Move SL to entry immediately after TP1 or when price is 50% of the way to TP1.
                 positionProtocol: finalPositionProtocol || undefined,
                 heatmapData: heatmapMapping,
                 model: modelId,
-                insight: `${sanitizeTextOutput(signal.insight || 'Analysis generated successfully.')}\n\n---\n*⚡ Neural Execution Model: ${findSniperModelConfig(modelId).label}*`,
+                insight: `${sanitizeTextOutput(signal.insight || `Pure price action and trend/structure setup generated for ${targetAsset} from live streaming market data.`)}\n\n---\n*📈 Price Action & Structure Model: ${findSniperModelConfig(modelId).label}*`,
                 formattedLotSize: lotInfo.lotSize > 0 ? lotInfo.lotSize.toString() : signal.formattedLotSize,
                 riskAmount: lotInfo.riskAmount,
                 positionLotSize: lotInfo.lotSize > 0 ? (lotInfo.lotSize / (signal.recommendedPositions || 1)).toFixed(2) + ' per position' : signal.positionLotSize,
@@ -3546,17 +3833,17 @@ Move SL to entry immediately after TP1 or when price is 50% of the way to TP1.
                 triggerConditions: sanitizedTrigger,
                 contractSize: 100000,
                 pipValue: 10,
-                sources: finalSources
+                sources: finalSources,
+                ema200Filter: ema200Filter ? { ...ema200Filter, enabled: emaFilterEnabled } : undefined
             };
 
                 // Final deep sanitization to remove any remaining undefined fields
                 return JSON.parse(JSON.stringify(sanitizedSignal)) as SignalData;
             }
         );
-    }, getSniperPool);
     } catch (err) {
-        console.warn("[GeminiService] AI lanes failed or timed out. Synthesizing quantitative algorithmic fallback:", err);
-        return generateQuantitativeFallbackSignal(assetName, livePrice, derivData, style, userSettings, antigravityVerdict);
+        console.warn("[GeminiService] AI lanes failed or timed out. Synthesizing pure price action structural fallback:", err);
+        return generateQuantitativeFallbackSignal(assetName, livePrice, derivData, style, userSettings);
     }
 }
 
@@ -3675,124 +3962,46 @@ export function scanObjectForIssues(obj: any): { hasIssues: boolean; reason?: st
 }
 
 function extractJson(str: string): any {
-    if (!str) return {};
-
-    // Helper to deeply repair truncated JSON
-    const repairJson = (jsonStr: string) => {
-        let repaired = jsonStr.trim();
-
-        // Count structural elements
-        const openBraces = (repaired.match(/{/g) || []).length;
-        const closeBraces = (repaired.match(/}/g) || []).length;
-        const openBrackets = (repaired.match(/\[/g) || []).length;
-        const closeBrackets = (repaired.match(/\]/g) || []).length;
-        const quoteCount = (repaired.match(/"/g) || []).length;
-
-        // Fix unclosed quotes
-        if (quoteCount % 2 !== 0) {
-            // Check if it ends mid-string or mid-key
-            repaired += '"';
-        }
-
-        // Remove trailing commas before closing braces/brackets
-        repaired = repaired.replace(/,\s*([}\]])/g, '$1');
-
-        // Close unclosed arrays
-        if (openBrackets > closeBrackets) {
-            repaired += ']'.repeat(openBrackets - closeBrackets);
-        }
-
-        // Close unclosed objects
-        if (openBraces > closeBraces) {
-            repaired += '}'.repeat(openBraces - closeBraces);
-        }
-
-        return repaired;
-    };
-
-    try {
-        // 1. Try markdown code block first as it's the cleanest
-        const jsonMatch = str.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-        let target = jsonMatch ? jsonMatch[1].trim() : str.trim();
-
-        // 2. Isolate the FIRST and LAST structural braces/brackets in case of preceding/succeeding text
-        const firstBrace = target.indexOf('{');
-        const lastBrace = target.lastIndexOf('}');
-        const firstBracket = target.indexOf('[');
-        const lastBracket = target.lastIndexOf(']');
-
-        // we want the earliest of { or [
-        let firstOpen = -1;
-        if (firstBrace !== -1 && firstBracket !== -1) {
-            firstOpen = Math.min(firstBrace, firstBracket);
-        } else if (firstBrace !== -1) {
-            firstOpen = firstBrace;
-        } else {
-            firstOpen = firstBracket;
-        }
-
-        let lastClose = -1;
-        if (firstOpen === firstBrace) lastClose = lastBrace;
-        if (firstOpen === firstBracket) lastClose = lastBracket;
-
-        if (firstOpen !== -1) {
-            if (lastClose !== -1 && lastClose > firstOpen) {
-                target = target.substring(firstOpen, lastClose + 1).trim();
-            } else {
-                target = target.substring(firstOpen).trim();
-            }
-        } else {
-            throw new Error("Model output contains no structural JSON elements ({ or [).");
-        }
-
-        // Try parsing immediately before doing any destructive operations
-        try {
-            return JSON.parse(target);
-        } catch (firstPassError) {
-            console.log("Initial JSON.parse failed, attempting sanitization...", firstPassError);
-
-            // 3. Sanitization: remove comments and line breaks that might break JSON.parse
-            let sanitized = target
-                .replace(/(?<!https?:)\/\/.*$/gm, '') // Remove single-line comments (but NOT in URLs)
-                .replace(/\/\*[\s\S]*?\*\//g, '') // Remove multi-line comments
-                .replace(/[\n\r\t]/g, ' ') // Replace newlines and tabs with spaces to prevent control char issues
-                .replace(/[\u0000-\u0019\u007F-\u009F]/g, '') // Remove control chars
-                .replace(/,\s*([}\]])/g, '$1'); // Remove trailing commas
-                
-            try {
-                return JSON.parse(sanitized);
-            } catch (initialError) {
-                // 4. If standard parse fails, attempt deep repair
-                const repaired = repairJson(sanitized);
-                try {
-                    return JSON.parse(repaired);
-                } catch (repairError) {
-                    console.warn('JSON Repair failed. Will not use hardcoded heuristic fallbacks as they corrupt price data. Throwing error to trigger model fallback.');
-                    throw repairError;
-                }
-            }
-        }
-    } catch (e: any) {
-        console.error('CRITICAL: Unified JSON Extraction Failure:', e.message || e);
-        throw e;
-    }
+    return extractAndRepairJson(str);
 }
 
 export async function getGeminiAnalysis(prompt: string): Promise<string> {
-    await initializeApiKey();
-    return await executeLaneCall<string>(async (apiKey) => {
-        const ai = new GoogleGenAI({ apiKey });
-        const response = await ai.models.generateContent({
-            model: ANALYSIS_MODELS[0],
-            contents: prompt,
-            config: {
-                temperature: 1.0, // text out model
-                thinkingConfig: { thinkingBudget: 256 }
-            }
+    const primaryModel = ANALYSIS_MODELS[0];
+    const isGemini4 = primaryModel.includes('gemini-4');
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
+    const config: any = { maxOutputTokens: 4096 };
+    if (!isGemini4) {
+        config.temperature = 0.7;
+    }
+    if (isGemini4) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    } else if (primaryModel.includes('3.1-flash-lite')) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+    } else if (primaryModel.includes('gemini-3')) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    }
+
+    try {
+        const res = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: primaryModel,
+                contents: [{ parts: [{ text: prompt }] }],
+                config,
+                timeoutMs: 30000
+            }),
+            signal: controller.signal
         });
-        if (!response.text) throw new Error("No response from AI strategy analyzer");
-        return response.text;
-    }, getAnalysisPool);
+        if (!res.ok) throw new Error("No response from AI strategy analyzer");
+        const data = await res.json();
+        const text = extractNonThoughtText(data);
+        if (!text) throw new Error("No response from AI strategy analyzer");
+        return text;
+    } finally {
+        clearTimeout(timeoutId);
+    }
 }
 
 export async function generateTradingBlueprint(
@@ -3801,18 +4010,14 @@ export async function generateTradingBlueprint(
     timezone: string = 'UTC',
     tradesPerDay: number = 3
 ): Promise<string> {
-    await initializeApiKey();
-    return await executeLaneCall<string>(async (apiKey) => {
-        const ai = new GoogleGenAI({ apiKey });
+    const sessionInfo = sessions.filter(s => s.assets.length > 0)
+        .map(s => `${s.name} Session: ${s.assets.join(', ')}`)
+        .join('\n');
 
-        const sessionInfo = sessions.filter(s => s.assets.length > 0)
-            .map(s => `${s.name} Session: ${s.assets.join(', ')}`)
-            .join('\n');
+    const language = userSettings?.language || 'English';
 
-        const language = userSettings?.language || 'English';
-
-        const promptText = `${GREYALPHA_IDENTITY}
-        
+    const promptText = `${GREYALPHA_IDENTITY}
+    
 You are tasked with creating a highly precise, institutional-grade "Everyday Trading Plan" for a trader from Monday to Friday.
 
 Here are the sessions and assets the trader has selected:
@@ -3849,19 +4054,40 @@ Trades per day target: ${tradesPerDay} (distribute exactly this many trading ent
 }
 Return pure JSON only.`;
 
-        const response = await runWithModelFallback<GenerateContentResponse>(CHAT_MODELS, (modelId) =>
-            ai.models.generateContent({
-                model: modelId,
-                contents: promptText,
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
+    try {
+        const res = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'gemini-4-hydrogen',
+                contents: [{ parts: [{ text: promptText }] }],
                 config: {
-                    temperature: 0.2,
-                    responseMimeType: "application/json"
-                }
-            })
-        );
+                    maxOutputTokens: 8192,
+                    responseMimeType: "application/json",
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+                },
+                timeoutMs: 30000
+            }),
+            signal: controller.signal
+        });
 
-        return response.text?.trim() || "Failed to generate Trading Blueprint.";
-    }, getChatPool);
+        if (!res.ok) return "Failed to generate Trading Blueprint.";
+        const data = await res.json();
+        const rawText = extractNonThoughtText(data);
+        if (!rawText) return "Failed to generate Trading Blueprint.";
+        try {
+            const parsed = extractAndRepairJson(rawText);
+            return JSON.stringify(parsed);
+        } catch {
+            return "Failed to generate Trading Blueprint.";
+        }
+    } catch {
+        return "Failed to generate Trading Blueprint.";
+    } finally {
+        clearTimeout(timeoutId);
+    }
 }
 
 export async function generateMacroContext(
@@ -3903,34 +4129,33 @@ Analysis Objectives:
 Provide a concise, high-impact summary with bullet points. Be blunt. If there is no alignment, say "STRUCTURAL DIVERGENCE DETECTED".
 `;
 
-    return await executeLaneCall<string>(async (apiKey) => {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 60000);
+    const apiKey = await getApiKey();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 65000);
 
-        try {
-            const proxyRes = await fetch('/api/gemini/analyze', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model: 'gemini-3.5-flash-lite',
-                    contents: [{ parts: [{ text: prompt }] }],
-                    apiKey: apiKey
-                }),
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
+    try {
+        const proxyRes = await fetch('/api/gemini/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'gemini-3.1-flash-lite',
+                contents: [{ parts: [{ text: prompt }] }],
+                config: {
+                    maxOutputTokens: 2048,
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }
+                },
+                timeoutMs: 30000,
+                apiKey: apiKey
+            }),
+            signal: controller.signal
+        });
 
-            if (!proxyRes.ok) throw new Error(`Proxy failed: ${proxyRes.status}`);
-            const data = await proxyRes.json();
-            return data.text || data.candidates?.[0]?.content?.parts?.find(p => p.text && !p.thought)?.text || data.candidates?.[0]?.content?.parts?.[0]?.text || "MACRO CONFLUENCE: UNKNOWN.";
-        } catch (e) {
-            // Fallback to direct SDK if proxy fails
-            const ai = new GoogleGenAI({ apiKey });
-            const result = await ai.models.generateContent({
-                model: 'gemini-3.5-flash-lite',
-                contents: [{ role: 'user', parts: [{ text: prompt }] }]
-            });
-            return result.text || "MACRO CONFLUENCE: UNKNOWN.";
-        }
-    }, getBetaPool);
+        if (!proxyRes.ok) throw new Error(`Proxy failed: ${proxyRes.status}`);
+        const data = await proxyRes.json();
+        return extractNonThoughtText(data) || "MACRO CONFLUENCE: UNKNOWN.";
+    } catch (e) {
+        return "MACRO CONFLUENCE: UNKNOWN.";
+    } finally {
+        clearTimeout(timeoutId);
+    }
 }

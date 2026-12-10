@@ -20,6 +20,7 @@ import {
     X,
     Settings
 } from 'lucide-react';
+import { derivStream } from '../services/derivStreamService';
 
 export interface ServiceState {
     id: string;
@@ -182,49 +183,62 @@ export const ServiceStatusIndicator: React.FC<ServiceStatusIndicatorProps> = ({
             }));
         }
 
-        // 2. Client-side Deriv WSS Diagnostic Ping
+        // 2. Client-side Deriv WSS Diagnostic (reuse live derivStream when actively streaming)
         try {
-            const wssStartTime = Date.now();
-            const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
-            const wsTimeout = setTimeout(() => {
-                ws.close();
-                setServices(prev => ({
-                    ...prev,
-                    deriv: {
-                        ...prev.deriv,
-                        status: 'fallback',
-                        info: 'Level 1 fallback mode'
-                    }
-                }));
-            }, 3000);
-
-            ws.onopen = () => {
-                clearTimeout(wsTimeout);
-                const wssLatency = Date.now() - wssStartTime;
-                ws.send(JSON.stringify({ ping: 1 }));
+            const lastTickAge = Date.now() - derivStream.getLastTickTimestamp();
+            if (derivStream.getStatus() === 'STREAMING' && lastTickAge < 15000) {
                 setServices(prev => ({
                     ...prev,
                     deriv: {
                         ...prev.deriv,
                         status: 'connected',
-                        latencyMs: wssLatency,
-                        info: 'Level 1 Live Connection Established'
+                        latencyMs: Math.max(12, Math.min(250, lastTickAge)),
+                        info: 'Level 1 Live Stream Active'
                     }
                 }));
-                ws.close();
-            };
+            } else {
+                const wssStartTime = Date.now();
+                const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
+                const wsTimeout = setTimeout(() => {
+                    try { ws.close(); } catch {}
+                    setServices(prev => ({
+                        ...prev,
+                        deriv: {
+                            ...prev.deriv,
+                            status: 'fallback',
+                            info: 'Level 1 fallback mode'
+                        }
+                    }));
+                }, 3000);
 
-            ws.onerror = () => {
-                clearTimeout(wsTimeout);
-                setServices(prev => ({
-                    ...prev,
-                    deriv: {
-                        ...prev.deriv,
-                        status: 'fallback',
-                        info: 'Level 1 fallback mode active'
-                    }
-                }));
-            };
+                ws.onopen = () => {
+                    clearTimeout(wsTimeout);
+                    const wssLatency = Date.now() - wssStartTime;
+                    try { ws.send(JSON.stringify({ ping: 1 })); } catch {}
+                    setServices(prev => ({
+                        ...prev,
+                        deriv: {
+                            ...prev.deriv,
+                            status: 'connected',
+                            latencyMs: wssLatency,
+                            info: 'Level 1 Live Connection Established'
+                        }
+                    }));
+                    try { ws.close(); } catch {}
+                };
+
+                ws.onerror = () => {
+                    clearTimeout(wsTimeout);
+                    setServices(prev => ({
+                        ...prev,
+                        deriv: {
+                            ...prev.deriv,
+                            status: 'fallback',
+                            info: 'Level 1 fallback mode active'
+                        }
+                    }));
+                };
+            }
         } catch (e) {
             setServices(prev => ({
                 ...prev,

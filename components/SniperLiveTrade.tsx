@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Target, 
@@ -23,6 +23,7 @@ import {
   User,
   Bot,
   ChevronDown,
+  ChevronUp,
   Check,
   Bell,
   BellOff,
@@ -30,18 +31,23 @@ import {
   X,
   Save,
   RotateCw,
-  Layers
+  Layers,
+  Database,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { QuantEnginePipeline, MarketSeries, MarketBar } from '../utils/advancedExecutionEngines';
-import { generateSniperLiveSignal, generateAntigravityResearch, generateMacroContext, generateRegularRetailSignal, generateQuantitativeFallbackSignal, formatPrice } from '../services/geminiService';
-import { TradingStyle, SignalData, UserMetadata, UserSettings, AntigravityVerdict } from '../types';
+import { generateSniperLiveSignal, generateQuantitativeFallbackSignal, formatPrice } from '../services/geminiService';
+import { TradingStyle, SignalData, UserMetadata, UserSettings, Ema200FilterSummary } from '../types';
 import { SNIPER_MODELS, SNIPER_MODEL_CONFIGS, findSniperModelConfig } from '../services/retryUtils';
 import { Loader } from './Loader';
 import { TimingCalibrationWidget } from './TimingCalibrationWidget';
 import { saveAnalysis } from '../services/historyService';
+import { fetchBiQuoteLevel1Backup } from '../services/sniperDataStreamService';
+import { providerRouting } from '../services/providerRoutingService';
 import { generateLessonFromTradeLog, getLearnedStrategies } from '../services/learningService';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { analyzeSMC } from '../utils/quantEngine';
+import { analyzeSMC, computeEma200TrendFilter } from '../utils/quantEngine';
 import { 
   doc, 
   updateDoc, 
@@ -58,21 +64,23 @@ import {
 } from 'firebase/firestore';
 import { AgentAnalysisLoader } from './AgentAnalysisLoader';
 import { ThemeToggleButton } from './ThemeToggleButton';
-import { getDailyMarketRegime, DailyRegime } from '../services/pilotService';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { LiquidityHeatmapChart } from './LiquidityHeatmapChart';
 import { SignalCountdownTimer } from './SignalCountdownTimer';
+import { DynamicRRCalibrator } from './DynamicRRCalibrator';
 import { SniperDataStreamHUD } from './SniperDataStreamHUD';
 import { 
   flushMasterStream, 
   flushLevel1Stream, 
   flushLevel2Stream, 
+  pingLevel2StreamWithRetries,
   MasterStreamFlushResult, 
   Level1StreamData, 
   Level2StreamData, 
   normalizeStreamAsset 
 } from '../services/sniperDataStreamService';
 
-const AntigravityVerdictDisplay: React.FC<{ insight: string }> = ({ insight }) => {
+const PriceActionInsightDisplay: React.FC<{ insight: string }> = ({ insight }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
   let summary = '';
@@ -104,13 +112,13 @@ const AntigravityVerdictDisplay: React.FC<{ insight: string }> = ({ insight }) =
   }
 
   return (
-    <div className="mt-4 bg-violet-500/5 dark:bg-violet-500/10 border border-violet-500/20 rounded-[2rem] p-6">
-      <h3 className="text-[10px] font-black uppercase tracking-[0.2em] text-violet-600 dark:text-violet-400 mb-3 flex items-center gap-2">
-        <Bot className="w-3.5 h-3.5" /> Antigravity QuantConnect Verdict
+    <div className="mt-4 bg-sky-500/5 dark:bg-sky-500/10 border border-sky-500/20 rounded-[2rem] p-6">
+      <h3 className="text-[10px] font-black uppercase tracking-[0.2em] text-sky-600 dark:text-sky-400 mb-3 flex items-center gap-2">
+        <TrendingUp className="w-3.5 h-3.5" /> Pure Price Action & Structure Report
       </h3>
       
       {/* Dynamic Summary Panel */}
-      <div className="text-sm font-semibold text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap bg-violet-500/10 dark:bg-violet-500/20 p-4 rounded-2xl border border-violet-500/10">
+      <div className="text-sm font-semibold text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap bg-sky-500/10 dark:bg-sky-500/20 p-4 rounded-2xl border border-sky-500/10">
         {summary}
       </div>
 
@@ -118,9 +126,9 @@ const AntigravityVerdictDisplay: React.FC<{ insight: string }> = ({ insight }) =
         <div className="mt-3">
           <button 
             onClick={() => setIsExpanded(!isExpanded)} 
-            className="flex items-center gap-1.5 text-xs font-bold text-violet-600 dark:text-violet-400 hover:opacity-80 transition cursor-pointer"
+            className="flex items-center gap-1.5 text-xs font-bold text-sky-600 dark:text-sky-400 hover:opacity-80 transition cursor-pointer"
           >
-            {isExpanded ? 'Hide Full Quantitative Rationale' : 'View Full Quantitative Rationale'}
+            {isExpanded ? 'Hide Full Structure & Trend Breakdown' : 'View Full Structure & Trend Breakdown'}
             <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-300 ${isExpanded ? 'rotate-180' : ''}`} />
           </button>
           
@@ -133,7 +141,7 @@ const AntigravityVerdictDisplay: React.FC<{ insight: string }> = ({ insight }) =
                 transition={{ duration: 0.3, ease: 'easeInOut' }}
                 className="overflow-hidden"
               >
-                <div className="mt-4 pt-4 border-t border-violet-500/10 text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed space-y-2">
+                <div className="mt-4 pt-4 border-t border-sky-500/10 text-xs text-slate-600 dark:text-slate-400 whitespace-pre-wrap leading-relaxed space-y-2">
                   {fullContext}
                 </div>
               </motion.div>
@@ -393,12 +401,65 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
   });
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
-  const [dailyRegime, setDailyRegime] = useState<DailyRegime | null>(null);
   const [ctraderConnectionError, setCTraderConnectionError] = useState<string | null>(null);
   const ctraderDepthRef = React.useRef<{ bids: [number, number][], asks: [number, number][] } | null>(null);
-  const [showStreamHUD, setShowStreamHUD] = useState<boolean>(true);
+  const [showStreamHUD, setShowStreamHUD] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const stored = localStorage.getItem('greyquant_sniper_show_stream_hud');
+      if (stored !== null) return stored === 'true';
+    }
+    return true;
+  });
+
+  const handleToggleStreamHUD = () => {
+    setShowStreamHUD((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('greyquant_sniper_show_stream_hud', String(next));
+      }
+      return next;
+    });
+  };
   const [isFlushingLiveStream, setIsFlushingLiveStream] = useState<boolean>(false);
   const [lastFlushedTimestamp, setLastFlushedTimestamp] = useState<number>(Date.now());
+  const [emaFilterEnabled, setEmaFilterEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('greyquant_sniper_ema200_filter') !== 'false';
+    }
+    return true;
+  });
+
+  const handleToggleEma200Filter = () => {
+    setEmaFilterEnabled((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('greyquant_sniper_ema200_filter', String(next));
+      }
+      return next;
+    });
+  };
+
+  // Get last analyzed asset
+  const lastAnalyzedAsset = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].signal?.asset) {
+        return messages[i].signal.asset.replace('/', '').replace('-', '');
+      }
+    }
+    return null;
+  }, [messages]);
+
+  const liveEma200Summary = useMemo<Ema200FilterSummary | null>(() => {
+    const entryCandles = livePrice?.candles || livePrice?.multiTimeframe?.entry?.candles;
+    if (!Array.isArray(entryCandles) || entryCandles.length < 20) return null;
+    const summary = computeEma200TrendFilter(
+      entryCandles,
+      livePrice?.multiTimeframe?.confirm?.candles,
+      livePrice?.multiTimeframe?.htf?.candles,
+      livePrice?.symbol || lastAnalyzedAsset || query
+    );
+    return summary ? { ...summary, enabled: emaFilterEnabled } : null;
+  }, [livePrice, lastAnalyzedAsset, query, emaFilterEnabled]);
   
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission>(
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default'
@@ -542,17 +603,25 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     }
   };
   
-  const isAdvancedStreamingGranted = userMetadata ? (userMetadata.access?.advancedStreaming !== 'locked') : true;
+  const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.advancedStreaming === 'granted') : false;
 
-  // Get last analyzed asset
-  const lastAnalyzedAsset = React.useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].signal?.asset) {
-            return messages[i].signal.asset.replace('/', '').replace('-', '');
+  // Real-time access enforcement: if restricted while in Advanced mode, immediately force-switch to Standard
+  useEffect(() => {
+    if (!isAdvancedStreamingGranted && selectedStreamingMode === 'Advanced') {
+      setSelectedStreamingMode('Standard');
+      try {
+        const stored = localStorage.getItem('greyquant_user_settings');
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          parsed.streamingMode = 'Standard';
+          localStorage.setItem('greyquant_user_settings', JSON.stringify(parsed));
+          setUserSettings(parsed);
         }
+      } catch (e) {
+        console.error("Failed to reset restricted streaming mode", e);
+      }
     }
-    return null;
-  }, [messages]);
+  }, [isAdvancedStreamingGranted, selectedStreamingMode]);
 
   useEffect(() => {
     // Clear L2 depth cache when switching focus assets
@@ -636,19 +705,6 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
       ctraderDepthRef.current = null;
     };
   }, [lastAnalyzedAsset, selectedStreamingMode, isAdvancedStreamingGranted]);
-
-  useEffect(() => {
-    // Initialize Daily Market Regime Tracking (AI Pilot)
-    const initRegime = async () => {
-        try {
-            const regime = await getDailyMarketRegime();
-            setDailyRegime(regime);
-        } catch (e) {
-            console.warn("[SniperLiveTrade] Failed to establish AI Pilot link.");
-        }
-    };
-    initRegime();
-  }, []);
 
   useEffect(() => {
     const stored = localStorage.getItem('greyquant_user_settings');
@@ -904,15 +960,13 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
       const getCandleCounts = (currentStyle: string) => {
         const s = (currentStyle || '').toLowerCase();
         if (s.includes('scalp')) {
-          // Scalping needs deep high-frequency OHLCV (up to 1500 bars) for micro SMC, Volume Profile, FVGs
-          return { entryCount: 1500, confirmCount: 1000, htfCount: 500 };
+          return { entryCount: 1500, confirmCount: 1000, htfCount: 600 };
         }
         if (s.includes('day')) {
-          // Day trading needs multi-session depth (1000 bars) for Session VWAP, POC/VAH/VAL
-          return { entryCount: 1000, confirmCount: 1000, htfCount: 500 };
+          return { entryCount: 1500, confirmCount: 1000, htfCount: 600 };
         }
-        // Swing trading
-        return { entryCount: 1000, confirmCount: 500, htfCount: 250 };
+        // Swing trading needs deep history across all TFs so 100 & 200 EMAs fully stabilize
+        return { entryCount: 1200, confirmCount: 800, htfCount: 600 };
       };
       
       const timeframes = getTimeframes(style);
@@ -999,24 +1053,66 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
           }
 
           console.log(`[SniperLiveTrade] Fetching ${counts.entryCount} Standard OHLCV Bars from Deriv for ${symbol} (${style})...`);
+          let primaryDerivFailed = false;
           try {
-              const [entryRes, confirmRes, htfRes] = await Promise.all([
-                  fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.entry}&count=${counts.entryCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
-                  fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.confirm}&count=${counts.confirmCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
-                  fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.htf}&count=${counts.htfCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' })
-              ]);
-              
-              const [eData, cData, hData] = await Promise.all([
-                  entryRes.json().catch(() => ({})), 
-                  confirmRes.json().catch(() => ({})), 
-                  htfRes.json().catch(() => ({}))
-              ]);
-              
-              entryData = eData?.candles?.length ? eData : null;
-              confirmData = cData?.candles?.length ? cData : null;
-              htfData = hData?.candles?.length ? hData : null;
-          } catch (derivErr) {
-              console.warn("[SniperLiveTrade] Deriv API fetch error, utilizing fallback synthetic feed:", derivErr);
+              if (providerRouting.shouldAttemptPrimary('SNIPER_PAGE')) {
+                  const [entryRes, confirmRes, htfRes] = await Promise.all([
+                      fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.entry}&count=${counts.entryCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
+                      fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.confirm}&count=${counts.confirmCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' }),
+                      fetch(`/api/derivData?symbol=${symbol}&history=true&granularity=${timeframes.htf}&count=${counts.htfCount}${clientToken ? `&token=${encodeURIComponent(clientToken)}` : ''}`, { signal: controller.signal, cache: 'no-store' })
+                  ]);
+                  
+                  const [eData, cData, hData] = await Promise.all([
+                      entryRes.json().catch(() => ({})), 
+                      confirmRes.json().catch(() => ({})), 
+                      htfRes.json().catch(() => ({}))
+                  ]);
+
+                  const unusablePrimary = !entryRes.ok || eData?.isAlgorithmicFallback === true || !eData?.candles?.length;
+                  if (unusablePrimary) {
+                      primaryDerivFailed = true;
+                      providerRouting.recordPrimaryFailure('SNIPER_PAGE', eData?.isAlgorithmicFallback ? 'Primary Deriv algorithmic fallback detected' : `Primary Deriv unavailable (${entryRes.status})`, true);
+                  } else {
+                      providerRouting.recordPrimarySuccess('SNIPER_PAGE');
+                      entryData = eData;
+                      confirmData = cData?.candles?.length ? cData : null;
+                      htfData = hData?.candles?.length ? hData : null;
+                  }
+              } else {
+                  primaryDerivFailed = true;
+              }
+          } catch (derivErr: any) {
+              primaryDerivFailed = true;
+              providerRouting.recordPrimaryFailure('SNIPER_PAGE', derivErr?.message || 'Deriv API fetch error', true);
+              console.warn("[SniperLiveTrade] Deriv API fetch error, attempting BiQuote backup before synthetic fallback:", derivErr);
+          }
+
+          // Backup: BiQuote (ONLY when primary cTrader & Deriv are unavailable/unusable)
+          if (primaryDerivFailed || !entryData || !entryData.candles || entryData.candles.length === 0) {
+              try {
+                  const bqBackup = await fetchBiQuoteLevel1Backup(asset, {
+                      entryCount: counts.entryCount,
+                      confirmCount: counts.confirmCount,
+                      htfCount: counts.htfCount,
+                      granularityEntry: timeframes.entry,
+                      granularityConfirm: timeframes.confirm,
+                      granularityHtf: timeframes.htf,
+                  }, 'SNIPER_PAGE');
+
+                  if (bqBackup && bqBackup.candles && bqBackup.candles.length > 0) {
+                      usedBroker = 'BiQuote';
+                      entryData = { symbol: bqBackup.symbol, candles: bqBackup.candles, price: bqBackup.price, bid: bqBackup.bid, ask: bqBackup.ask };
+                      confirmData = bqBackup.multiTimeframe?.confirm?.candles?.length
+                          ? { symbol: bqBackup.symbol, candles: bqBackup.multiTimeframe.confirm.candles }
+                          : null;
+                      htfData = bqBackup.multiTimeframe?.htf?.candles?.length
+                          ? { symbol: bqBackup.symbol, candles: bqBackup.multiTimeframe.htf.candles }
+                          : null;
+                      console.info(`[SniperLiveTrade] Using BiQuote BACKUP feed for ${asset} (${bqBackup.candles.length} entry bars).`);
+                  }
+              } catch (bqErr) {
+                  console.warn("[SniperLiveTrade] BiQuote backup failed:", bqErr);
+              }
           }
           
           if (!entryData || !entryData.candles || entryData.candles.length === 0) {
@@ -1048,29 +1144,27 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
       // Absolute OHLCV normalization pipeline
       const normalizeCandleList = (rawCandles: any[]) => {
           if (!Array.isArray(rawCandles)) return [];
-          return rawCandles.map((c: any) => {
-              const open = Number(c.open ?? c.close ?? 0);
-              const high = Number(c.high ?? Math.max(open, Number(c.close ?? 0)));
-              const low = Number(c.low ?? Math.min(open, Number(c.close ?? 0)));
-              const close = Number(c.close ?? open);
-              const epoch = Number(c.epoch ?? (c.datetime ? Math.floor(new Date(c.datetime).getTime() / 1000) : Date.now() / 1000));
-              
-              const rangePips = Math.abs(high - low);
-              const closePrice = close || 1;
-              const computedVol = Math.max(15, Math.round((rangePips / closePrice) * 100000 + Math.abs(close - open) / closePrice * 200000));
-              const volume = Number(c.volume ?? c.tick_volume ?? c.tickVolume ?? computedVol);
+          return rawCandles
+              .map((c: any) => {
+                  const open = Number(c.open ?? c.close ?? 0);
+                  const high = Number(c.high ?? Math.max(open, Number(c.close ?? 0)));
+                  const low = Number(c.low ?? Math.min(open, Number(c.close ?? 0)));
+                  const close = Number(c.close ?? open);
+                  const epoch = Number(c.epoch ?? (c.datetime ? Math.floor(new Date(c.datetime).getTime() / 1000) : Date.now() / 1000));
+                  const volume = Number(c.volume ?? c.tick_volume ?? c.tickVolume ?? 0);
 
-              return {
-                  open,
-                  high,
-                  low,
-                  close,
-                  epoch,
-                  datetime: c.datetime || new Date(epoch * 1000).toISOString(),
-                  volume,
-                  tick_volume: volume
-              };
-          });
+                  return {
+                      open,
+                      high,
+                      low,
+                      close,
+                      epoch,
+                      datetime: c.datetime || new Date(epoch * 1000).toISOString(),
+                      volume,
+                      tick_volume: Number(c.tick_volume ?? c.tickVolume ?? volume)
+                  };
+              })
+              .sort((a, b) => a.epoch - b.epoch);
       };
 
       if (entryData && entryData.candles) {
@@ -1270,6 +1364,29 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
         throw new Error(`Failed to fetch live market data for ${asset}. Ensure your Deriv API Token is correct.`);
       }
 
+      // 2.5 Level 2 Stream Validation & Hold-Up Ping Protocol
+      // If Level 2 depth is missing or there is a stream hold-up, ping Level 2 stream (2s timeout, up to 3 attempts)
+      if (!ctraderDepthRef.current || ctraderDepthRef.current.bids.length === 0) {
+        try {
+          const l2PingRes = await pingLevel2StreamWithRetries(asset, {
+            currentPrice: derivData.price,
+            maxAttempts: 3,
+            timeoutPerPingMs: 2000,
+            onPingUpdate: (attempt, max, status) => {
+              console.log(`[SniperLiveTrade L2 Ping] ${status}`);
+            }
+          });
+          if (l2PingRes.level2 && l2PingRes.level2.bids?.length > 0) {
+            ctraderDepthRef.current = {
+              bids: l2PingRes.level2.bids,
+              asks: l2PingRes.level2.asks
+            };
+          }
+        } catch (l2PingErr) {
+          console.warn("[SniperLiveTrade] L2 ping completed with Level 1 fallback:", l2PingErr);
+        }
+      }
+
       // 3. Generate signal using Gemini 3.1 Flash Lite with Institutional SMC logic
       const quantData = derivData.candles
         ? analyzeSMC(
@@ -1294,7 +1411,7 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
               const mSeries: MarketSeries = {
                   symbol: asset,
                   bars: derivData.candles.map((c: any) => ({
-                      open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume || c.tick_volume || 10, timestamp: new Date(c.epoch * 1000)
+                      open: c.open, high: c.high, low: c.low, close: c.close, volume: Number(c.volume ?? c.tick_volume ?? 0), timestamp: new Date(c.epoch * 1000)
                   }))
               };
               
@@ -1376,6 +1493,29 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
           console.error("Advanced Quant Engine Error:", e);
       }
 
+      const lowerPromptText = (currentQuery || '').toLowerCase();
+      const explicitlyWantsBuy = /\b(buy|bullish|long)\b/.test(lowerPromptText);
+      const explicitlyWantsSell = /\b(sell|bearish|short)\b/.test(lowerPromptText);
+      const emaRequiredSignal: 'BUY' | 'SELL' | null = (emaFilterEnabled && quantData?.ema200Filter)
+        ? (quantData.ema200Filter.trendBias === 'BULLISH' ? 'BUY' : 'SELL')
+        : null;
+      const explicitlyDemandsCounterEma = Boolean(
+        emaRequiredSignal && (
+          (emaRequiredSignal === 'BUY' && explicitlyWantsSell && !explicitlyWantsBuy) ||
+          (emaRequiredSignal === 'SELL' && explicitlyWantsBuy && !explicitlyWantsSell)
+        )
+      );
+      if (
+        emaRequiredSignal &&
+        !explicitlyDemandsCounterEma &&
+        advancedQuantSignal?.signal &&
+        advancedQuantSignal.signal !== 'NEUTRAL' &&
+        advancedQuantSignal.signal !== emaRequiredSignal
+      ) {
+        console.log(`[SniperLiveTrade] 200 EMA Filter vetoed counter-trend quant override (${advancedQuantSignal.signal} vs required ${emaRequiredSignal}).`);
+        advancedQuantSignal = null;
+      }
+
       // RPD Optimization & Sniper Mode Filter (ALGORITHMIC VETO): Intercept and reject highly probable fakeouts locally before AI API call
       let result: SignalData | null = null;
       
@@ -1420,176 +1560,126 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
       };
       const tfLabel = getTfLabel(derivData?.multiTimeframe?.entry?.granularity || 900);
 
-      // MULTI-MODEL NEURAL SEQUENCE: Macro Context -> Flash Lite
+      const confirmTfLabel = getTfLabel(derivData?.multiTimeframe?.confirm?.granularity || 1800);
+      const htfTfLabel = getTfLabel(derivData?.multiTimeframe?.htf?.granularity || 3600);
+      const streamedEntryBars = derivData?.multiTimeframe?.entry?.candles?.length || derivData?.candles?.length || 0;
+      const streamedConfirmBars = derivData?.multiTimeframe?.confirm?.candles?.length || 0;
+      const streamedHtfBars = derivData?.multiTimeframe?.htf?.candles?.length || 0;
+
       setMessages(prev => {
           const filtered = prev.filter(m => m.signal?.id !== 'loading');
           return [...filtered, {
-              id: Date.now().toString() + '-ag-start',
+              id: Date.now().toString() + '-pa-stream',
               type: 'ai',
-              content: `Fetching Learned Lessons & Running Long-Term Context Agent for ${asset}...`,
+              content: `📡 Streaming ${asset} (${derivData.usedBroker || 'Deriv'} • ${streamedEntryBars} ${tfLabel} / ${streamedConfirmBars} ${confirmTfLabel} / ${streamedHtfBars} ${htfTfLabel} bars). Analyzing Pure Price Action, Multi-Timeframe Trend & Market Structure (${findSniperModelConfig(selectedModel).label})...`,
               signal: { id: 'loading', asset: asset, timeframe: tfLabel, signal: 'NEUTRAL', entryPoints: [0], entryType: 'Market Execution', stopLoss: 0, takeProfits: [0, 0], confidence: 0, analysisBreakdown: [], formattedLotSize: '0.00', reasoning: [], checklist: [], candlestickPatterns: [], insight: '', grade: 'NO TRADE', timestamp: Date.now() } as SignalData
           }];
       });
 
-      // 1. Fetch Learned Lessons, Macro Context, and Regular Retail Signal concurrently for ultra-fast response
-      const [activeLearnedStrategies, macroContextSummary, retailSignalRes] = await Promise.all([
-        getLearnedStrategies().catch(() => []),
-        generateMacroContext(asset, derivData?.multiTimeframe || {}).catch(() => 'Macro market alignment neutral.'),
-        generateRegularRetailSignal(currentQuery, style, derivData, userSettings).catch((retailErr) => {
-          console.warn("[SniperLiveTrade] Regular retail signal fallback engaged:", retailErr);
-          const refPrice = currentLivePrice || (derivData?.candles?.length ? derivData.candles[derivData.candles.length - 1].close : 100);
-          return generateQuantitativeFallbackSignal(asset, refPrice, derivData, style, userSettings);
-        })
-      ]);
-      const retailSignal: SignalData = retailSignalRes;
+      const activeLearnedStrategies = await getLearnedStrategies().catch(() => []);
 
-      // 2. Dispatch Antigravity Agent to act as Devil's Advocate (auditing the retail setup with 1,000 candles)
-      setMessages(prev => {
-          const filtered = prev.filter(m => m.signal?.id !== 'loading');
-          return [...filtered, {
-              id: Date.now().toString() + '-ag-deep-search',
-              type: 'ai',
-              content: `Regular setup detected: ${retailSignal.signal} (${retailSignal.confidence}% confidence).\n\nNow dispatching the Antigravity Devil's Advocate (using 1,000-candle institutional database & Level 2 orderbook depth) to audit this setup, locate intraday traps, and find structural reasons to invalidate it...`,
-              signal: { id: 'loading', asset: asset, timeframe: tfLabel, signal: 'NEUTRAL', entryPoints: [0], entryType: 'Market Execution', stopLoss: 0, takeProfits: [0, 0], confidence: 0, analysisBreakdown: [], formattedLotSize: '0.00', reasoning: [], checklist: [], candlestickPatterns: [], insight: '', grade: 'NO TRADE', timestamp: Date.now() } as SignalData
-          }];
-      });
-
-      const antigravityVerdict = await generateAntigravityResearch(currentQuery, asset, quantData, retailSignal, macroContextSummary);
-
-      // 2.5 Conflict Resolution & Override Decision Matrix
-      let overrideNote = '';
-      if (antigravityVerdict.verdict === 'VETO') {
-          overrideNote = `🚨 VETO ACTIVE: The Antigravity Devil's Advocate discovered critical structural/orderbook traps. The setup has been completely invalidated.`;
-      } else if (
-          (retailSignal.signal === 'BUY' && antigravityVerdict.verdict === 'PROCEED_SELL') ||
-          (retailSignal.signal === 'SELL' && antigravityVerdict.verdict === 'PROCEED_BUY')
-      ) {
-          if (antigravityVerdict.confidence > retailSignal.confidence) {
-              const alternativeDirection = antigravityVerdict.verdict === 'PROCEED_SELL' ? 'SELL' : 'BUY';
-              overrideNote = `🔄 ADVERSARIAL OVERRIDE: Antigravity has detected a trap and overridden the regular signal!\n- Regular Bias: ${retailSignal.signal} (Confidence: ${retailSignal.confidence}%)\n- Antigravity Skeptic: ${alternativeDirection} (Confidence: ${antigravityVerdict.confidence}%)\nWe prioritize the deep institutional reverse-play!`;
-          } else {
-              overrideNote = `⚖️ DISCREPANCY DETECTED: Regular analysis saw ${retailSignal.signal} but Antigravity institutional research suggested counter-trend play (${antigravityVerdict.verdict}). Antigravity skepticism did not have enough confidence to force an override. Standard signal remains active.`;
-          }
-      } else if (
-          (retailSignal.signal === 'BUY' && antigravityVerdict.verdict === 'PROCEED_BUY') ||
-          (retailSignal.signal === 'SELL' && antigravityVerdict.verdict === 'PROCEED_SELL')
-      ) {
-          overrideNote = `✅ CONVERGENT CONFLICT RESOLUTION: Both the 300-candle regular model and the 1,000-candle Antigravity Devil's Advocate agree on ${retailSignal.signal}! Setup is highly validated.`;
-      } else {
-          overrideNote = `ℹ️ RESOLVED HYBRID BIAS: Regular signal is ${retailSignal.signal}, Antigravity institutional research suggests ${antigravityVerdict.verdict} (${antigravityVerdict.confidence}% confidence).`;
-      }
-
-      setMessages(prev => {
-          const filtered = prev.filter(m => m.signal?.id !== 'loading');
-          return [...filtered, {
-              id: Date.now().toString() + '-ag-compile',
-              type: 'ai',
-              content: `Antigravity audit complete!\nVerdict: ${antigravityVerdict.verdict} (${antigravityVerdict.confidence}% confidence)\n\n${overrideNote}\n\nRunning compiler model to structure entry zones, ATR-calibrated stop loss, and dynamic Kelly/Fractional-Kelly position sizing multipliers...`,
-              signal: { id: 'loading', asset: asset, timeframe: 'M15', signal: 'NEUTRAL', entryPoints: [0], entryType: 'Market Execution', stopLoss: 0, takeProfits: [0, 0], confidence: 0, analysisBreakdown: [], formattedLotSize: '0.00', reasoning: [], checklist: [], candlestickPatterns: [], insight: '', grade: 'NO TRADE', timestamp: Date.now() } as SignalData
-          }];
-      });
-
-      // 3. Compile high-speed Sniper live signal (temperature = 1.0) incorporating the Antigravity QuantConnect research
-      const finalSignal = await generateSniperLiveSignal(
-        currentQuery, 
-        style, 
-        derivData, 
-        activeLearnedStrategies, // Learned strategies
-        quantData,
-        advancedQuantSignal,
-        userSettings,
-        dailyRegime?.regime,
-        antigravityVerdict, // Pass real QuantConnect-aligned Antigravity research
-        selectedModel // Pass user selected model (Model 5, Model 6, Model 7, Model 8)
-      );
-      
-      finalSignal.timeframe = tfLabel;
-
-      // Create rich Markdown details for the UI representation
-      const richInsightMarkdown = `# 🛡️ ANTIGRAVITY DEVIL'S ADVOCATE SYSTEM REPORT
-
-### 🧬 GROUNDED ALGORITHMIC AUTO-SELECTION
-- **Selected Quant Engine Strategy**: ${advancedQuantSignal?.strategyName || 'None'}
-- **Suitability Match Score**: ${advancedQuantSignal?.suitabilityScore || 100}%
-- **Suitability Matching Rationale**: ${advancedQuantSignal?.suitabilityRationale || 'N/A'}
-- **Strategy Mathematical Profile**: ${advancedQuantSignal?.strategyDescription || 'N/A'}
-
----
-
-### 📊 REGULAR TECHNICAL SIGNAL (300-CANDLE MODEL)
-- **Bias**: ${retailSignal.signal}
-- **Confidence**: ${retailSignal.confidence}%
-- **Entry Range**: ${retailSignal.entryRange?.min} - ${retailSignal.entryRange?.max}
-- **Stop Loss**: ${retailSignal.stopLoss}
-- **Take Profits**: ${retailSignal.takeProfits?.join(', ') || 'N/A'}
-- **Regular Trend Reasoning**: ${retailSignal.reasoning?.join(' ') || 'None'}
-
----
-
-### 🧐 ANTIGRAVITY INSTITUTIONAL AUDIT (1,000-CANDLE DEEP RESEARCH)
-- **Skeptic Verdict**: ${antigravityVerdict.verdict}
-- **Skeptic Confidence**: ${antigravityVerdict.confidence}%
-- **Matched QuantConnect Strategy ID**: \`${antigravityVerdict.quantConnectStrategyId}\`
-- **Skeptic Executive Summary**: ${antigravityVerdict.executiveSummary}
-
-#### 🛑 IDENTIFIED STRUCTURAL & ORDERFLOW FLAWS:
-${antigravityVerdict.flawsFound?.map(f => `  * ${f}`).join('\n') || '  * None'}
-
----
-
-### ⚖️ DECISION MATRIX & OVERRIDE STATUS
-**${overrideNote}**
-
----
-
-### 💻 ASSIGNED ALGORITHMIC PARADIGM
-- **Dynamic Kelly Lot Multiplier**: \`${antigravityVerdict.dynamicLotMultiplier}\`
-- **Dynamic R:R Boundaries**: \`${antigravityVerdict.dynamicRiskReward}\`
-
----
-
-## 🔬 DEEP ANTIMARKET ANALYSIS METHODOLOGY
-${antigravityVerdict.deepAnalysisMarkdown}`;
-
-      result = {
-          ...finalSignal,
-          usedBroker: derivData?.usedBroker || 'Deriv',
-          insight: richInsightMarkdown // Display the full structured report inside the UI
+      const effectiveUserSettings: UserSettings = {
+        ...(userSettings || ({} as UserSettings)),
+        sniperEma200Filter: emaFilterEnabled
       };
 
-      // 4. NEURAL ADVERSARIAL OVERRIDE (Hard Logic Veto) - SUSPENDED
-      // const advVeto = quantData?.adversarialVeto;
-      // if (advVeto?.vetoTriggered && advVeto?.adversarialConfidence > 60 && result.signal !== 'NEUTRAL') {
-      //     console.log(`[SniperLiveTrade] NEURAL ADVERSARIAL VETO TRIGGERED: ${advVeto.vetoReasons.join(', ')}`);
-      //     result = {
-      //         ...result,
-      //         signal: 'NEUTRAL',
-      //         grade: 'TRAP/VETO',
-      //         confidence: Math.min(result.confidence, 30),
-      //         reasoning: [
-      //             ...result.reasoning,
-      //             "🛡️ NEURAL ADVERSARIAL OVERRIDE: Setup failed Permutation/Alpha stability tests.",
-      //             ...advVeto.vetoReasons
-      //         ],
-      //         insight: `ADVERSARIAL VETO ENGAGED: The Quant Engine detected a "statistical ghost" or "information homogeneity" risk.\n\nREASONS: ${advVeto.vetoReasons.join(' | ')}\n\nAntigravity Researcher Note: ${antigravityVerdict.substring(0, 300)}...`
-      //     };
-      // }
+      const finalSignal: SignalData = await generateSniperLiveSignal(
+        currentQuery,
+        style,
+        derivData,
+        activeLearnedStrategies,
+        quantData,
+        advancedQuantSignal,
+        effectiveUserSettings,
+        undefined,
+        undefined,
+        selectedModel
+      );
 
-      // 5. Apply Veto Logic to Final Signal (Original Veto) - SUSPENDED
-      // if (isVetoed) {
-      //     console.log(`[SniperLiveTrade] ALGORITHMIC VETO TRIGGERED: ${vetoReason}`);
-      //     result = {
-      //         ...result,
-      //         signal: 'NEUTRAL',
-      //         grade: 'NO TRADE',
-      //         reasoning: [
-      //             ...result.reasoning,
-      //             "⚠️ ALGORITHMIC VETO: Quant Engine blocked execution.",
-      //             vetoReason
-      //         ],
-      //         insight: `QUANT VETO: ${vetoReason}\n\nANTIGRAVITY VERDICT:\n${antigravityVerdict}`
-      //     };
-      // }
+      finalSignal.timeframe = tfLabel;
+
+      const streamSpotPrice = derivData?.price || finalSignal.priceAtSignal || finalSignal.entryPoints?.[0] || 0;
+      const fmtStreamVal = (val: any) => {
+          const num = Number(val);
+          return Number.isFinite(num) && num !== 0 ? formatPrice(num, asset) : 'N/A';
+      };
+
+      const htfTrend = quantData?.tfConfirmation?.htfTrend || quantData?.trend || 'ALIGNED';
+      const confirmTrend = quantData?.tfConfirmation?.confirmTrend || quantData?.trend || 'ALIGNED';
+      const entryTrend = quantData?.tfConfirmation?.entryTrend || quantData?.trend || finalSignal.signal;
+      const mtfAlignmentText = quantData?.tfConfirmation?.allAligned
+          ? `100% Aligned (${htfTrend})`
+          : `${htfTfLabel}: ${htfTrend} | ${confirmTfLabel}: ${confirmTrend} | ${tfLabel}: ${entryTrend}`;
+
+      const bosStatus = quantData?.smcStructuresSummary?.bos?.label || (quantData?.bos ? 'Confirmed Break of Structure' : 'Holding Within Structural Leg');
+      const chochStatus = quantData?.smcStructuresSummary?.choch?.label || (quantData?.choch ? 'Change of Character Detected' : 'No Counter-Trend Reversal Shift');
+
+      const obList = (quantData?.highClarityOBs || []).slice(0, 3).map((o: any) =>
+          `  * [${o.timeframe}] ${o.type}: ${fmtStreamVal(o.low)} – ${fmtStreamVal(o.high)} (50% MT: ${fmtStreamVal(o.meanThreshold)})`
+      ).join('\n') || '  * Anchored on nearest live swing supply/demand base';
+
+      const fvgList = (quantData?.highClarityFVGs || []).slice(0, 3).map((f: any) =>
+          `  * [${f.timeframe}] ${f.type} FVG: ${fmtStreamVal(f.bottom)} – ${fmtStreamVal(f.top)} (50% CE: ${fmtStreamVal(f.consequentEncroachment)})`
+      ).join('\n') || '  * No wide unmitigated imbalance gaps inside immediate range';
+
+      const trendLineSummary = (finalSignal.trendLines && finalSignal.trendLines.length > 0)
+          ? finalSignal.trendLines.map((tl: any) =>
+              `  * ${tl.name} (${tl.timeframe || tfLabel}, ${tl.slope}): ${fmtStreamVal(tl.priceStart)} → ${fmtStreamVal(tl.priceEnd)}${tl.description ? ` — ${tl.description}` : ''}`
+          ).join('\n')
+          : '  * Dynamic EMA 20/50/200 & structural swing slope guiding direction';
+
+      const activeEma200: Ema200FilterSummary | undefined = finalSignal.ema200Filter || (quantData?.ema200Filter ? { ...quantData.ema200Filter, enabled: emaFilterEnabled } : undefined);
+      const emaSummaryLine = activeEma200
+        ? ` 100/200 EMA & Multi-Tool Confluence (${activeEma200.enabled ? 'ACTIVE' : 'ADVISORY'}): ${activeEma200.alignmentLabel} — look for ${activeEma200.allowedDirection === 'BUY_ONLY' ? 'BUYS ONLY' : 'SELLS ONLY'} (${activeEma200.whatToLookFor})`
+        : '';
+
+      const executiveSummaryText = `${asset} is streaming at ${fmtStreamVal(streamSpotPrice)} (${derivData?.usedBroker || 'Deriv'}). Multi-Timeframe Trend & Market Structure favor a ${finalSignal.signal} (${finalSignal.entryType}, ${finalSignal.confidence}% confidence) setup: HTF (${htfTfLabel}) is ${htfTrend}, Entry (${tfLabel}) is ${entryTrend}, with ${bosStatus} inside a ${quantData?.currentZone || 'balanced'} zone${quantData?.isInOTE ? ' (inside OTE sweet spot)' : ''}.${emaSummaryLine} Entry is calibrated at ${finalSignal.entryRange ? `${fmtStreamVal(finalSignal.entryRange.min)} – ${fmtStreamVal(finalSignal.entryRange.max)}` : fmtStreamVal(finalSignal.entryPoints?.[0])} with structural SL invalidation at ${fmtStreamVal(finalSignal.stopLoss)}.`;
+
+      const richInsightMarkdown = `# 📈 PURE PRICE ACTION & STRUCTURE ANALYSIS
+
+### EXECUTIVE SUMMARY
+${executiveSummaryText}
+
+---
+
+### 📡 STREAMING FEED & MULTI-TIMEFRAME TREND
+- **Stream Source**: ${derivData?.usedBroker || 'Deriv'} Live Feed @ ${fmtStreamVal(streamSpotPrice)}
+- **Streamed Bars Analyzed**: ${streamedEntryBars} (${tfLabel}) | ${streamedConfirmBars} (${confirmTfLabel}) | ${streamedHtfBars} (${htfTfLabel})
+- **MTF Trend Alignment**: ${mtfAlignmentText}
+${activeEma200 ? `- **100/200 EMA & Trend Confluence (${activeEma200.enabled ? 'ACTIVE' : 'OFF'})**: ${activeEma200.alignmentLabel} | Price ${activeEma200.pricePosition} 200 EMA (${fmtStreamVal(activeEma200.entryEma200)}) & ${activeEma200.ema100Position || 'N/A'} 100 EMA (${activeEma200.entryEma100 ? fmtStreamVal(activeEma200.entryEma100) : 'N/A'}) | Stack: ${activeEma200.emaStackBias || 'MIXED'} | SuperTrend: ${activeEma200.supertrendBias || 'N/A'} | ADX: ${activeEma200.adx ?? 'N/A'} | **What To Look For**: ${activeEma200.whatToLookFor}\n` : ''}- **Dynamic Trend Structure**: EMA 20: ${fmtStreamVal(quantData?.ema20)} | EMA 50: ${fmtStreamVal(quantData?.ema50)} | EMA 100: ${fmtStreamVal(quantData?.ema100 || activeEma200?.entryEma100)} | EMA 200: ${fmtStreamVal(quantData?.ema200)}
+- **Market Regime**: ${quantData?.regime || quantData?.markovRegime?.currentRegime || 'STRUCTURAL_FLOW'}
+
+### 🏛️ MARKET STRUCTURE & LIQUIDITY MAP
+- **Swing Range**: Last Swing High ${fmtStreamVal(quantData?.lastSwingHigh)} | Last Swing Low ${fmtStreamVal(quantData?.lastSwingLow)}
+- **Break of Structure (BOS)**: ${bosStatus}
+- **Change of Character (CHoCH)**: ${chochStatus}
+- **Premium / Discount & OTE**: ${quantData?.currentZone || 'EQUILIBRIUM'} ${quantData?.isInOTE ? '(Inside 62%–79% Optimal Trade Entry)' : ''}
+- **Strong / Weak Liquidity Targets**:
+  * Protected Floor (Strong Low): ${quantData?.strongWeakLevels?.strongLow ? fmtStreamVal(quantData.strongWeakLevels.strongLow.price) : 'N/A'} | Target SSL (Weak Low): ${quantData?.strongWeakLevels?.weakLow ? fmtStreamVal(quantData.strongWeakLevels.weakLow.price) : fmtStreamVal(quantData?.liquidityHeatmap?.nearestSSL?.price)}
+  * Protected Ceiling (Strong High): ${quantData?.strongWeakLevels?.strongHigh ? fmtStreamVal(quantData.strongWeakLevels.strongHigh.price) : 'N/A'} | Target BSL (Weak High): ${quantData?.strongWeakLevels?.weakHigh ? fmtStreamVal(quantData.strongWeakLevels.weakHigh.price) : fmtStreamVal(quantData?.liquidityHeatmap?.nearestBSL?.price)}
+
+### 🕯️ PRICE ACTION ZONES & CONFIRMATION
+- **Active Order Blocks**:
+${obList}
+- **Fair Value Gaps (FVG)**:
+${fvgList}
+- **Candlestick Confirmation**: ${finalSignal.confirmationPattern || 'Structural displacement & wick rejection'}${finalSignal.candlestickPatterns?.length ? ` (${finalSignal.candlestickPatterns.join(', ')})` : ''}
+- **Trigger Logic**: ${finalSignal.triggerConditions?.retestLogic || 'Hold structural level and confirm displacement close'}
+- **Trendlines & Structural Slopes**:
+${trendLineSummary}
+
+### 🎯 STRUCTURAL EXECUTION & INVALIDATION
+- **Execution Bias**: ${finalSignal.signal} (${finalSignal.entryType}) | **Grade**: ${finalSignal.grade || 'A'}
+- **Entry Zone**: ${finalSignal.entryRange ? `${fmtStreamVal(finalSignal.entryRange.min)} – ${fmtStreamVal(finalSignal.entryRange.max)}` : fmtStreamVal(finalSignal.entryPoints?.[0])}
+- **Structural Stop Loss**: ${fmtStreamVal(finalSignal.stopLoss)}
+- **Take Profit Targets**: ${finalSignal.takeProfits?.map((tp, idx) => `TP${idx + 1}: ${fmtStreamVal(tp)}`).join(' | ') || 'N/A'}`;
+
+      result = JSON.parse(JSON.stringify({
+          ...finalSignal,
+          ...(activeEma200 ? { ema200Filter: activeEma200 } : {}),
+          usedBroker: derivData?.usedBroker || 'Deriv',
+          insight: richInsightMarkdown
+      }));
       
       // 3.5 Log the trade into global analysis history for manual Win/Loss tracking
       if (result && result.signal && result.signal !== 'NEUTRAL') {
@@ -1619,7 +1709,7 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
         const path = `users/${userMetadata.uid}/sniper_messages/${aiMsgId}`;
         try {
           const msgRef = doc(db, 'users', userMetadata.uid, 'sniper_messages', aiMsgId);
-          await setDoc(msgRef, aiMsg);
+          await setDoc(msgRef, JSON.parse(JSON.stringify(aiMsg)));
         } catch (err) {
           handleFirestoreError(err, OperationType.WRITE, path);
         }
@@ -1689,7 +1779,7 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
       <h2 className="text-3xl font-black text-slate-900 dark:text-white mb-4 uppercase tracking-tighter italic">Sniper Access Restricted</h2>
       <p className="text-slate-400 max-w-md mb-10 text-sm leading-relaxed">
         The Sniper Live Trade engine requires high-level clearance. 
-        Request authorization to access institutional-grade setups powered by Gemini 3.1 Flash Lite.
+        Request authorization to access institutional-grade setups powered by GreyAlpha's Quantitative Neural Engine.
       </p>
       <button 
         onClick={handleRequestAccess}
@@ -1714,10 +1804,11 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
   );
 
   return (
-    <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-800 dark:text-slate-200 font-sans selection:bg-emerald-500/30 transition-colors duration-300 backdrop-blur-xl">
+    <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-800 dark:text-slate-200 font-sans selection:bg-emerald-500/30 transition-colors duration-300 relative">
+      <div aria-hidden="true" className="fixed inset-0 backdrop-blur-xl pointer-events-none -z-10" />
       {/* Header */}
       <header className="sticky top-0 z-50 bg-white/80 dark:bg-[#020617]/80 backdrop-blur-xl border-b border-slate-200 dark:border-slate-800/50 px-3 py-1.5 sm:px-4 sm:py-2 transition-colors duration-300">
-        <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+        <div className="w-full max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 lg:px-4">
           <div className="flex items-center justify-between w-full sm:w-auto gap-3">
             <button 
               onClick={onBack}
@@ -1742,6 +1833,10 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                     btnClass = 'bg-sky-500/10 dark:bg-sky-950/40 border-sky-500/30 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20';
                     dotClass = 'bg-sky-500 shadow-sky-500/50';
                     textClass = 'text-sky-700 dark:text-sky-300';
+                  } else if (activeConfig.isPurple) {
+                    btnClass = 'bg-purple-500/10 dark:bg-purple-950/40 border-purple-500/30 text-purple-600 dark:text-purple-400 hover:bg-purple-500/20';
+                    dotClass = 'bg-purple-500 shadow-purple-500/50';
+                    textClass = 'text-purple-700 dark:text-purple-300';
                   }
 
                   return (
@@ -1789,6 +1884,11 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                             dotColor = 'bg-sky-500';
                             itemTextClass = 'text-sky-600 dark:text-sky-400';
                             checkColor = 'text-sky-500';
+                          } else if (cfg.isPurple) {
+                            itemBtnClass = 'hover:bg-purple-500/10 text-slate-700 dark:text-slate-300';
+                            dotColor = 'bg-purple-500';
+                            itemTextClass = 'text-purple-600 dark:text-purple-400 font-bold';
+                            checkColor = 'text-purple-500';
                           }
 
                           return (
@@ -1803,7 +1903,7 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                 <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
                                 <div className="flex flex-col">
                                   <span className={`text-[11px] font-mono font-bold ${itemTextClass}`}>{cfg.label}</span>
-                                  <span className="text-[8px] text-slate-400 font-mono">{cfg.sublabel}</span>
+                                  {cfg.sublabel ? <span className="text-[8px] text-slate-400 font-mono">{cfg.sublabel}</span> : null}
                                 </div>
                               </div>
                               {isSelected && <Check className={`w-3.5 h-3.5 ${checkColor}`} />}
@@ -1928,6 +2028,10 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                   btnClass = 'bg-sky-500/10 dark:bg-sky-950/40 border-sky-500/30 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20';
                   dotClass = 'bg-sky-500 shadow-sky-500/50';
                   textClass = 'text-sky-700 dark:text-sky-300';
+                } else if (activeConfig.isPurple) {
+                  btnClass = 'bg-purple-500/10 dark:bg-purple-950/40 border-purple-500/30 text-purple-600 dark:text-purple-400 hover:bg-purple-500/20';
+                  dotClass = 'bg-purple-500 shadow-purple-500/50';
+                  textClass = 'text-purple-700 dark:text-purple-300';
                 }
 
                 return (
@@ -1983,6 +2087,12 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                           dotClass = 'bg-sky-500';
                           textClass = 'text-sky-600 dark:text-sky-400';
                           checkClass = 'text-sky-500';
+                        } else if (cfg.isPurple) {
+                          btnClasses = 'hover:bg-purple-500/5 dark:hover:bg-purple-950/20 text-slate-700 dark:text-slate-300 border border-transparent hover:border-purple-500/20';
+                          selectedClasses = 'bg-purple-500/10 border border-purple-500/30 text-purple-600 dark:text-purple-400 font-bold';
+                          dotClass = 'bg-purple-500';
+                          textClass = 'text-purple-600 dark:text-purple-400';
+                          checkClass = 'text-purple-500';
                         }
 
                         return (
@@ -2001,9 +2111,11 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                     {cfg.label}
                                   </span>
                                 </div>
-                                <span className="text-[9px] text-slate-400 font-mono block">
-                                  {cfg.sublabel}
-                                </span>
+                                {cfg.sublabel ? (
+                                  <span className="text-[9px] text-slate-400 font-mono block">
+                                    {cfg.sublabel}
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
                             {isSelected && (
@@ -2095,12 +2207,13 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                 </button>
               </div>
             )}
+            <FullscreenToggleButton />
             <ThemeToggleButton />
           </div>
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto px-3 sm:px-4 py-4 pb-28">
+      <main className="w-full max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 py-3 sm:py-4 pb-48 md:pb-32">
         {accessStatus === 'locked' ? renderLocked() : accessStatus === 'pending' ? renderPending() : (
           <>
             {/* Monday/Friday Warning Banner */}
@@ -2151,7 +2264,7 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
             )}
 
             {/* Style Selector */}
-            <div className="mb-3.5 sticky top-12 sm:top-14 z-40 bg-slate-50/90 dark:bg-[#020617]/90 backdrop-blur-md py-1.5 transition-colors duration-300">
+            <div className="mb-3.5 sticky top-12 sm:top-14 z-30 bg-slate-50/90 dark:bg-[#020617]/90 backdrop-blur-md py-1.5 transition-colors duration-300">
               <div className="flex items-center justify-between mb-1.5 px-1">
                 <label className="text-[9px] font-black uppercase tracking-[0.18em] text-slate-400 dark:text-slate-500">
                   Execution Style
@@ -2306,13 +2419,132 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
             </div>
 
             {/* Level 1 & Level 2 Real-Time Streaming Ingestion HUD & Master Flush Controls */}
-            <div className="mb-4">
-              <SniperDataStreamHUD
-                currentAsset={lastAnalyzedAsset || (query ? query.split(' ')[0] : 'US30')}
-                activeModel={selectedModel}
-                onFlushComplete={handleStreamHUDFlushComplete}
-                isAdvancedGranted={isAdvancedStreamingGranted}
-              />
+            <div className="mb-4 rounded-2xl bg-white/70 dark:bg-slate-900/60 midnight:bg-[#070b14]/80 border border-slate-200/80 dark:border-white/[0.08] p-3 shadow-xs transition-all">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-500 shrink-0">
+                    <Database size={15} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        Data Stream Ingestion & Flush Panel
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
+                        (L1 Deriv · L2 cTrader Depth)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {/* Quick Flush Stream button accessible even when panel is hidden */}
+                  <button
+                    onClick={() => handleFlushMarketStream()}
+                    disabled={isFlushingLiveStream}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-slate-700 dark:text-slate-300 hover:text-emerald-500 dark:hover:text-emerald-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700/60 transition-all cursor-pointer disabled:opacity-50 min-h-[36px]"
+                    title="Flush Market Data Streams (L1 + L2)"
+                  >
+                    <RotateCw className={`w-3.5 h-3.5 ${isFlushingLiveStream ? 'animate-spin text-emerald-500' : ''}`} />
+                    <span className="hidden sm:inline">{isFlushingLiveStream ? 'Flushing...' : 'Flush Feed'}</span>
+                  </button>
+
+                  {/* Hide / Show Toggle Button */}
+                  <button
+                    onClick={handleToggleStreamHUD}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700/60 transition-all cursor-pointer min-h-[36px]"
+                    aria-expanded={showStreamHUD}
+                    aria-label={showStreamHUD ? 'Hide Data Stream Ingestion and Flush Panel' : 'Show Data Stream Ingestion and Flush Panel'}
+                  >
+                    {showStreamHUD ? (
+                      <>
+                        <EyeOff size={14} className="text-slate-500 dark:text-slate-400" />
+                        <span>Hide Panel</span>
+                        <ChevronUp size={14} className="text-slate-400" />
+                      </>
+                    ) : (
+                      <>
+                        <Eye size={14} className="text-emerald-500" />
+                        <span>Show Panel</span>
+                        <ChevronDown size={14} className="text-slate-400" />
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact Trend Confluence Filter Control integrated inside Data Stream Panel */}
+              <div className="mt-2.5 pt-2.5 border-t border-slate-100 dark:border-white/5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <TrendingUp className={`w-3.5 h-3.5 shrink-0 ${
+                    !emaFilterEnabled
+                      ? 'text-slate-400'
+                      : liveEma200Summary?.trendBias === 'BEARISH'
+                        ? 'text-rose-500'
+                        : 'text-emerald-500'
+                  }`} />
+                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 truncate">
+                    Trend Confluence
+                  </span>
+                  {liveEma200Summary && (
+                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider shrink-0 ${
+                      !emaFilterEnabled
+                        ? 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                        : liveEma200Summary.trendBias === 'BULLISH'
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                    }`}>
+                      {liveEma200Summary.allowedDirection === 'BUY_ONLY' ? 'BUY ONLY' : 'SELL ONLY'}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={emaFilterEnabled}
+                  aria-label="Toggle Trend Confluence Filter"
+                  onClick={handleToggleEma200Filter}
+                  className={`flex items-center gap-2 px-2.5 py-1 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer shrink-0 ${
+                    emaFilterEnabled
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700/60 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  <span>{emaFilterEnabled ? 'Filter ON' : 'Filter OFF'}</span>
+                  <span
+                    className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                      emaFilterEnabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                        emaFilterEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+              </div>
+
+              {/* Animated Collapsible Ingestion HUD Content */}
+              <AnimatePresence>
+                {showStreamHUD && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.25, ease: [0.23, 1, 0.32, 1] }}
+                    className="overflow-hidden pt-3 border-t border-slate-100 dark:border-white/5 mt-3"
+                  >
+                    <SniperDataStreamHUD
+                      currentAsset={lastAnalyzedAsset || (query ? query.split(' ')[0] : 'US30')}
+                      activeModel={selectedModel}
+                      onFlushComplete={handleStreamHUDFlushComplete}
+                      isAdvancedGranted={isAdvancedStreamingGranted}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             {/* Results Area */}
@@ -2444,238 +2676,15 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                 />
                               </div>
 
-                              {/* Price Levels Grid */}
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
-                                {/* Entry */}
-                                <div className={`border p-5 rounded-3xl group transition-all duration-300 relative overflow-hidden ${
-                                  msg.signal.signal === 'BUY' 
-                                    ? 'bg-emerald-500/[0.04] dark:bg-emerald-950/20 border-emerald-500/20 hover:border-emerald-500/40' 
-                                    : msg.signal.signal === 'SELL' 
-                                    ? 'bg-rose-500/[0.04] dark:bg-rose-950/20 border-rose-500/20 hover:border-rose-500/40' 
-                                    : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800/50 hover:border-slate-300'
-                                }`}>
-                                  <div className="flex justify-between items-center mb-2">
-                                    <span className={`text-[10px] font-black uppercase tracking-widest ${
-                                      msg.signal.signal === 'BUY' ? 'text-emerald-500/80 dark:text-emerald-400/80' : msg.signal.signal === 'SELL' ? 'text-rose-500/80 dark:text-rose-400/80' : 'text-slate-500'
-                                    }`}>
-                                      {msg.signal.entryType === 'Market Execution' ? 'Execution Range' : 'Sniper Entry Range'}
-                                    </span>
-                                    <button onClick={() => copyToClipboard(msg.signal?.entryRange ? `${msg.signal.entryRange.min} - ${msg.signal.entryRange.max}` : (msg.signal?.entryPoints?.join(' - ') || ''), `Entry-${msg.id}`)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors">
-                                      {copied === `Entry-${msg.id}` ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                                    </button>
-                                  </div>
-                                  <div className={`text-2xl font-black tracking-tighter flex items-baseline gap-2 ${
-                                    msg.signal.signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : msg.signal.signal === 'SELL' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
-                                  }`}>
-                                    {msg.signal?.entryRange 
-                                        ? `${msg.signal.entryRange.min} - ${msg.signal.entryRange.max}` 
-                                        : msg.signal?.entryPoints?.length > 1 
-                                          ? `${msg.signal.entryPoints[0]} - ${msg.signal.entryPoints[msg.signal.entryPoints.length - 1]}`
-                                          : (msg.signal?.entryPoints?.[0] || msg.signal.priceAtSignal || 'N/A')}
-                                    {msg.signal.entryType === 'Market Execution' && (
-                                      <span className="text-[10px] font-black text-emerald-500 uppercase tracking-widest animate-pulse">Live</span>
-                                    )}
-                                  </div>
-                                  {msg.signal?.triggerConditions && (
-                                    <div className={`mt-2 text-[9px] font-bold uppercase tracking-tighter flex items-center gap-1 ${
-                                      msg.signal.signal === 'BUY' ? 'text-emerald-500/70' : 'text-rose-500/70'
-                                    }`}>
-                                      <Zap className="w-2.5 h-2.5" />
-                                      {msg.signal.triggerConditions.entryTriggerCandle || 'Neural Trigger Active'}
-                                    </div>
-                                  )}
-                                  <div className="mt-2 flex flex-col gap-1">
-                                    {msg.signal.entryType === 'Market Execution' ? (
-                                      <div className="flex flex-col gap-1 mt-1">
-                                        <div className="text-[10px] font-bold text-emerald-600/90 dark:text-emerald-400/90 bg-emerald-500/10 px-2 py-1 rounded inline-flex items-center gap-1 w-fit border border-emerald-500/20">
-                                          <Zap className="w-3 h-3" />
-                                          {msg.signal.entryType} @ {msg.signal.priceAtSignal}
-                                        </div>
-                                      </div>
-                                    ) : (
-                                      <div className="text-[10px] font-bold text-slate-500 bg-slate-100 dark:bg-slate-800/50 px-2 py-1 rounded inline-flex items-center gap-1 w-fit mt-1">
-                                        <Target className="w-3 h-3" />
-                                        {msg.signal.entryType}
-                                      </div>
-                                    )}
-                                    {msg.signal?.expirationTime && (
-                                      <div className="text-[10px] font-bold text-amber-600/80 dark:text-amber-500/80 bg-amber-500/10 dark:bg-amber-500/10 border border-amber-500/20 px-2 py-1 rounded w-fit mt-1 max-w-full">
-                                        <Clock className="w-3 h-3 inline-block mr-1 mb-0.5" />
-                                        <span className="leading-tight">{msg.signal.expirationTime}</span>
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
+                              {/* Dynamic Risk-Reward Ratio Calibrator, Visualizer, Price Levels & Trade Execution */}
+                              <DynamicRRCalibrator 
+                                signal={msg.signal} 
+                                messageId={msg.id} 
+                                userMetadata={userMetadata} 
+                                livePrice={livePrice} 
+                              />
 
-                                {/* Stop Loss */}
-                                <div className={`border p-5 rounded-3xl group transition-all duration-300 ${
-                                  msg.signal.signal === 'BUY' 
-                                    ? 'bg-emerald-500/[0.04] dark:bg-emerald-950/20 border-emerald-500/20 hover:border-emerald-500/40' 
-                                    : msg.signal.signal === 'SELL' 
-                                    ? 'bg-rose-500/[0.04] dark:bg-rose-950/20 border-rose-500/20 hover:border-rose-500/40' 
-                                    : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800/50 hover:border-slate-300'
-                                }`}>
-                                  <div className="flex justify-between items-center mb-2">
-                                    <span className={`text-[10px] font-black uppercase tracking-widest flex items-center gap-1 ${
-                                      msg.signal.signal === 'BUY' ? 'text-emerald-500/80 dark:text-emerald-400/80' : msg.signal.signal === 'SELL' ? 'text-rose-500/80 dark:text-rose-400/80' : 'text-slate-500'
-                                    }`}>
-                                      <ShieldCheck className="w-3.5 h-3.5 text-indigo-500 animate-pulse" />
-                                      L2 Shielded SL
-                                    </span>
-                                    <button onClick={() => copyToClipboard(msg.signal!.stopLoss.toString(), `SL-${msg.id}`)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors">
-                                      {copied === `SL-${msg.id}` ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                                    </button>
-                                  </div>
-                                  <div className={`text-2xl font-black tracking-tighter ${
-                                    msg.signal.signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : msg.signal.signal === 'SELL' ? 'text-rose-500 dark:text-rose-400' : 'text-slate-500'
-                                  }`}>{msg.signal.stopLoss}</div>
-                                  
-                                  <div className="mt-2 text-[9px] font-bold text-indigo-500 dark:text-indigo-400 bg-indigo-500/10 px-2 py-1 rounded-lg border border-indigo-500/20 flex items-center gap-1 w-fit">
-                                    <ShieldCheck className="w-3 h-3" />
-                                    {msg.signal.quantData?.scalpTargets?.l2ShieldNote || 'Protected behind L2 Orderbook Liquidity Depth'}
-                                  </div>
-                                </div>
 
-                                {/* Take Profit 1 */}
-                                <div className={`border p-5 rounded-3xl group transition-all duration-300 ${
-                                  msg.signal.signal === 'BUY' 
-                                    ? 'bg-emerald-500/[0.04] dark:bg-emerald-950/20 border-emerald-500/20 hover:border-emerald-500/40' 
-                                    : msg.signal.signal === 'SELL' 
-                                    ? 'bg-rose-500/[0.04] dark:bg-rose-950/20 border-rose-500/20 hover:border-rose-500/40' 
-                                    : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800/50 hover:border-slate-300'
-                                }`}>
-                                  <div className="flex justify-between items-center mb-2">
-                                    <span className={`text-[10px] font-black uppercase tracking-widest ${
-                                      msg.signal.signal === 'BUY' ? 'text-emerald-500/80 dark:text-emerald-400/80' : msg.signal.signal === 'SELL' ? 'text-rose-500/80 dark:text-rose-400/80' : 'text-slate-500'
-                                    }`}>Take Profit 1</span>
-                                    <button onClick={() => copyToClipboard(msg.signal!.takeProfits[0].toString(), `TP1-${msg.id}`)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors">
-                                      {copied === `TP1-${msg.id}` ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                                    </button>
-                                  </div>
-                                  <div className={`text-2xl font-black tracking-tighter ${
-                                    msg.signal.signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : msg.signal.signal === 'SELL' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'
-                                  }`}>{msg.signal.takeProfits[0]}</div>
-                                </div>
-
-                                {/* Take Profit 2 */}
-                                <div className={`border p-5 rounded-3xl group transition-all duration-300 ${
-                                  msg.signal.signal === 'BUY' 
-                                    ? 'bg-emerald-500/[0.04] dark:bg-emerald-950/20 border-emerald-500/20 hover:border-emerald-500/40' 
-                                    : msg.signal.signal === 'SELL' 
-                                    ? 'bg-rose-500/[0.04] dark:bg-rose-950/20 border-rose-500/20 hover:border-rose-500/40' 
-                                    : 'bg-white/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800/50 hover:border-slate-300'
-                                }`}>
-                                  <div className="flex justify-between items-center mb-2">
-                                    <span className={`text-[10px] font-black uppercase tracking-widest ${
-                                      msg.signal.signal === 'BUY' ? 'text-emerald-500/80 dark:text-emerald-400/80' : msg.signal.signal === 'SELL' ? 'text-rose-500/80 dark:text-rose-400/80' : 'text-slate-500'
-                                    }`}>Take Profit 2</span>
-                                    <button onClick={() => copyToClipboard(msg.signal!.takeProfits[1].toString(), `TP2-${msg.id}`)} className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors">
-                                      {copied === `TP2-${msg.id}` ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
-                                    </button>
-                                  </div>
-                                  <div className={`text-2xl font-black tracking-tighter ${
-                                    msg.signal.signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : msg.signal.signal === 'SELL' ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'
-                                  }`}>{msg.signal.takeProfits[1]}</div>
-                                </div>
-                              </div>
-
-                              {/* RR Levels */}
-                              {msg.signal.rrLevels && (
-                                  <div className={`mt-4 mb-8 border rounded-[2rem] p-6 backdrop-blur-xl transition-all duration-300 ${
-                                    msg.signal.signal === 'BUY' 
-                                      ? 'bg-emerald-500/[0.03] dark:bg-emerald-950/10 border-emerald-500/10' 
-                                      : msg.signal.signal === 'SELL' 
-                                      ? 'bg-rose-500/[0.03] dark:bg-rose-950/10 border-rose-500/10' 
-                                      : 'bg-white/50 dark:bg-slate-900/30 border-slate-200 dark:border-slate-800/50'
-                                  }`}>
-                                      <h3 className={`text-[10px] font-black uppercase tracking-[0.2em] mb-4 ${
-                                        msg.signal.signal === 'BUY' ? 'text-emerald-500' : msg.signal.signal === 'SELL' ? 'text-rose-500' : 'text-slate-500'
-                                      }`}>
-                                          Risk/Reward Breakdown
-                                      </h3>
-                                      <div className="grid grid-cols-3 gap-3">
-                                          {/* TP1 */}
-                                          <div className={`border rounded-2xl p-3 text-center transition-all duration-300 ${
-                                            msg.signal.signal === 'BUY' 
-                                              ? 'bg-emerald-500/[0.05] border-emerald-500/20' 
-                                              : msg.signal.signal === 'SELL' 
-                                              ? 'bg-rose-500/[0.05] border-rose-500/20' 
-                                              : 'bg-slate-100 dark:bg-slate-800/50 border-slate-200/50'
-                                          }`}>
-                                              <div className={`text-[9px] font-black uppercase tracking-widest mb-1 ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500/70' : msg.signal.signal === 'SELL' ? 'text-rose-500/70' : 'text-slate-500'
-                                              }`}>
-                                                  TP1 • {msg.signal.rrLevels?.rrRatios?.tp1 || '1:1.5'}
-                                              </div>
-                                              <div className={`text-sm font-black ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500' : msg.signal.signal === 'SELL' ? 'text-rose-500' : 'text-slate-600'
-                                              }`}>
-                                                  {msg.signal.takeProfits[0]}
-                                              </div>
-                                              <div className="text-[9px] text-slate-500 mt-1">
-                                                  Close 50%
-                                              </div>
-                                          </div>
-
-                                          {/* TP2 */}
-                                          <div className={`border rounded-2xl p-3 text-center transition-all duration-300 ${
-                                            msg.signal.signal === 'BUY' 
-                                              ? 'bg-emerald-500/[0.05] border-emerald-500/20' 
-                                              : msg.signal.signal === 'SELL' 
-                                              ? 'bg-rose-500/[0.05] border-rose-500/20' 
-                                              : 'bg-slate-100 dark:bg-slate-800/50 border-slate-200/50'
-                                          }`}>
-                                              <div className={`text-[9px] font-black uppercase tracking-widest mb-1 ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500/70' : msg.signal.signal === 'SELL' ? 'text-rose-500/70' : 'text-slate-500'
-                                              }`}>
-                                                  TP2 • {msg.signal.rrLevels?.rrRatios?.tp2 || '1:2.5'}
-                                              </div>
-                                              <div className={`text-sm font-black ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500' : msg.signal.signal === 'SELL' ? 'text-rose-500' : 'text-slate-600'
-                                              }`}>
-                                                  {msg.signal.takeProfits[1]}
-                                              </div>
-                                              <div className="text-[9px] text-slate-500 mt-1">
-                                                  Close 30%
-                                              </div>
-                                          </div>
-
-                                          {/* TP3 */}
-                                          <div className={`border rounded-2xl p-3 text-center transition-all duration-300 ${
-                                            msg.signal.signal === 'BUY' 
-                                              ? 'bg-emerald-500/[0.05] border-emerald-500/20' 
-                                              : msg.signal.signal === 'SELL' 
-                                              ? 'bg-rose-500/[0.05] border-rose-500/20' 
-                                              : 'bg-slate-100 dark:bg-slate-800/50 border-slate-200/50'
-                                          }`}>
-                                              <div className={`text-[9px] font-black uppercase tracking-widest mb-1 ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500/70' : msg.signal.signal === 'SELL' ? 'text-rose-500/70' : 'text-slate-500'
-                                              }`}>
-                                                  TP3 • {msg.signal.rrLevels?.rrRatios?.tp3 || '1:3.5'}
-                                              </div>
-                                              <div className={`text-sm font-black ${
-                                                msg.signal.signal === 'BUY' ? 'text-emerald-500' : msg.signal.signal === 'SELL' ? 'text-rose-500' : 'text-slate-600'
-                                              }`}>
-                                                  {msg.signal.takeProfits[2] || 'N/A'}
-                                              </div>
-                                              <div className="text-[9px] text-slate-500 mt-1">
-                                                  Close 20%
-                                              </div>
-                                          </div>
-                                      </div>
-
-                                      {/* Breakeven Alert */}
-                                      <div className={`mt-3 border rounded-xl px-3 py-2 text-[10px] font-bold text-center uppercase tracking-widest transition-all duration-300 ${
-                                        msg.signal.signal === 'BUY' 
-                                          ? 'bg-amber-500/5 border-amber-500/20 text-amber-500/80' 
-                                          : msg.signal.signal === 'SELL' 
-                                          ? 'bg-amber-500/5 border-amber-500/20 text-amber-500/80' 
-                                          : 'bg-amber-500/5 border-amber-500/20 text-amber-500/80'
-                                      }`}>
-                                          ⚡ Move SL to {msg.signal.entryPoints?.[0]} after TP1 hits
-                                      </div>
-                                  </div>
-                              )}
 
                               {/* Position Management */}
                               {msg.signal.signal !== 'NEUTRAL' && (msg.signal.formattedLotSize || msg.signal.recommendedPositions) && (
@@ -2801,9 +2810,9 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                               </div>
                             </div>
 
-                            {/* Antigravity Insight */}
+                            {/* Pure Price Action & Structure Report */}
                              {msg.signal.insight && (
-                               <AntigravityVerdictDisplay insight={msg.signal.insight} />
+                               <PriceActionInsightDisplay insight={msg.signal.insight} />
                              )}
 
                             {/* Quant Engine Live Market Telemetry */}
@@ -2886,6 +2895,86 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                               </div>
                             )}
 
+                            {/* 100/200 EMA & Multi-Indicator Trend Confluence Playbook */}
+                            {msg.signal.ema200Filter && (
+                              <div className={`mt-4 rounded-[2rem] border p-5 ${
+                                msg.signal.ema200Filter.trendBias === 'BULLISH'
+                                  ? 'bg-emerald-500/[0.06] dark:bg-emerald-500/10 border-emerald-500/25'
+                                  : 'bg-rose-500/[0.06] dark:bg-rose-500/10 border-rose-500/25'
+                              }`}>
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                  <h3 className={`text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-2 ${
+                                    msg.signal.ema200Filter.trendBias === 'BULLISH'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-rose-600 dark:text-rose-400'
+                                  }`}>
+                                    {msg.signal.ema200Filter.trendBias === 'BULLISH' ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
+                                    100/200 EMA Trend Confluence ({msg.signal.ema200Filter.enabled ? 'ACTIVE' : 'ADVISORY'})
+                                  </h3>
+                                  <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider ${
+                                    msg.signal.ema200Filter.allowedDirection === 'BUY_ONLY'
+                                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                      : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                                  }`}>
+                                    {msg.signal.ema200Filter.allowedDirection === 'BUY_ONLY' ? 'LOOK FOR BUYS ONLY' : 'LOOK FOR SELLS ONLY'} • {msg.signal.ema200Filter.alignmentLabel}
+                                  </span>
+                                </div>
+
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-3">
+                                  <div className="bg-white/60 dark:bg-slate-900/50 rounded-xl p-2.5 border border-slate-200/50 dark:border-slate-800/50">
+                                    <div className="text-[9px] font-bold uppercase text-slate-400">Entry 100 EMA</div>
+                                    <div className="text-xs font-mono font-bold text-slate-900 dark:text-white mt-0.5">
+                                      {msg.signal.ema200Filter.entryEma100 ? formatPrice(msg.signal.ema200Filter.entryEma100, msg.signal.asset) : 'N/A'}
+                                      {msg.signal.ema200Filter.ema100Slope ? ` (${msg.signal.ema200Filter.ema100Slope})` : ''}
+                                    </div>
+                                  </div>
+                                  <div className="bg-white/60 dark:bg-slate-900/50 rounded-xl p-2.5 border border-slate-200/50 dark:border-slate-800/50">
+                                    <div className="text-[9px] font-bold uppercase text-slate-400">Entry 200 EMA</div>
+                                    <div className="text-xs font-mono font-bold text-slate-900 dark:text-white mt-0.5">
+                                      {formatPrice(msg.signal.ema200Filter.entryEma200, msg.signal.asset)} ({msg.signal.ema200Filter.slope})
+                                    </div>
+                                  </div>
+                                  <div className="bg-white/60 dark:bg-slate-900/50 rounded-xl p-2.5 border border-slate-200/50 dark:border-slate-800/50">
+                                    <div className="text-[9px] font-bold uppercase text-slate-400">EMA Stack / SuperTrend</div>
+                                    <div className="text-xs font-black text-slate-900 dark:text-white mt-0.5">
+                                      {msg.signal.ema200Filter.emaStackBias?.replace('_', ' ') || msg.signal.ema200Filter.pricePosition} • {msg.signal.ema200Filter.supertrendBias || 'N/A'}
+                                    </div>
+                                  </div>
+                                  <div className="bg-white/60 dark:bg-slate-900/50 rounded-xl p-2.5 border border-slate-200/50 dark:border-slate-800/50">
+                                    <div className="text-[9px] font-bold uppercase text-slate-400">ADX (14) / History</div>
+                                    <div className="text-xs font-black text-slate-900 dark:text-white mt-0.5">
+                                      ADX {msg.signal.ema200Filter.adx ?? 'N/A'} • {msg.signal.ema200Filter.barsAnalyzed || 'Deep'} bars
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {msg.signal.ema200Filter.toolsBreakdown && msg.signal.ema200Filter.toolsBreakdown.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5 mb-3">
+                                    {msg.signal.ema200Filter.toolsBreakdown.map((tool) => (
+                                      <span
+                                        key={tool.name}
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-semibold border ${
+                                          tool.bias === 'BULLISH'
+                                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20'
+                                            : tool.bias === 'BEARISH'
+                                              ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/20'
+                                              : 'bg-white/60 dark:bg-slate-900/50 text-slate-600 dark:text-slate-300 border-slate-200/60 dark:border-slate-800/60'
+                                        }`}
+                                      >
+                                        <span className="font-black">{tool.name}:</span>
+                                        <span>{tool.detail}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                <div className="bg-white/70 dark:bg-slate-950/40 rounded-xl px-3.5 py-2.5 border border-slate-200/50 dark:border-slate-800/50 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mr-2">What To Look For:</span>
+                                  {msg.signal.ema200Filter.whatToLookFor}
+                                </div>
+                              </div>
+                            )}
+
                             {/* Enhanced Institutional Price Action & SMC Structure Analysis */}
                             {msg.signal.quantData && (
                               <div className="mt-4 bg-white/50 dark:bg-slate-900/30 border border-slate-200 dark:border-slate-800/50 rounded-[2rem] p-6 space-y-4">
@@ -2960,6 +3049,19 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                     </span>
                                     <div className="space-y-2 text-xs">
                                       <div className="p-2 bg-slate-200/50 dark:bg-slate-900/50 rounded-xl flex items-center justify-between">
+                                        <span className="font-bold text-slate-600 dark:text-slate-300">200 EMA Primary Trend</span>
+                                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                          (msg.signal.quantData.trend200Ema || msg.signal.quantData.trend) === 'BULLISH'
+                                            ? 'bg-emerald-500/20 text-emerald-500'
+                                            : (msg.signal.quantData.trend200Ema || msg.signal.quantData.trend) === 'BEARISH'
+                                            ? 'bg-rose-500/20 text-rose-500'
+                                            : 'bg-slate-500/10 text-slate-400'
+                                        }`}>
+                                          {msg.signal.quantData.trend200Ema || msg.signal.quantData.trend || 'NEUTRAL'}
+                                        </span>
+                                      </div>
+
+                                      <div className="p-2 bg-slate-200/50 dark:bg-slate-900/50 rounded-xl flex items-center justify-between">
                                         <span className="font-bold text-slate-600 dark:text-slate-300">Break of Structure (BOS)</span>
                                         <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
                                           msg.signal.quantData.bos ? 'bg-emerald-500/20 text-emerald-500' : 'bg-slate-500/10 text-slate-400'
@@ -2974,6 +3076,17 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                           msg.signal.quantData.choch ? 'bg-indigo-500/20 text-indigo-500' : 'bg-slate-500/10 text-slate-400'
                                         }`}>
                                           {msg.signal.quantData.smcStructuresSummary?.choch?.label || (msg.signal.quantData.choch ? 'DETECTED' : 'NONE')}
+                                        </span>
+                                      </div>
+
+                                      <div className="p-2 bg-slate-200/50 dark:bg-slate-900/50 rounded-xl flex items-center justify-between">
+                                        <span className="font-bold text-slate-600 dark:text-slate-300">Liquidity Sweep</span>
+                                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                          msg.signal.quantData.liquiditySweep || msg.signal.quantData.liquidityPrediction?.imminentSweep
+                                            ? 'bg-amber-500/20 text-amber-500'
+                                            : 'bg-slate-500/10 text-slate-400'
+                                        }`}>
+                                          {msg.signal.quantData.liquiditySweep || (msg.signal.quantData.liquidityPrediction?.nextTarget ? `TARGET ${msg.signal.quantData.liquidityPrediction.nextTarget}` : 'NONE')}
                                         </span>
                                       </div>
 
@@ -3041,10 +3154,32 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
 
                                   {/* 3. Volume Voids & Fading Momentum Reversals */}
                                   <div className="bg-slate-100/50 dark:bg-slate-800/30 p-4 rounded-2xl border border-slate-200/40 dark:border-slate-800/40">
-                                    <span className="text-[9px] font-black uppercase tracking-widest text-slate-500 block mb-2">
-                                      Volume Voids & Reversal Zones
-                                    </span>
+                                    <div className="flex items-center justify-between mb-2">
+                                      <span className="text-[9px] font-black uppercase tracking-widest text-slate-500">
+                                        Volume Telemetry & Voids
+                                      </span>
+                                      <span className={`text-[8px] font-bold px-1.5 py-0.5 rounded ${
+                                        msg.signal.quantData.volumeAvailable !== false && msg.signal.quantData.volumeNodesAnalysis?.volumeAvailable !== false
+                                          ? 'bg-emerald-500/10 text-emerald-500'
+                                          : 'bg-amber-500/10 text-amber-500'
+                                      }`}>
+                                        {msg.signal.quantData.volumeAvailable !== false && msg.signal.quantData.volumeNodesAnalysis?.volumeAvailable !== false
+                                          ? 'REAL VOL ACTIVE'
+                                          : 'NO RAW VOL'}
+                                      </span>
+                                    </div>
                                     <div className="space-y-2 text-xs">
+                                      {(msg.signal.quantData.volumeAvailable === false || msg.signal.quantData.volumeNodesAnalysis?.volumeAvailable === false) && (
+                                        <div className="p-2.5 bg-amber-500/10 border border-amber-500/20 rounded-xl">
+                                          <span className="text-[10px] font-black text-amber-500 uppercase block">
+                                            Volume Telemetry Unavailable on Current Feed
+                                          </span>
+                                          <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">
+                                            Scoring is strictly re-normalized across 200 EMA trend, RSI(14), ATR(14), and Market Structure (BOS, CHoCH, Swings & Sweeps). Synthetic volume is never fabricated.
+                                          </p>
+                                        </div>
+                                      )}
+
                                       {msg.signal.quantData.volumeNodesAnalysis?.momentumFading?.isFading && (
                                         <div className="p-2 bg-amber-500/10 border border-amber-500/30 rounded-xl">
                                           <span className="text-[10px] font-black text-amber-500 uppercase block">
@@ -3078,7 +3213,9 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
                                         </div>
                                       )}
 
-                                      {!msg.signal.quantData.volumeNodesAnalysis?.momentumFading?.isFading &&
+                                      {msg.signal.quantData.volumeAvailable !== false &&
+                                       msg.signal.quantData.volumeNodesAnalysis?.volumeAvailable !== false &&
+                                       !msg.signal.quantData.volumeNodesAnalysis?.momentumFading?.isFading &&
                                        !msg.signal.quantData.volumeNodesAnalysis?.weakVolumeVoids?.length && (
                                         <p className="text-[10px] text-slate-400 italic">Volume distribution is balanced across price tiers.</p>
                                       )}
@@ -3419,48 +3556,48 @@ ${antigravityVerdict.deepAnalysisMarkdown}`;
 
       {/* Input Area */}
       {accessStatus === 'granted' && (
-        <div className="fixed bottom-0 left-0 right-0 bg-gradient-to-t from-slate-50 via-slate-50 dark:from-[#020617] dark:via-[#020617] to-transparent pt-4 pb-3 px-3 transition-colors duration-300 z-30">
-          <div className="max-w-4xl mx-auto">
-            {/* Streaming Protocol Selection Control */}
-            <div className="flex flex-col items-center gap-1 mb-2">
-              <div className="bg-slate-100/90 dark:bg-slate-900/90 border border-slate-200/60 dark:border-slate-800/60 rounded-xl p-0.5 flex gap-1 shadow-xs backdrop-blur-md">
+        <div className="fixed bottom-[calc(3.75rem+max(0.75rem,env(safe-area-inset-bottom,0.75rem)))] md:bottom-0 left-0 right-0 bg-gradient-to-t from-slate-50 via-slate-50/95 dark:from-[#020617] dark:via-[#020617]/95 to-transparent pt-3 sm:pt-4 pb-2.5 sm:pb-3 px-2.5 sm:px-3 transition-colors duration-300 z-[35]">
+          <div className="w-full max-w-7xl mx-auto lg:px-4">
+            {/* Streaming Protocol Selection Control (Icon Only: L1 green & L2 purple) */}
+            <div className="flex items-center justify-end gap-1 mb-2 px-1">
+              <div className="bg-white/90 dark:bg-slate-900/90 border border-slate-200/60 dark:border-slate-800/65 rounded-xl p-1 flex items-center gap-1.5 shadow-xs backdrop-blur-md">
                 <button
                   type="button"
                   onClick={() => handleStreamingModeChange('Standard')}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] uppercase tracking-wider font-bold transition-all cursor-pointer ${
+                  title="L1 Standard Streaming (Deriv)"
+                  aria-label="L1 Standard Streaming (Deriv)"
+                  className={`p-1.5 rounded-lg font-mono text-[10px] font-bold transition-all cursor-pointer flex items-center gap-1 ${
                     selectedStreamingMode === 'Standard'
-                      ? 'bg-emerald-500 text-white shadow-xs'
-                      : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                      ? 'bg-emerald-500 text-white shadow-sm'
+                      : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20'
                   }`}
                 >
-                  <div className={`w-1.5 h-1.5 rounded-full ${selectedStreamingMode === 'Standard' ? 'bg-white' : 'bg-slate-400'} animate-pulse`} />
-                  Standard Streaming (Deriv)
+                  <Zap className="w-3.5 h-3.5" />
+                  <span className="text-[9px] font-extrabold">L1</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleStreamingModeChange('Advanced')}
+                  onClick={() => {
+                    if (isAdvancedStreamingGranted) {
+                      handleStreamingModeChange('Advanced');
+                    }
+                  }}
                   disabled={!isAdvancedStreamingGranted}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] uppercase tracking-wider font-bold transition-all cursor-pointer ${
-                    selectedStreamingMode === 'Advanced'
-                      ? 'bg-indigo-500 text-white shadow-xs'
-                      : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
-                  } ${!isAdvancedStreamingGranted ? 'opacity-40 cursor-not-allowed' : ''}`}
+                  title={isAdvancedStreamingGranted ? "L2 Advanced Streaming (cTrader)" : "L2 Advanced Streaming restricted. Contact admin for access."}
+                  aria-label="L2 Advanced Streaming (cTrader)"
+                  className={`p-1.5 rounded-lg font-mono text-[10px] font-bold transition-all flex items-center gap-1 ${
+                    !isAdvancedStreamingGranted
+                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700/60 opacity-40 cursor-not-allowed select-none'
+                      : selectedStreamingMode === 'Advanced'
+                        ? 'bg-purple-600 text-white shadow-sm cursor-pointer'
+                        : 'bg-purple-500/10 text-purple-600 dark:text-purple-400 hover:bg-purple-500/20 cursor-pointer'
+                  }`}
                 >
-                  {!isAdvancedStreamingGranted ? (
-                    <svg xmlns="http://www.w3.org/2000/svg" className="h-2.5 w-2.5 text-slate-400" viewBox="0 0 20 20" fill="currentColor">
-                      <path fillRule="evenodd" d="M5 9V7a5 5 0 0110 0v2a2 2 0 012 2v5a2 2 0 01-2 2H5a2 2 0 01-2-2v-5a2 2 0 012-2zm8-2v2H7V7a3 3 0 016 0z" clipRule="evenodd" />
-                    </svg>
-                  ) : (
-                    <div className={`w-1.5 h-1.5 rounded-full ${selectedStreamingMode === 'Advanced' ? 'bg-white' : 'bg-slate-400'} animate-pulse`} />
-                  )}
-                  Advanced Streaming (cTrader)
+                  <Layers className="w-3.5 h-3.5" />
+                  <span className="text-[9px] font-extrabold">L2</span>
+                  {!isAdvancedStreamingGranted && <span className="text-[8px] leading-none">🔒</span>}
                 </button>
               </div>
-              {!isAdvancedStreamingGranted && (
-                <p className="text-[8px] text-amber-500/80 font-semibold tracking-wide uppercase">
-                  ⚠️ Advanced cTrader Streaming is locked. Request access from the oversight team.
-                </p>
-              )}
             </div>
 
             <form 

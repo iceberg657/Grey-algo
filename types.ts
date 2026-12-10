@@ -46,18 +46,16 @@ export interface UserSettings extends Partial<AccountSettings> {
     executionAlgorithm?: 'Standard' | 'TWAP' | 'VWAP' | 'Smart Order Router (SOR)' | 'Implementation Shortfall';
     twelveDataApiKey?: string;
     derivApiToken?: string;
-    tradeNotificationDerivToken?: string;
     geminiApiKey?: string;
     useStrictKeyMode?: boolean;
     deepThinking?: boolean;
     language?: string;
     streamingMode?: 'Standard' | 'Advanced';
     enableCTrader?: boolean;
-    showDashboardSignals?: boolean;
-    playSoundOnNotification?: boolean;
     ctraderClientId?: string;
     ctraderClientSecret?: string;
     ctraderRedirectUri?: string;
+    sniperEma200Filter?: boolean;
 }
 
 export interface GlobalTrendInfo {
@@ -146,6 +144,42 @@ export interface VerificationProtocol {
     riskRewardCheck: VerificationStep;
 }
 
+export interface Ema200FilterSummary {
+    enabled: boolean;
+    entryEma200: number;
+    confirmEma200?: number;
+    htfEma200?: number;
+    entryEma100?: number;
+    confirmEma100?: number;
+    htfEma100?: number;
+    entryEma50?: number;
+    ema100Position?: 'ABOVE' | 'BELOW';
+    ema100Slope?: 'RISING' | 'FALLING' | 'FLAT';
+    emaStackBias?: 'BULLISH_STACK' | 'BEARISH_STACK' | 'MIXED';
+    adx?: number;
+    plusDI?: number;
+    minusDI?: number;
+    supertrendBias?: 'BULLISH' | 'BEARISH';
+    regressionBias?: 'BULLISH' | 'BEARISH' | 'FLAT';
+    trendScore?: number;
+    barsAnalyzed?: number;
+    toolsBreakdown?: {
+        name: string;
+        bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+        detail: string;
+    }[];
+    currentPrice: number;
+    pricePosition: 'ABOVE' | 'BELOW';
+    slope: 'RISING' | 'FALLING' | 'FLAT';
+    trendBias: 'BULLISH' | 'BEARISH';
+    allowedDirection: 'BUY_ONLY' | 'SELL_ONLY';
+    alignedTimeframes: number;
+    totalTimeframes: number;
+    alignmentLabel: string;
+    distancePercent: number;
+    whatToLookFor: string;
+}
+
 export interface Trade {
     id?: string;
     uid: string;
@@ -153,6 +187,13 @@ export interface Trade {
     signal: 'BUY' | 'SELL' | 'NEUTRAL';
     timestamp: number;
     outcome: 'Win' | 'Loss' | 'No Trade' | 'Pending';
+    pnl?: number;
+    pips?: number;
+    entryPrice?: number;
+    exitPrice?: number;
+    lotSize?: number;
+    riskAmount?: number;
+    journaledAt?: number;
     notes?: string;
     signalData: SignalData;
 }
@@ -266,6 +307,7 @@ export interface SignalData {
     candlestickPatterns?: string[];
     demandSupplyZones?: DemandSupplyZone[];
     confirmationPattern?: string;
+    ema200Filter?: Ema200FilterSummary;
     confluenceMatrix?: {
         latestPrice: number;
         fvg: { type: "bullish" | "bearish"; upper: number; lower: number } | null;

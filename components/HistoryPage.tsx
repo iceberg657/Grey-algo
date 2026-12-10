@@ -4,6 +4,7 @@ import type { SignalData, Trade } from '../types';
 import { getHistory, clearHistory } from '../services/historyService';
 import { getTradeHistory } from '../services/tradeLogger';
 import { ThemeToggleButton } from './ThemeToggleButton';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { PerformanceDashboard } from './PerformanceDashboard';
 
 interface HistoryPageProps {
@@ -112,32 +113,27 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ onSelectAnalysis, onBa
     };
     
     return (
-         <div className="min-h-screen text-gray-800 dark:text-dark-text font-sans flex flex-col transition-colors duration-300 animate-fade-in">
-             <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 flex-grow flex flex-col">
-                 <header className="relative mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                     <div className="flex items-center justify-between sm:justify-start gap-4 w-full sm:w-auto">
-                        <button onClick={onBack} className="flex items-center text-sm font-semibold text-gray-700 dark:text-green-400 hover:underline">
+         <div className="min-h-screen w-full text-gray-800 dark:text-dark-text font-sans flex flex-col transition-colors duration-300 animate-fade-in pb-24 md:pb-8">
+             <div className="w-full max-w-7xl mx-auto p-2.5 sm:p-6 lg:px-8 flex-grow flex flex-col">
+                 <header className="sticky top-0 z-50 mb-4 sm:mb-6 flex items-center justify-between gap-2 sm:gap-4 px-3 py-2.5 rounded-2xl liquid-glass">
+                     <div className="flex items-center gap-2 sm:gap-4 min-w-0">
+                        <button onClick={onBack} className="flex items-center text-xs sm:text-sm font-bold text-slate-700 dark:text-emerald-400 hover:underline cursor-pointer shrink-0">
                             <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                             </svg>
-                            New Analysis
+                            <span className="hidden xs:inline">New Analysis</span>
+                            <span className="xs:hidden">Back</span>
                         </button>
-                        <button 
-                            onClick={onLogout} 
-                            className="sm:hidden text-gray-700 dark:text-green-400 hover:text-gray-900 dark:hover:text-green-300 transition-colors text-sm font-medium"
-                            aria-label="Logout"
-                        >
-                            Logout
-                        </button>
+                        <h1 className="text-base sm:text-xl lg:text-2xl font-black text-slate-900 dark:text-emerald-400 truncate">
+                            Analysis History
+                        </h1>
                      </div>
-                     <h1 className="text-xl sm:text-2xl font-bold text-gray-800 dark:text-green-400 text-center sm:text-left flex-grow">
-                        Analysis History
-                     </h1>
-                     <div className="hidden sm:flex items-center space-x-2">
+                     <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                        <FullscreenToggleButton />
                         <ThemeToggleButton />
                         <button 
                             onClick={onLogout} 
-                            className="text-gray-700 dark:text-green-400 hover:text-gray-900 dark:hover:text-green-300 transition-colors text-sm font-medium"
+                            className="text-slate-600 dark:text-emerald-400 hover:text-slate-900 dark:hover:text-emerald-300 transition-colors text-xs sm:text-sm font-bold cursor-pointer px-2 py-1"
                             aria-label="Logout"
                         >
                             Logout
@@ -146,15 +142,15 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ onSelectAnalysis, onBa
                  </header>
                  
                  {trades && trades.length > 0 && (
-                     <div className="mb-6">
+                     <div className="mb-4 sm:mb-6">
                          <PerformanceDashboard trades={trades} />
                      </div>
                  )}
 
-                <main className="bg-white/80 dark:bg-slate-900/40 backdrop-blur-xl p-6 rounded-2xl border border-gray-200 dark:border-white/10 shadow-[0_8px_32px_0_rgba(0,0,0,0.3)] space-y-4">
+                <main className="liquid-glass p-3.5 sm:p-6 rounded-2xl sm:rounded-3xl space-y-4">
                     {history.length > 0 ? (
                         <>
-                            <ul className="space-y-3 max-h-[60vh] overflow-y-auto pr-2">
+                            <ul className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-[65vh] overflow-y-auto pr-1">
                                 {history.map(item => (
                                     <HistoryItem key={item.id} data={item} onSelect={onSelectAnalysis} />
                                 ))}

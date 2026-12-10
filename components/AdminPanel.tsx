@@ -195,9 +195,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
 
             // 2. Send Push Notification via Server
             try {
+                const idToken = await auth.currentUser?.getIdToken();
                 const response = await fetch('/api/notifications/broadcast', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
+                    },
                     body: JSON.stringify({
                         title: 'GreyAlpha Broadcast',
                         body: broadcastMsg
@@ -257,9 +261,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     if (feature === 'sniperLiveTrade') featureName = 'Sniper Live Trade';
                     if (feature === 'advancedStreaming') featureName = 'Advanced Streaming';
 
+                    const idToken = await auth.currentUser?.getIdToken();
                     const response = await fetch('/api/notifications/broadcast', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
+                        },
                         body: JSON.stringify({
                             title: 'Access Granted!',
                             body: `Your access to ${featureName} has been approved.`,
@@ -301,9 +309,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
 
     const handleActivateStrategy = async (strategyId: string) => {
         try {
+            const idToken = await auth.currentUser?.getIdToken();
             const response = await fetch('/api/admin/activate-strategy', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
+                },
                 body: JSON.stringify({ strategyId })
             });
             if (!response.ok) {
@@ -333,7 +345,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
 
     return (
         <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-900 dark:text-slate-100 p-4 md:p-8 backdrop-blur-xl">
-            <div className="max-w-7xl mx-auto">
+            <div className="w-full max-w-7xl mx-auto lg:px-4">
                 {statusMsg && (
                     <motion.div 
                         initial={{ opacity: 0, y: -20 }}

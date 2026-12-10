@@ -61,8 +61,7 @@ export async function initializeApiKey() {
         }
         if (!KEYS.k1 && API_KEY) { KEYS.k1 = API_KEY; }
 
-        // 2. Fallback to server endpoint (Local development or Proxy)
-        // We ALWAYS try to fetch from server to get non-VITE keys or updated values
+        // 2. Verify backend server proxy readiness without expecting secret keys over HTTP
         try {
             const response = await fetch('/api/config');
             if (response.ok) {
@@ -76,37 +75,11 @@ export async function initializeApiKey() {
                     });
                 }
             }
-        } catch (e) {
-            console.warn('Failed to fetch API key from server, checking process.env...');
-        }
-
-        // 3. Last resort: check process.env (for browser-side environments with polyfills)
-        try {
-            if (!API_KEY && typeof process !== 'undefined' && process.env) {
-                const pEnv = process.env as any;
-                const bestKey = pEnv.GEMINI_API_KEY || pEnv.API_KEY_1 || pEnv.API_KEY;
-                if (isValid(bestKey)) {
-                    API_KEY = bestKey.trim();
-                    KEYS.k1 = isValid(pEnv.API_KEY_1) ? pEnv.API_KEY_1.trim() : API_KEY;
-                    if (isValid(pEnv.API_KEY_2)) KEYS.k2 = pEnv.API_KEY_2.trim();
-                    if (isValid(pEnv.API_KEY_3)) KEYS.k3 = pEnv.API_KEY_3.trim();
-                    if (isValid(pEnv.API_KEY_4)) KEYS.k4 = pEnv.API_KEY_4.trim();
-                    if (isValid(pEnv.API_KEY_5)) KEYS.k5 = pEnv.API_KEY_5.trim();
-                    if (isValid(pEnv.API_KEY_6)) KEYS.k6 = pEnv.API_KEY_6.trim();
-                    if (isValid(pEnv.API_KEY_7)) KEYS.k7 = pEnv.API_KEY_7.trim();
-                    if (isValid(pEnv.API_KEY_8)) KEYS.k8 = pEnv.API_KEY_8.trim();
-                    if (isValid(pEnv.API_KEY_9)) KEYS.k9 = pEnv.API_KEY_9.trim();
-                    if (isValid(pEnv.API_KEY_10)) KEYS.k10 = pEnv.API_KEY_10.trim();
-                }
-            }
-        } catch (e) {
-        }
-        
-        if (!API_KEY && !KEYS.k1) {
-            console.error('API key not available in any environment.');
+        } catch {
+            // Backend proxy still handles pool routing cleanly
         }
     })();
-    
+
     return initializationPromise;
 }
 
@@ -126,8 +99,8 @@ const K = {
 
 export async function getApiKey() {
     await initializeApiKey();
-    const key = K.K9() || API_KEY || '';
-    return (typeof key === 'string' && key.length > 5) ? key : '';
+    const candidate = K.K9() || K.K1() || API_KEY || K.K2() || K.K3() || K.K4() || K.K5() || K.K6() || K.K7() || K.K8() || K.K10() || K.P() || '';
+    return (typeof candidate === 'string' && candidate.trim().length > 5) ? candidate.trim() : '';
 }
 
 // Helper to get unique keys from a list of potential keys
@@ -138,30 +111,34 @@ const getUniqueKeys = (keys: string[]) => {
 // 1. CHART ANALYSIS (Keys 1-4)
 export const getAnalysisPool = () => getUniqueKeys([K.K1(), K.K2(), K.K3(), K.K4()]); 
 export const ANALYSIS_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-3.7-flash',
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
     'gemini-3.6-flash',
-    'gemini-3.5-flash',
-    'gemma-4-31b',
-    'gemma-4-26b',
+    'gemini-3.1-flash-lite',
     'gemini-3-flash-preview',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite'
+    'gemini-2.5-flash-lite'
 ];
 
-// 2. SNIPER PAGE
+export const LITE_ANALYSIS_MODELS = [
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite'
+];
+
+// 2. SNIPER PAGE (Includes dedicated sniper keys K3, K10, and reallocated keys K8, K9)
 export const getSniperPool = () => {
-    const keys = getUniqueKeys([K.K3(), K.K10()]);
+    const keys = getUniqueKeys([K.K3(), K.K10(), K.K8(), K.K9()]);
     // Fallback to primary keys if sniper-specific lanes are empty
     return keys.length > 0 ? keys : getAnalysisPool();
 };
 export const SNIPER_MODELS = [
-    'gemini-3.5-flash',       // Model 3
-    'gemini-3-flash-preview', // Model 4
-    'gemini-3.5-flash-lite',  // Model 5
-    'gemini-3.1-flash-lite',  // Model 6
-    'gemini-2.5-flash',
+    'auto-select',            // Auto Select
+    'gemini-4-hydrogen',      // Model 7
+    'gemini-3.8-flash',       // Model 6
+    'gemini-3.6-flash',       // Model 5
+    'gemini-3.1-flash-lite',  // Model 4
+    'gemini-3-flash-preview', // Model 3
+    'gemini-2.5-flash-lite',  // Model 2
+    'gemini-2.5-flash',       // Model 1
 ];
 
 export interface SniperModelOption {
@@ -172,212 +149,233 @@ export interface SniperModelOption {
     isRed?: boolean;
     isGreen?: boolean;
     isBlue?: boolean;
+    isPurple?: boolean;
     color: string;
 }
 
 export const SNIPER_MODEL_CONFIGS: SniperModelOption[] = [
     {
-        id: 'gemini-3.5-flash',
-        label: 'Model 3',
-        sublabel: 'Gemini 3.5 Flash',
+        id: 'auto-select',
+        label: 'Auto Select',
+        sublabel: '',
         isDefault: true,
+        isPurple: true,
+        color: 'purple'
+    },
+    {
+        id: 'gemini-2.5-flash',
+        label: 'Model 1',
+        sublabel: '',
         isGreen: true,
         color: 'emerald'
+    },
+    {
+        id: 'gemini-2.5-flash-lite',
+        label: 'Model 2',
+        sublabel: '',
+        isBlue: true,
+        color: 'sky'
     },
     {
         id: 'gemini-3-flash-preview',
-        label: 'Model 4',
-        sublabel: 'Gemini 3.0 Flash',
+        label: 'Model 3',
+        sublabel: '',
         isGreen: true,
         color: 'emerald'
     },
     {
-        id: 'gemini-3.5-flash-lite',
-        label: 'Model 5',
-        sublabel: 'Gemini 3.5 Flash Lite',
+        id: 'gemini-3.1-flash-lite',
+        label: 'Model 4',
+        sublabel: '',
         isBlue: true,
         color: 'sky'
     },
     {
-        id: 'gemini-3.1-flash-lite',
+        id: 'gemini-3.6-flash',
+        label: 'Model 5',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
+    },
+    {
+        id: 'gemini-3.8-flash',
         label: 'Model 6',
-        sublabel: 'Gemini 3.1 Flash Lite',
-        isBlue: true,
-        color: 'sky'
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
+    },
+    {
+        id: 'gemini-4-hydrogen',
+        label: 'Model 7',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
     }
 ];
 
-export function findSniperModelConfig(modelId?: string): SniperModelOption {
-    if (!modelId) return SNIPER_MODEL_CONFIGS[0];
+function findUnifiedModelIndex(modelId?: string): number {
+    if (!modelId || modelId === 'auto-select' || modelId.toLowerCase().includes('auto')) {
+        return 0;
+    }
     const clean = modelId.toLowerCase().replace(/^models\//, '');
-    
-    // Model 3: Gemini 3.5 Flash
-    if ((clean.includes('3.5') && !clean.includes('lite')) || clean === 'model-3' || clean === 'model 3') {
-        return SNIPER_MODEL_CONFIGS[0];
+    if (clean === 'auto-select' || clean.includes('auto')) {
+        return 0;
     }
-    // Model 4: Gemini 3.0 Flash / 3 Flash Preview
-    if (clean.includes('3.0') || clean.includes('3-flash') || clean === 'model-4' || clean === 'model 4' || (clean.includes('3') && clean.includes('preview'))) {
-        return SNIPER_MODEL_CONFIGS[1];
+
+    // Model 1: gemini-2.5-flash
+    if ((clean.includes('2.5') && !clean.includes('lite')) || clean === 'model-1' || clean === 'model 1') {
+        return 1;
     }
-    // Model 5: Gemini 3.5 Flash Lite
-    if ((clean.includes('3.5') && clean.includes('lite')) || clean === 'model-5' || clean === 'model 5') {
-        return SNIPER_MODEL_CONFIGS[2];
+    // Model 2: gemini-2.5-flash-lite
+    if ((clean.includes('2.5') && clean.includes('lite')) || clean === 'model-2' || clean === 'model 2') {
+        return 2;
     }
-    // Model 6: Gemini 3.1 Flash Lite
-    if ((clean.includes('3.1') && clean.includes('lite')) || clean === 'model-6' || clean === 'model 6') {
-        return SNIPER_MODEL_CONFIGS[3];
+    // Model 3: gemini-3-flash-preview / gemini-3.0-flash-preview
+    if (clean.includes('3.0') || clean.includes('3-flash') || clean === 'model-3' || clean === 'model 3' || (clean.includes('3') && clean.includes('preview') && !clean.includes('3.1') && !clean.includes('3.6') && !clean.includes('3.8'))) {
+        return 3;
     }
+    // Model 4: gemini-3.1-flash-lite
+    if ((clean.includes('3.1') && clean.includes('lite')) || clean === 'model-4' || clean === 'model 4') {
+        return 4;
+    }
+    // Model 5: gemini-3.6-flash
+    if (clean.includes('3.6') || clean === 'model-5' || clean === 'model 5') {
+        return 5;
+    }
+    // Model 6: gemini-3.8-flash
+    if (clean.includes('3.8') || clean === 'model-6' || clean === 'model 6') {
+        return 6;
+    }
+    // Model 7: gemini-4-hydrogen
+    if (clean.includes('hydrogen') || clean.includes('gemini-4') || clean === 'model-7' || clean === 'model 7') {
+        return 7;
+    }
+    return -1;
+}
+
+export function findSniperModelConfig(modelId?: string): SniperModelOption {
+    const idx = findUnifiedModelIndex(modelId);
+    if (idx >= 0 && SNIPER_MODEL_CONFIGS[idx]) return SNIPER_MODEL_CONFIGS[idx];
+    const clean = (modelId || '').toLowerCase().replace(/^models\//, '');
     const exact = SNIPER_MODEL_CONFIGS.find(m => m.id === clean || m.id === modelId);
     if (exact) return exact;
     return SNIPER_MODEL_CONFIGS[0];
 }
-
 
 export const getChatPool = () => {
     const keys = getUniqueKeys([K.K5(), K.K6()]);
     return keys.length > 0 ? keys : getAnalysisPool();
 };
 
+// 4. SETUP PAGE POOL (Reallocated regime tracker keys K8 & K9 to directly power structural setups)
+export const getSetupPool = () => {
+    const keys = getUniqueKeys([K.K8(), K.K9(), K.K7()]);
+    return keys.length > 0 ? keys : getUniqueKeys([K.K10(), K.K3(), K.P()]);
+};
+
 export const CHAT_MODELS = [
-    'gemini-3.8-flash',       // Model 3.8
-    'gemini-3.7-flash',       // Model 1
-    'gemini-3.6-flash',       // Model 2
-    'gemini-3.5-flash',       // Model 3
-    'gemini-3-flash-preview', // Model 4
-    'gemini-3.5-flash-lite',  // Model 5
-    'gemini-3.1-flash-lite',  // Model 6
-    'gemma-4-26b',            // Model 7
-    'gemma-4-31b'             // Model 8
+    'auto-select',            // Auto Select
+    'gemini-2.5-flash',       // Model 1
+    'gemini-2.5-flash-lite',  // Model 2
+    'gemini-3-flash-preview', // Model 3
+    'gemini-3.1-flash-lite',  // Model 4
+    'gemini-3.6-flash',       // Model 5
+    'gemini-3.8-flash',       // Model 6
+    'gemini-4-hydrogen'       // Model 7
 ];
 
 export interface ChatModelOption {
     id: string;
     label: string;
+    name: string;
     sublabel: string;
     tag?: string;
     isDefault?: boolean;
     isRed?: boolean;
     isGreen?: boolean;
     isBlue?: boolean;
+    isPurple?: boolean;
     color: string;
 }
 
 export const CHAT_MODEL_CONFIGS: ChatModelOption[] = [
     {
-        id: 'gemini-3.8-flash',
-        label: 'Model 3.8',
-        sublabel: 'Gemini 3.8 Flash',
-        tag: 'ULTRA FAST',
+        id: 'auto-select',
+        label: 'Auto Select',
+        name: 'Auto Select',
+        sublabel: '',
         isDefault: true,
-        isGreen: true,
-        color: 'emerald'
+        isPurple: true,
+        color: 'purple'
     },
     {
-        id: 'gemini-3.7-flash',
+        id: 'gemini-2.5-flash',
         label: 'Model 1',
-        sublabel: 'Gemini 3.7 Flash',
+        name: 'Model 1',
+        sublabel: '',
         isGreen: true,
         color: 'emerald'
     },
     {
-        id: 'gemini-3.6-flash',
+        id: 'gemini-2.5-flash-lite',
         label: 'Model 2',
-        sublabel: 'Gemini 3.6 Flash',
-        isGreen: true,
-        color: 'emerald'
-    },
-    {
-        id: 'gemini-3.5-flash',
-        label: 'Model 3',
-        sublabel: 'Gemini 3.5 Flash',
-        isGreen: true,
-        color: 'emerald'
+        name: 'Model 2',
+        sublabel: '',
+        isBlue: true,
+        color: 'sky'
     },
     {
         id: 'gemini-3-flash-preview',
-        label: 'Model 4',
-        sublabel: 'Gemini 3.0 Flash',
+        label: 'Model 3',
+        name: 'Model 3',
+        sublabel: '',
         isGreen: true,
         color: 'emerald'
     },
     {
-        id: 'gemini-3.5-flash-lite',
-        label: 'Model 5',
-        sublabel: 'Gemini 3.5 Flash Lite',
-        isBlue: true,
-        color: 'sky'
-    },
-    {
         id: 'gemini-3.1-flash-lite',
-        label: 'Model 6',
-        sublabel: 'Gemini 3.1 Flash Lite',
+        label: 'Model 4',
+        name: 'Model 4',
+        sublabel: '',
         isBlue: true,
         color: 'sky'
     },
     {
-        id: 'gemma-4-26b',
-        label: 'Model 7',
-        sublabel: 'Gemma 4 26B',
-        isRed: true,
-        color: 'red'
+        id: 'gemini-3.6-flash',
+        label: 'Model 5',
+        name: 'Model 5',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
     },
     {
-        id: 'gemma-4-31b',
-        label: 'Model 8',
-        sublabel: 'Gemma 4 31B',
-        isRed: true,
-        color: 'red'
+        id: 'gemini-3.8-flash',
+        label: 'Model 6',
+        name: 'Model 6',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
+    },
+    {
+        id: 'gemini-4-hydrogen',
+        label: 'Model 7',
+        name: 'Model 7',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
     }
 ];
 
 export function findChatModelConfig(modelId?: string): ChatModelOption {
-    if (!modelId) return CHAT_MODEL_CONFIGS[0];
-    const clean = modelId.toLowerCase().replace(/^models\//, '');
-    
-    // Model 3.8: Gemini 3.8 Flash
-    if (clean.includes('3.8') || clean === 'model-3.8' || clean === 'model 3.8') {
-        return CHAT_MODEL_CONFIGS[0];
-    }
-    // Model 7: Gemma 4 26B
-    if (clean.includes('gemma') && (clean.includes('26b') || clean.includes('model 7') || clean === 'model-7')) {
-        return CHAT_MODEL_CONFIGS[7];
-    }
-    // Model 8: Gemma 4 31B
-    if (clean.includes('gemma') && (clean.includes('31b') || clean.includes('model 8') || clean === 'model-8')) {
-        return CHAT_MODEL_CONFIGS[8];
-    }
-    // Model 5: Gemini 3.5 Flash Lite
-    if ((clean.includes('3.5') && clean.includes('lite')) || clean === 'model-5' || clean === 'model 5') {
-        return CHAT_MODEL_CONFIGS[5];
-    }
-    // Model 6: Gemini 3.1 Flash Lite
-    if ((clean.includes('3.1') && clean.includes('lite')) || clean === 'model-6' || clean === 'model 6') {
-        return CHAT_MODEL_CONFIGS[6];
-    }
-    // Model 4: Gemini 3.0 Flash
-    if (clean.includes('3.0') || clean === 'model-4' || clean === 'model 4' || clean.includes('preview')) {
-        return CHAT_MODEL_CONFIGS[4];
-    }
-    // Model 3: Gemini 3.5 Flash
-    if (clean.includes('3.5') && !clean.includes('lite') || clean === 'model-3' || clean === 'model 3') {
-        return CHAT_MODEL_CONFIGS[3];
-    }
-    // Model 2: Gemini 3.6 Flash
-    if (clean.includes('3.6') || clean === 'model-2' || clean === 'model 2') {
-        return CHAT_MODEL_CONFIGS[2];
-    }
-    // Model 1: Gemini 3.7 Flash
-    if (clean.includes('3.7') || clean === 'model-1' || clean === 'model 1') {
-        return CHAT_MODEL_CONFIGS[1];
-    }
-    
+    const idx = findUnifiedModelIndex(modelId);
+    if (idx >= 0 && CHAT_MODEL_CONFIGS[idx]) return CHAT_MODEL_CONFIGS[idx];
+    const clean = (modelId || '').toLowerCase().replace(/^models\//, '');
     const exact = CHAT_MODEL_CONFIGS.find(m => m.id === clean || m.id === modelId);
     if (exact) return exact;
     return CHAT_MODEL_CONFIGS[0];
 }
 
 export const getAntigravityPool = () => getUniqueKeys([K.K7(), K.K8()]).length > 0 ? getUniqueKeys([K.K7(), K.K8()]) : getAnalysisPool();
-export const getPilotPool = () => getUniqueKeys([K.K8(), K.K9()]).length > 0 ? getUniqueKeys([K.K8(), K.K9()]) : getAnalysisPool();
 export const getBetaPool = () => getUniqueKeys([K.K9(), K.K10()]).length > 0 ? getUniqueKeys([K.K9(), K.K10()]) : getAnalysisPool();
 export const getSuggestionPool = () => getBetaPool();
 export const getDeltaPool = () => getBetaPool();
@@ -385,13 +383,12 @@ export const getGammaPool = () => getBetaPool();
 export const getTtsPool = () => getBetaPool();
 export const getSniperKey = async () => getApiKey();
 
-export const PILOT_MODELS = ANALYSIS_MODELS;
 export const LEARNING_MODELS = ANALYSIS_MODELS;
 export const SUGGESTION_MODELS = ANALYSIS_MODELS;
 export const MARKET_MODELS = ANALYSIS_MODELS;
 export const SUMMARY_MODELS = ANALYSIS_MODELS;
-export const EMBEDDING_MODELS = ['text-embedding-004'];
-export const TTS_MODELS = ['gemini-2.5-flash-preview-tts', 'gemini-2.0-flash', 'gemini-3.5-flash-lite'];
+export const EMBEDDING_MODELS = ['gemini-embedding-2'];
+export const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
 
 export const resetNeuralLanes = () => {
     console.log('[LaneOrchestrator] Neural lanes reset.');
@@ -424,7 +421,8 @@ export async function executeLaneCall<T>(
 ): Promise<T> {
     await initializeApiKey();
     const pool = typeof poolFnOrArray === 'function' ? poolFnOrArray() : (Array.isArray(poolFnOrArray) ? poolFnOrArray : []);
-    const activeKeys = pool.length > 0 ? pool : (API_KEY ? [API_KEY] : ['']);
+    const validPool = pool.filter(k => typeof k === 'string' && k.trim().length > 10 && !k.includes('PlaceholderKey'));
+    const activeKeys = validPool.length > 0 ? validPool : (API_KEY && API_KEY.length > 10 ? [API_KEY] : ['']);
 
     let lastError: any = null;
     for (const key of activeKeys) {
@@ -434,22 +432,20 @@ export async function executeLaneCall<T>(
             lastError = e;
             const message = (e?.message || '').toLowerCase();
             if (
-                message.includes('429') || 
-                message.includes('quota') || 
-                message.includes('exhausted') || 
+                message.includes('429') ||
+                message.includes('quota') ||
+                message.includes('exhausted') ||
                 message.includes('rate limit') ||
                 message.includes('fetch') ||
                 message.includes('network') ||
                 message.includes('timeout')
             ) {
-                console.warn("[LaneOrchestrator] Key/Lane issue, rotating key in lane...", message);
                 continue;
             }
             throw e;
         }
     }
-    
-    // If active keys failed, try one final attempt with empty key (server will use default GEMINI_API_KEY)
+
     if (activeKeys.length > 0 && activeKeys[0] !== '') {
         try {
             return await apiCall('');
@@ -467,31 +463,15 @@ export async function runWithModelFallback<T>(
     callFn: (model: string) => Promise<T>
 ): Promise<T> {
     let lastError: any = null;
-    const modelList = models && models.length > 0 ? models : ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+    const modelList = models && models.length > 0 ? models : ANALYSIS_MODELS;
     
     for (const model of modelList) {
         try {
             return await callFn(model);
         } catch (e: any) {
             lastError = e;
-            const msg = (e?.message || '').toLowerCase();
-            if (
-                msg.includes('429') || 
-                msg.includes('quota') || 
-                msg.includes('overloaded') || 
-                msg.includes('503') || 
-                msg.includes('500') ||
-                msg.includes('fetch') || 
-                msg.includes('not found') || 
-                msg.includes('404') || 
-                msg.includes('timeout') || 
-                msg.includes('empty response') || 
-                msg.includes('failed to parse')
-            ) {
-                console.warn(`[LaneOrchestrator] Model ${model} failed (${e.message}), falling back to next model...`);
-                continue;
-            }
-            throw e;
+            console.warn(`[LaneOrchestrator] Model ${model} failed (${e?.message || e}), falling back to next model...`);
+            continue;
         }
     }
     throw lastError;
