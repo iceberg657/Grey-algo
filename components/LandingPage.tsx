@@ -1,6 +1,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useTheme } from './contexts/ThemeContext';
+import { useAuth } from '../hooks/useAuth';
 import { ThemeToggleButton } from './ThemeToggleButton';
 import { NeuralBackground } from './NeuralBackground';
 import Chart from 'chart.js/auto';
@@ -528,8 +529,6 @@ const LiveSignalFeed: React.FC = () => {
         </div>
     );
 };
-
-import { useAuth } from '../hooks/useAuth';
 
 export const LandingPage: React.FC<{ onEnterApp: () => void }> = ({ onEnterApp }) => {
     const { theme } = useTheme();

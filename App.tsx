@@ -441,6 +441,28 @@ const App: React.FC = () => {
     
     // --- Render Logic ---
 
+    // 0. Landing Page (Render instantly for unauthenticated visitors without waiting for API keys)
+    if (appView === 'landing') {
+        // If user is already logged in, show loader while routing to home
+        if (isLoggedIn) {
+            return (
+                <div className="flex items-center justify-center min-h-screen bg-[#0f172a]">
+                    <Loader />
+                </div>
+            );
+        }
+        return (
+            <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.3 }}
+            >
+                <LandingPage onEnterApp={handleEnterApp} />
+            </motion.div>
+        );
+    }
+
     // 1. API Key Initialization Check
     if ((!isApiKeyInitialized || loading) && !error) {
         return (
@@ -500,28 +522,6 @@ const App: React.FC = () => {
                     </p>
                 </div>
             </div>
-        );
-    }
-
-    // 3. Landing Page
-    if (appView === 'landing') {
-        // Prevent glimpse of landing page if user is already logged in
-        if (isLoggedIn) {
-            return (
-                <div className="flex items-center justify-center min-h-screen bg-[#0f172a]">
-                    <Loader />
-                </div>
-            );
-        }
-        return (
-            <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.5 }}
-            >
-                <LandingPage onEnterApp={handleEnterApp} />
-            </motion.div>
         );
     }
 

@@ -9,9 +9,17 @@ const app = initializeApp(config);
 
 // Initialize Firestore using the standard recommended method
 export const db = getFirestore(app, firestoreDatabaseId && firestoreDatabaseId !== '(default)' ? firestoreDatabaseId : undefined);
+export const auth = getAuth(app);
 
-export const auth = getAuth();
-export const messaging = typeof window !== 'undefined' ? getMessaging(app) : null;
+let messagingInstance: any = null;
+if (typeof window !== 'undefined') {
+  try {
+    messagingInstance = getMessaging(app);
+  } catch (error) {
+    console.warn('Firebase Messaging is not supported or permitted in this environment:', error);
+  }
+}
+export const messaging = messagingInstance;
 
 // Test connection to Firestore
 async function testConnection() {
