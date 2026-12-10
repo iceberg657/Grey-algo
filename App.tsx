@@ -249,7 +249,7 @@ const App: React.FC = () => {
         const checkConnectivity = async () => {
             try {
                 if (!isLoggedIn) {
-                    const res = await fetch('/health', { signal: AbortSignal.timeout(4000) });
+                    const res = await fetch('/api/health', { signal: AbortSignal.timeout(4000) });
                     setIsFirebaseConnected(res.ok);
                     return;
                 }
