@@ -213,9 +213,9 @@ const App: React.FC = () => {
             setAppView(isLoggedIn ? 'home' : 'landing');
             
             if (isLoggedIn) {
-                // Register service worker for background notifications
+                // Register service worker for background notifications on its own scope to avoid conflicting with main PWA /sw.js
                 if ('serviceWorker' in navigator) {
-                    navigator.serviceWorker.register('/firebase-messaging-sw.js')
+                    navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/firebase-cloud-messaging-push-scope' })
                         .then((registration) => {
                             console.log('Service Worker registered with scope:', registration.scope);
                             // Request notification permission and set up listener with registration
@@ -451,16 +451,7 @@ const App: React.FC = () => {
                 </div>
             );
         }
-        return (
-            <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.3 }}
-            >
-                <LandingPage onEnterApp={handleEnterApp} />
-            </motion.div>
-        );
+        return <LandingPage onEnterApp={handleEnterApp} />;
     }
 
     // 1. API Key Initialization Check

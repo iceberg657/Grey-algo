@@ -41,6 +41,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     useEffect(() => {
         let unsubscribeMeta: (() => void) | undefined;
+        let authTimeout: ReturnType<typeof setTimeout> | undefined;
+
+        // Safety fallback: never keep the entire app stuck on a loading screen if Firebase/Firestore is blocked by ISP
+        authTimeout = setTimeout(() => {
+            setLoading(false);
+        }, 4000);
 
         const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
             // Clear previous listener if it exists
@@ -54,8 +60,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             
             if (currentUser) {
                 const userRef = doc(db, 'users', currentUser.uid);
+                let metaTimeout = setTimeout(() => {
+                    setLoading(false);
+                }, 4000);
                 
                 unsubscribeMeta = onSnapshot(userRef, async (docSnap) => {
+                    clearTimeout(metaTimeout);
                     if (docSnap.exists()) {
                         const data = docSnap.data() as UserMetadata;
                         
@@ -99,6 +109,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     }
                     setLoading(false);
                 }, (err) => {
+                    clearTimeout(metaTimeout);
                     // Ignore permission-denied errors if the user is signing out
                     if (err.code === 'permission-denied' && !auth.currentUser) {
                         console.log("Permission denied error ignored during sign-out");
@@ -119,6 +130,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         });
 
         return () => {
+            if (authTimeout) clearTimeout(authTimeout);
             unsubscribeAuth();
             if (unsubscribeMeta) unsubscribeMeta();
         };
