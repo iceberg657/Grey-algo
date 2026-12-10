@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import admin from 'firebase-admin';
 import { getFirestore } from 'firebase-admin/firestore';
-import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Type } from '@google/genai';
 import fs from 'node:fs/promises';
 import { encrypt } from './src/services/encryptionService.js';
 import marketDataHandler from './backend/marketData.js';
@@ -840,10 +840,10 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
                         name: 'navigate_to_page',
                         description: 'Navigates to a specific section of the app.',
                         parameters: {
-                          type: 'object',
+                          type: Type.OBJECT,
                           properties: {
                             page: {
-                              type: 'string',
+                              type: Type.STRING,
                               description:
                                 "Page to open: 'home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups'",
                             },
@@ -856,15 +856,15 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
                         description:
                           'Generates an institutional 1M/5M/15M dual-scenario structural scalp/day trade setup with entry, stop loss, and take profit.',
                         parameters: {
-                          type: 'object',
+                          type: Type.OBJECT,
                           properties: {
                             symbol: {
-                              type: 'string',
+                              type: Type.STRING,
                               description: "Asset ticker (e.g. 'EURUSD', 'GBPUSD', 'XAUUSD', 'US30', 'BTCUSD')",
                             },
-                            concept: { type: 'string' },
-                            bias: { type: 'string' },
-                            currentPrice: { type: 'number' },
+                            concept: { type: Type.STRING },
+                            bias: { type: Type.STRING },
+                            currentPrice: { type: Type.NUMBER },
                           },
                           required: ['symbol'],
                         },
@@ -873,10 +873,10 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
                         name: 'get_live_market_data',
                         description: 'Fetches real-time live Top-of-Book price and SMC technicals for an asset.',
                         parameters: {
-                          type: 'object',
+                          type: Type.OBJECT,
                           properties: {
                             symbol: {
-                              type: 'string',
+                              type: Type.STRING,
                               description: "Asset symbol (e.g. 'XAUUSD', 'US30', 'EURUSD', 'BTCUSD')",
                             },
                           },

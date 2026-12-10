@@ -269,7 +269,6 @@ export default async function handler(req: Request, res: Response) {
     }
   }
 
-  const hm = quantStructure?.historicMeasurements;
   const autoRec = quantStructure?.aiAutoSelect;
 
   const candleContextText = quantStructure
