@@ -33,6 +33,7 @@ import { CHAT_MODELS, CHAT_MODEL_CONFIGS, findChatModelConfig } from '../service
 import { getChatInstance, sendMessageStreamWithRetry } from '../services/chatService';
 import { derivStream, DerivConnectionStatus } from '../services/derivStreamService';
 import { biquoteSignalR, BiQuoteConnectionState } from '../services/biquoteSignalRManager';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 const fileToImagePart = (file: File): Promise<ImagePart> =>
     new Promise((resolve, reject) => {
@@ -584,6 +585,19 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
     const executeSendMessage = useCallback(async (text: string, files: File[], previews: string[]) => {
          if ((!text.trim() && files.length === 0) || isLoading || retrySeconds > 0) return;
 
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'chat', userMetadata);
+        if (!quotaCheck.allowed) {
+            const limitMsg = quotaCheck.reason || 'Daily AI Limit Reached: AI Chat is capped at 1 request per day.';
+            setError(limitMsg);
+            setMessages(prev => [...prev, {
+                id: `quota-${Date.now()}`,
+                role: 'model',
+                text: `🔒 ${limitMsg}`,
+                timestamp: Date.now()
+            }]);
+            return;
+        }
+
         const userMessage: ChatMessage = {
             id: `user-${Date.now()}`,
             role: 'user',
@@ -625,6 +639,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
 
             messageParts.push({ text: text + extraContext });
 
+            await recordAiUsage(userMetadata?.uid, 'chat', userMetadata);
             const preferredModel = currentModelName;
             const result = await sendMessageStreamWithRetry(messageParts, startCountdown, preferredModel);
             setRetrySeconds(0); 
@@ -739,7 +754,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({ onBack, onLogout, messages, 
         } finally {
             setIsLoading(false);
         }
-    }, [isLoading, setMessages, startCountdown, retrySeconds]);
+    }, [isLoading, setMessages, startCountdown, retrySeconds, userMetadata]);
 
     const handleSendMessage = async (e: React.FormEvent) => {
         e.preventDefault();

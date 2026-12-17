@@ -12,6 +12,8 @@ import { TrendScannerPanel } from './TrendScannerPanel';
 import { BlueprintTechnicalTab } from './BlueprintTechnicalTab';
 import { extractAndRepairJson } from '../utils/jsonSanitizer';
 import { PacificTimeClock } from './PacificTimeClock';
+import { useAuthContext } from './contexts/AuthContext';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 interface TradingBlueprintPageProps {
     onBack: () => void;
@@ -76,6 +78,7 @@ const AVAILABLE_ASSETS = [
 ];
 
 export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBack }) => {
+    const { userMetadata } = useAuthContext();
     const [activeTab, setActiveTab] = useState<'schedule' | 'trend_scanner' | 'technical'>('schedule');
     const [showRiskCalc, setShowRiskCalc] = useState(false);
     const [showCheatSheet, setShowCheatSheet] = useState(false);
@@ -203,6 +206,11 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
             setError("Please select at least one asset for any session.");
             return;
         }
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'general', userMetadata);
+        if (!quotaCheck.allowed) {
+            setError(quotaCheck.reason || 'Daily AI Limit Reached: Blueprint AI Generation is capped at 1 request per day.');
+            return;
+        }
         setError(null);
         setIsGenerating(true);
         try {
@@ -223,6 +231,7 @@ export const TradingBlueprintPage: React.FC<TradingBlueprintPageProps> = ({ onBa
                 console.error("Failed to parse user settings", e);
             }
             
+            await recordAiUsage(userMetadata?.uid, 'general', userMetadata);
             const result = await generateTradingBlueprint(sessions, userSettings, timezone, tradesPerDay);
             setBlueprintStr(result);
             

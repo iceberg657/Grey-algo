@@ -4,6 +4,8 @@ import {
   Lock, Zap, Shield, Sparkles, CheckCircle2, ChevronRight, RefreshCw, 
   Layers, Settings, Sliders, Play, AlertTriangle, Target, HelpCircle, Activity
 } from 'lucide-react';
+import { useAuthContext } from './contexts/AuthContext';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
   interface PremiumConfluenceSuiteProps {
     isAdvancedStreamingGranted: boolean;
@@ -217,12 +219,14 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
   ctraderDepth,
   onAnalyzeAsset
 }) => {
+  const { userMetadata } = useAuthContext();
   const [premiumStyle, setPremiumStyle] = useState<'Scalping' | 'Day Trading'>('Scalping');
   const [premiumTimeframe, setPremiumTimeframe] = useState<string>('5m');
   const [premiumAssetClass, setPremiumAssetClass] = useState<'Forex' | 'Indices' | 'Metals'>('Forex');
   const [selectedAsset, setSelectedAsset] = useState<string>('EURUSD');
   const [isScanningL2, setIsScanningL2] = useState<boolean>(false);
   const [scanMessage, setScanMessage] = useState<string>('');
+  const [quotaError, setQuotaError] = useState<string | null>(null);
   
   // Real-time fluctuating price state
   const [livePrices, setLivePrices] = useState<Record<string, { price: number, direction: 'up' | 'down' | 'flat' }>>(() => {
@@ -564,6 +568,12 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
   // Scan Live L2 cTrader / Processed DOM Data via Gemini
   const handleScanL2Data = async () => {
     if (isScanningL2) return;
+    const quotaCheck = checkCanUseAi(userMetadata?.uid, 'setups', userMetadata);
+    if (!quotaCheck.allowed) {
+      setQuotaError(quotaCheck.reason || 'Daily AI Limit Reached: L2 Confluence Scanner is capped at 1 request per day.');
+      return;
+    }
+    setQuotaError(null);
     setIsScanningL2(true);
 
     const day = new Date().getDay();
@@ -707,6 +717,7 @@ JSON Schema:
       };
 
       try {
+        await recordAiUsage(userMetadata?.uid, 'setups', userMetadata);
         rawData = await fetchWithModel('gemini-3.1-flash-lite'); // fast & accurate primary
       } catch (primaryErr) {
         console.warn('Primary L2 analyst model failed, falling back to gemini-2.5-flash-lite:', primaryErr);
@@ -1281,6 +1292,15 @@ JSON Schema:
                 </div>
               );
             })()}
+
+            {/* Quota Limit Banner */}
+            {quotaError && (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-center">
+                <p className="text-[11px] font-bold text-amber-500">
+                  🔒 {quotaError}
+                </p>
+              </div>
+            )}
 
             {/* Scan Feedback Overlay */}
             <AnimatePresence>

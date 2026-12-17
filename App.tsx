@@ -47,9 +47,38 @@ import { SettingsModal } from './components/SettingsModal';
 import { StructuralSetupsPage } from './components/StructuralSetupsPage';
 import { EventPage } from './components/EventPage';
 import { MobileNavigation } from './components/MobileNavigation';
+import { ChartingTerminalPage } from './components/ChartingTerminalPage';
+import { ChartMobileBlockedScreen } from './components/ChartMobileBlockedScreen';
+import { useDesktopTerminalCapability } from './utils/deviceCapability';
 
 type AuthPage = 'login' | 'signup';
-type AppView = 'landing' | 'auth' | 'home' | 'analysis' | 'history' | 'chat' | 'products' | 'session' | 'journal' | 'admin' | 'autotrade' | 'sniper' | 'blueprint' | 'setups' | 'event';
+type AppView = 'landing' | 'auth' | 'home' | 'analysis' | 'history' | 'chat' | 'products' | 'session' | 'journal' | 'admin' | 'autotrade' | 'sniper' | 'blueprint' | 'setups' | 'event' | 'chart';
+
+function isChartUrlRequested(): boolean {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return (
+        params.get('view') === 'chart' ||
+        window.location.hash === '#chart' ||
+        window.location.pathname === '/chart'
+    );
+}
+
+function syncBrowserChartUrl(targetView: AppView): void {
+    if (typeof window === 'undefined') return;
+    try {
+        const url = new URL(window.location.href);
+        if (targetView === 'chart') {
+            url.searchParams.set('view', 'chart');
+            window.history.replaceState({}, '', url.toString());
+        } else if (url.searchParams.get('view') === 'chart' || url.hash === '#chart' || url.pathname === '/chart') {
+            url.searchParams.delete('view');
+            if (url.hash === '#chart') url.hash = '';
+            if (url.pathname === '/chart') url.pathname = '/';
+            window.history.replaceState({}, '', url.toString());
+        }
+    } catch {}
+}
 
 // Storage keys
 const CHAT_STORAGE_KEY = 'greyquant_chat';
@@ -121,8 +150,9 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 
 const App: React.FC = () => {
     const { isLoggedIn, loading, logout, userMetadata } = useAuth();
+    const desktopCapability = useDesktopTerminalCapability();
     const [authPage, setAuthPage] = useState<AuthPage>('login');
-    const [appView, setAppView] = useState<AppView>('landing');
+    const [appView, setAppView] = useState<AppView>(() => (isChartUrlRequested() ? 'chart' : 'landing'));
     const [analysisData, setAnalysisData] = useState<{ data: SignalData, image: string | null } | null>(null);
     const [previousView, setPreviousView] = useState<AppView>('home');
     const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
@@ -210,7 +240,8 @@ const App: React.FC = () => {
 
     useEffect(() => {
         if (!loading) {
-            setAppView(isLoggedIn ? 'home' : 'landing');
+            const chartRequested = isChartUrlRequested();
+            setAppView(chartRequested && isLoggedIn ? 'chart' : isLoggedIn ? 'home' : chartRequested && !desktopCapability.isDesktopOrLaptop ? 'chart' : 'landing');
             
             if (isLoggedIn) {
                 // Register service worker for background notifications on its own scope to avoid conflicting with main PWA /sw.js
@@ -316,7 +347,22 @@ const App: React.FC = () => {
     }, []);
 
     const navigateTo = useCallback((view: AppView) => {
+        syncBrowserChartUrl(view);
         setAppView(view);
+    }, []);
+
+    useEffect(() => {
+        const onUrlChange = () => {
+            if (isChartUrlRequested()) {
+                setAppView('chart');
+            }
+        };
+        window.addEventListener('hashchange', onUrlChange);
+        window.addEventListener('popstate', onUrlChange);
+        return () => {
+            window.removeEventListener('hashchange', onUrlChange);
+            window.removeEventListener('popstate', onUrlChange);
+        };
     }, []);
 
     useEffect(() => {
@@ -417,6 +463,10 @@ const App: React.FC = () => {
         navigateTo('event');
     };
 
+    const handleNavigateToChart = () => {
+        navigateTo('chart');
+    };
+
     const handleBackFromAnalysis = () => {
         setAnalysisData(null);
         navigateTo(previousView); 
@@ -441,7 +491,20 @@ const App: React.FC = () => {
     
     // --- Render Logic ---
 
-    // 0. Landing Page (Render instantly for unauthenticated visitors without waiting for API keys)
+    // 0. Direct mobile/tablet Chart URL Guard (even before login)
+    if (appView === 'chart' && !desktopCapability.isDesktopOrLaptop) {
+        return (
+            <ChartMobileBlockedScreen
+                capability={desktopCapability}
+                onReturnHome={() => {
+                    syncBrowserChartUrl(isLoggedIn ? 'home' : 'landing');
+                    setAppView(isLoggedIn ? 'home' : 'landing');
+                }}
+            />
+        );
+    }
+
+    // 0b. Landing Page (Render instantly for unauthenticated visitors without waiting for API keys)
     if (appView === 'landing') {
         // If user is already logged in, show loader while routing to home
         if (isLoggedIn) {
@@ -557,6 +620,7 @@ const App: React.FC = () => {
                     onNavigateToSetups={handleNavigateToSetups}
                     onNavigateToBlueprint={handleNavigateToBlueprint}
                     onNavigateToEvent={handleNavigateToEvent}
+                    onNavigateToChart={handleNavigateToChart}
                     onOpenSettings={() => setShowSettings(true)}
                     onAssetSelect={handleAssetSelect}
                     userMetadata={userMetadata}
@@ -662,6 +726,16 @@ const App: React.FC = () => {
                 />
             );
             break;
+        case 'chart':
+            content = desktopCapability.isDesktopOrLaptop ? (
+                <ChartingTerminalPage onBack={handleNavigateToHome} userMetadata={userMetadata} />
+            ) : (
+                <ChartMobileBlockedScreen
+                    capability={desktopCapability}
+                    onReturnHome={handleNavigateToHome}
+                />
+            );
+            break;
         default:
             // Fallback for unknown view
             content = (
@@ -721,16 +795,16 @@ const App: React.FC = () => {
             </AnimatePresence>
 
             {userMetadata?.role === 'admin' && <AutoLearningManager />}
-            <NeuralBackground />
+            {appView !== 'chart' && <NeuralBackground />}
             <div style={{ minHeight: '100vh', position: 'relative', zIndex: 1 }}>
                 <div>
                     <AnimatePresence mode="wait">
                         <motion.div
                             key={appView}
-                            initial={{ opacity: 0, y: 10, scale: 0.98 }}
+                            initial={appView === 'chart' ? false : { opacity: 0, y: 10, scale: 0.98 }}
                             animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={{ opacity: 0, y: -10, scale: 0.98 }}
-                            transition={{ duration: 0.35, ease: [0.23, 1, 0.32, 1] }}
+                            exit={appView === 'chart' ? undefined : { opacity: 0, y: -10, scale: 0.98 }}
+                            transition={{ duration: appView === 'chart' ? 0.15 : 0.35, ease: [0.23, 1, 0.32, 1] }}
                         >
                             {content}
                         </motion.div>

@@ -430,6 +430,8 @@ export async function fetchDerivQuote(
             symbol: mappedSymbol,
             candles: finalCandles,
             volumeAvailable: finalCandles.some((c: any) => Number(c.volume || 0) > 0),
+            source: 'deriv',
+            isSimulated: false,
           };
         }
 
@@ -452,6 +454,8 @@ export async function fetchDerivQuote(
             bid: tick.bid !== undefined ? Number(tick.bid) : undefined,
             ask: tick.ask !== undefined ? Number(tick.ask) : undefined,
             epoch: Number(tick.epoch || Math.floor(Date.now() / 1000)),
+            source: 'deriv',
+            isSimulated: false,
           };
         }
 
@@ -462,6 +466,8 @@ export async function fetchDerivQuote(
             symbol: mappedSymbol,
             price,
             epoch,
+            source: 'deriv',
+            isSimulated: false,
           };
         }
 
@@ -527,6 +533,8 @@ async function fetchBinanceCryptoFallback(symbol: string, fetchHistory: boolean 
       symbol,
       candles,
       volumeAvailable: candles.some((c: any) => Number(c.volume || 0) > 0),
+      source: 'binance',
+      isSimulated: false,
     };
   } else {
     const res = await fetch(`https://api.binance.com/api/v3/ticker/bookTicker?symbol=${binancePair}`, {
@@ -544,6 +552,8 @@ async function fetchBinanceCryptoFallback(symbol: string, fetchHistory: boolean 
       bid: Number(bid.toFixed(4)),
       ask: Number(ask.toFixed(4)),
       epoch: Math.floor(Date.now() / 1000),
+      source: 'binance',
+      isSimulated: false,
     };
   }
 }
@@ -589,7 +599,7 @@ async function fetchSyntheticFallbackQuote(symbol: string, fetchHistory: boolean
   }
 
   if (fetchHistory) {
-    return { symbol, candles, volumeAvailable: false };
+    return { symbol, candles, volumeAvailable: false, source: 'synthetic_fallback', isSimulated: true, isAlgorithmicFallback: true };
   }
 
   const last = candles[candles.length - 1];
@@ -599,6 +609,9 @@ async function fetchSyntheticFallbackQuote(symbol: string, fetchHistory: boolean
     bid: Number((last.close - 0.05).toFixed(2)),
     ask: Number((last.close + 0.05).toFixed(2)),
     epoch: nowSec,
+    source: 'synthetic_fallback',
+    isSimulated: true,
+    isAlgorithmicFallback: true,
   };
 }
 
@@ -644,7 +657,7 @@ async function fetchFrankfurterForexFallback(symbol: string, fetchHistory: boole
   }
 
   if (fetchHistory) {
-    return { symbol, candles, volumeAvailable: false };
+    return { symbol, candles, volumeAvailable: false, source: 'frankfurter_fallback', isSimulated: true, isAlgorithmicFallback: true };
   }
 
   return {
@@ -653,6 +666,8 @@ async function fetchFrankfurterForexFallback(symbol: string, fetchHistory: boole
     bid: Number((rate - 0.0001).toFixed(5)),
     ask: Number((rate + 0.0001).toFixed(5)),
     epoch: nowSec,
+    source: 'frankfurter_fallback',
+    isSimulated: false,
   };
 }
 
@@ -724,7 +739,7 @@ async function fetchAlgorithmicMarketFallback(symbol: string, fetchHistory: bool
   }
 
   if (fetchHistory) {
-    return { symbol, candles, volumeAvailable: false, isAlgorithmicFallback: true };
+    return { symbol, candles, volumeAvailable: false, source: 'algorithmic_fallback', isSimulated: true, isAlgorithmicFallback: true };
   }
 
   const last = candles[candles.length - 1];
@@ -734,6 +749,8 @@ async function fetchAlgorithmicMarketFallback(symbol: string, fetchHistory: bool
     bid: Number((last.close - spread / 2).toFixed(decimals)),
     ask: Number((last.close + spread / 2).toFixed(decimals)),
     epoch: nowSec,
+    source: 'algorithmic_fallback',
+    isSimulated: true,
     isAlgorithmicFallback: true,
   };
 }
@@ -784,8 +801,8 @@ async function fetchYahooFallbackQuote(symbol: string, fetchHistory: boolean = f
   const upper = symbol.toUpperCase().replace('/', '').replace(' ', '');
   if (upper === 'GOLD' || upper === 'XAUUSD' || upper === 'FRXXAUUSD') yahooSym = 'GC=F';
   else if (upper === 'SILVER' || upper === 'XAGUSD' || upper === 'FRXXAGUSD') yahooSym = 'SI=F';
-  else if (upper === 'BRENT') yahooSym = 'BZ=F';
-  else if (upper === 'WTI') yahooSym = 'CL=F';
+  else if (upper === 'BRENT' || upper === 'UKOIL') yahooSym = 'BZ=F';
+  else if (upper === 'WTI' || upper === 'USOIL') yahooSym = 'CL=F';
   else if (upper === 'US30' || upper === 'DJI' || upper === 'OTCDJI' || upper === 'OTC_DJI') yahooSym = '^DJI';
   else if (upper === 'NAS100' || upper === 'NDX' || upper === 'OTCNDX' || upper === 'OTC_NDX') yahooSym = '^NDX';
   else if (upper === 'SP500' || upper === 'SPX' || upper === 'SPX500' || upper === 'US500' || upper === 'OTCSPC' || upper === 'OTC_SPC') yahooSym = '^GSPC';
@@ -797,6 +814,7 @@ async function fetchYahooFallbackQuote(symbol: string, fetchHistory: boolean = f
   else if (upper === 'UK100' || upper === 'OTCFTSE' || upper === 'OTC_FTSE') yahooSym = '^FTSE';
   else if (upper === 'BTCUSD' || upper === 'CRYBTCUSD' || upper === 'BTC') yahooSym = 'BTC-USD';
   else if (upper === 'ETHUSD' || upper === 'CRYETHUSD' || upper === 'ETH') yahooSym = 'ETH-USD';
+  else if (upper === 'SOLUSD' || upper === 'SOL') yahooSym = 'SOL-USD';
   else if (upper === 'LTCUSD' || upper === 'CRYLTCUSD' || upper === 'LTC') yahooSym = 'LTC-USD';
   else if (upper.length === 6 || upper.startsWith('FRX')) {
     const cleanForex = upper.replace('FRX', '');
@@ -874,6 +892,8 @@ async function fetchYahooFallbackQuote(symbol: string, fetchHistory: boolean = f
         symbol,
         candles: sliced,
         volumeAvailable: sliced.some((c: any) => Number(c.volume || 0) > 0),
+        source: 'yahoo',
+        isSimulated: false,
       };
     }
   }
@@ -889,6 +909,8 @@ async function fetchYahooFallbackQuote(symbol: string, fetchHistory: boolean = f
     bid: Number((lastPrice - spreadVal / 2).toFixed(5)),
     ask: Number((lastPrice + spreadVal / 2).toFixed(5)),
     epoch: Math.floor(Date.now() / 1000),
+    source: 'yahoo',
+    isSimulated: false,
   };
 }
 

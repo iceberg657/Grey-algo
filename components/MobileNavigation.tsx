@@ -40,8 +40,8 @@ export const MobileNavigation: React.FC<MobileNavigationProps> = ({
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
-  // Don't show bottom nav on landing or auth pages
-  if (currentView === 'landing' || currentView === 'auth') {
+  // Don't show bottom nav on landing, auth, or desktop-only chart pages
+  if (currentView === 'landing' || currentView === 'auth' || currentView === 'chart') {
     return null;
   }
 

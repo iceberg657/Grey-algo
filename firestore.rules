@@ -74,7 +74,8 @@ service cloud.firestore {
         (incoming().access.get('autoTrade', 'locked') in ['locked', 'pending'] || incoming().access.get('autoTrade', 'locked') == existing().access.get('autoTrade', 'locked')) &&
         (incoming().access.get('products', 'locked') in ['locked', 'pending'] || incoming().access.get('products', 'locked') == existing().access.get('products', 'locked')) &&
         (incoming().access.get('sniperLiveTrade', 'locked') in ['locked', 'pending'] || incoming().access.get('sniperLiveTrade', 'locked') == existing().access.get('sniperLiveTrade', 'locked')) &&
-        (incoming().access.get('advancedStreaming', 'locked') in ['locked', 'pending'] || incoming().access.get('advancedStreaming', 'locked') == existing().access.get('advancedStreaming', 'locked'))
+        (incoming().access.get('advancedStreaming', 'locked') in ['locked', 'pending'] || incoming().access.get('advancedStreaming', 'locked') == existing().access.get('advancedStreaming', 'locked')) &&
+        (incoming().access.get('premiumUse', 'locked') in ['locked', 'pending'] || incoming().access.get('premiumUse', 'locked') == existing().access.get('premiumUse', 'locked'))
       );
     }
 
@@ -144,7 +145,7 @@ service cloud.firestore {
         ) ||
         isAdmin()
       ) && incoming().diff(existing()).affectedKeys().hasOnly([
-        'email', 'role', 'analysisCount', 'isRevoked', 'access', 'mt5Credentials', 'fcmToken', 'updatedAt'
+        'email', 'role', 'analysisCount', 'isRevoked', 'access', 'mt5Credentials', 'fcmToken', 'updatedAt', 'dailyAiUsage', 'lastAiUsageDate'
       ]);
 
       // Settings subcollection

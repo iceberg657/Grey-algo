@@ -11,7 +11,8 @@ export default defineConfig(({ mode }) => {
     server: {
       host: '0.0.0.0',
       allowedHosts: true,
-      hmr: false
+      hmr: false,
+      ws: false
     },
     define: {
       'process.env.API_KEY': JSON.stringify(env.API_KEY),

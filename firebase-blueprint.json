@@ -16,7 +16,20 @@
             "autoTrade": { "type": "string", "enum": ["locked", "pending", "granted"] },
             "products": { "type": "string", "enum": ["locked", "pending", "granted"] },
             "sniperLiveTrade": { "type": "string", "enum": ["locked", "pending", "granted"] },
-            "advancedStreaming": { "type": "string", "enum": ["locked", "pending", "granted"] }
+            "advancedStreaming": { "type": "string", "enum": ["locked", "pending", "granted"] },
+            "premiumUse": { "type": "string", "enum": ["locked", "pending", "granted"] }
+          }
+        },
+        "dailyAiUsage": {
+          "type": "object",
+          "properties": {
+            "date": { "type": "string" },
+            "chartRequests": { "type": "integer" },
+            "sniperRequests": { "type": "integer" },
+            "setupsRequests": { "type": "integer" },
+            "chatRequests": { "type": "integer" },
+            "generalRequests": { "type": "integer" },
+            "totalRequests": { "type": "integer" }
           }
         },
         "mt5Credentials": {
@@ -110,6 +123,7 @@
         "chatLocked": { "type": "boolean" },
         "sniperLocked": { "type": "boolean" },
         "autoTradeLocked": { "type": "boolean" },
+        "chartLocked": { "type": "boolean" },
         "updatedAt": { "type": "integer" }
       },
       "required": ["maintenanceMode", "chatLocked", "sniperLocked", "autoTradeLocked", "updatedAt"]

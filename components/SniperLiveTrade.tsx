@@ -79,6 +79,11 @@ import {
   Level2StreamData, 
   normalizeStreamAsset 
 } from '../services/sniperDataStreamService';
+import {
+  checkCanUseAi,
+  recordAiUsage,
+  getDailyAiUsageSummary
+} from '../services/dailyAiUsageService';
 
 const PriceActionInsightDisplay: React.FC<{ insight: string }> = ({ insight }) => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -603,7 +608,11 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     }
   };
   
-  const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.advancedStreaming === 'granted') : false;
+  const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.premiumUse === 'granted' || userMetadata.access?.advancedStreaming === 'granted') : false;
+  const [sniperQuota, setSniperQuota] = useState(() => getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
+  useEffect(() => {
+    setSniperQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
+  }, [userMetadata]);
 
   // Real-time access enforcement: if restricted while in Advanced mode, immediately force-switch to Standard
   useEffect(() => {
@@ -1298,6 +1307,19 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     const currentQuery = directQuery ? directQuery.trim() : query.trim();
     if (!currentQuery || isAnalyzing) return;
 
+    const quotaCheck = checkCanUseAi(userMetadata?.uid, 'sniper', userMetadata);
+    if (!quotaCheck.allowed) {
+      const limitMsg = quotaCheck.reason || 'Daily AI Limit Reached: Sniper Live AI Signals are capped at 1 request per day.';
+      setError(limitMsg);
+      setMessages(prev => [...prev, {
+        id: `quota-${Date.now()}`,
+        type: 'ai',
+        content: `🔒 ${limitMsg}`,
+        timestamp: Date.now()
+      }]);
+      return;
+    }
+
     if (!directQuery) {
       setQuery('');
     }
@@ -1582,6 +1604,9 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
         ...(userSettings || ({} as UserSettings)),
         sniperEma200Filter: emaFilterEnabled
       };
+
+      await recordAiUsage(userMetadata?.uid, 'sniper', userMetadata);
+      setSniperQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
 
       const finalSignal: SignalData = await generateSniperLiveSignal(
         currentQuery,
@@ -1916,6 +1941,21 @@ ${trendLineSummary}
                 </AnimatePresence>
               </div>
 
+              {/* Daily AI Quota Badge (Mobile) */}
+              {userMetadata?.role === 'admin' ? (
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
+                  Admin
+                </span>
+              ) : (
+                <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded font-bold border ${
+                  sniperQuota.sniper >= 1
+                    ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                    : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
+                }`}>
+                  AI: {sniperQuota.sniper}/1
+                </span>
+              )}
+
               {/* Master Stream Flush Trigger (Mobile) */}
               <button
                 id="btn-mobile-flush-stream"
@@ -2129,6 +2169,21 @@ ${trendLineSummary}
                 )}
               </AnimatePresence>
             </div>
+
+            {/* Daily AI Quota Badge (Desktop) */}
+            {userMetadata?.role === 'admin' ? (
+              <span className="text-[10px] font-mono px-2 py-1 rounded-xl bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
+                Admin (Unlimited)
+              </span>
+            ) : (
+              <span className={`text-[10px] font-mono px-2 py-1 rounded-xl font-bold border ${
+                sniperQuota.sniper >= 1
+                  ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                  : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
+              }`}>
+                AI: {sniperQuota.sniper}/1 used
+              </span>
+            )}
 
             {/* Master Stream Flush Trigger (Desktop) */}
             <button

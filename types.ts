@@ -462,7 +462,18 @@ export interface UserMetadata {
         products: 'locked' | 'pending' | 'granted';
         sniperLiveTrade: 'locked' | 'pending' | 'granted';
         advancedStreaming: 'locked' | 'pending' | 'granted';
+        premiumUse?: 'locked' | 'pending' | 'granted';
     };
+    dailyAiUsage?: {
+        date: string; // YYYY-MM-DD
+        chartRequests?: number;
+        sniperRequests?: number;
+        setupsRequests?: number;
+        chatRequests?: number;
+        generalRequests?: number;
+        totalRequests?: number;
+    };
+    lastAiUsageDate?: string;
     mt5Credentials?: {
         server: string;
         login: string;
@@ -501,6 +512,7 @@ export interface AdminSettings {
     chatLocked: boolean;
     sniperLocked: boolean;
     autoTradeLocked: boolean;
+    chartLocked?: boolean;
     updatedAt: number;
 }
 

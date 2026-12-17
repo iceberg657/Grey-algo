@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
+import { Lock, Unlock, ShieldCheck, Activity, Terminal, Eye, EyeOff, Radio } from 'lucide-react';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { collection, getDocs, query, where, orderBy, limit, addDoc, updateDoc, doc, onSnapshot, setDoc, deleteDoc } from 'firebase/firestore';
 import { Trade, GlobalStrategy, UserMetadata, Broadcast, AutoMLStrategy } from '../types';
@@ -15,7 +16,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
     const [recentStrategies, setRecentStrategies] = useState<GlobalStrategy[]>([]);
     const [autoMLStrategies, setAutoMLStrategies] = useState<AutoMLStrategy[]>([]);
     const [users, setUsers] = useState<UserMetadata[]>([]);
-    const [systemSettings, setSystemSettings] = useState<{ maintenanceMode: boolean; chatLocked: boolean; sniperLocked: boolean; autoTradeLocked: boolean }>({ maintenanceMode: false, chatLocked: false, sniperLocked: false, autoTradeLocked: false });
+    const [systemSettings, setSystemSettings] = useState<{ maintenanceMode: boolean; chatLocked: boolean; sniperLocked: boolean; autoTradeLocked: boolean; chartLocked?: boolean }>({ maintenanceMode: false, chatLocked: false, sniperLocked: false, autoTradeLocked: false, chartLocked: false });
+    const [previewAccessGranted, setPreviewAccessGranted] = useState<boolean>(false);
     const [isLoading, setIsLoading] = useState(true);
     const [broadcastMsg, setBroadcastMsg] = useState('');
     const [isSending, setIsSending] = useState(false);
@@ -71,7 +73,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     maintenanceMode: data.maintenanceMode || false,
                     chatLocked: data.chatLocked || false,
                     sniperLocked: data.sniperLocked || false,
-                    autoTradeLocked: data.autoTradeLocked || false
+                    autoTradeLocked: data.autoTradeLocked || false,
+                    chartLocked: data.chartLocked || false
                 });
             }
         }, (error) => {
@@ -245,13 +248,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
         }
     };
 
-    const handleUpdateUserAccess = async (userId: string, feature: 'autoTrade' | 'products' | 'sniperLiveTrade' | 'advancedStreaming', status: 'locked' | 'pending' | 'granted') => {
+    const handleUpdateUserAccess = async (
+        userId: string, 
+        feature: 'autoTrade' | 'products' | 'sniperLiveTrade' | 'advancedStreaming' | 'premiumUse', 
+        status: 'locked' | 'pending' | 'granted'
+    ) => {
         const path = `users/${userId}`;
         try {
             const userRef = doc(db, 'users', userId);
-            await updateDoc(userRef, {
+            const updatePayload: Record<string, any> = {
                 [`access.${feature}`]: status
-            });
+            };
+            // Keep both premiumUse and advancedStreaming in sync so both legacy and new permission checks pass
+            if (feature === 'premiumUse') {
+                updatePayload['access.advancedStreaming'] = status;
+            } else if (feature === 'advancedStreaming') {
+                updatePayload['access.premiumUse'] = status;
+            }
+
+            await updateDoc(userRef, updatePayload);
 
             // Send notification if granted
             if (status === 'granted') {
@@ -259,7 +274,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     let featureName = 'Premium Products';
                     if (feature === 'autoTrade') featureName = 'Auto Trade';
                     if (feature === 'sniperLiveTrade') featureName = 'Sniper Live Trade';
-                    if (feature === 'advancedStreaming') featureName = 'Advanced Streaming';
+                    if (feature === 'advancedStreaming' || feature === 'premiumUse') {
+                        featureName = 'Premium Use (cTrader Streaming & Charting Terminal)';
+                    }
 
                     const idToken = await auth.currentUser?.getIdToken();
                     const response = await fetch('/api/notifications/broadcast', {
@@ -482,6 +499,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                             <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${systemSettings.sniperLocked ? 'left-7' : 'left-1'}`} />
                                         </button>
                                     </div>
+
+                                    <div className="flex items-center justify-between p-4 bg-slate-100 dark:bg-white/5 rounded-2xl border border-slate-200 dark:border-white/5">
+                                        <div>
+                                            <h4 className="text-sm font-black uppercase tracking-widest">Premium Terminal Lock</h4>
+                                            <p className="text-[10px] opacity-50 uppercase tracking-widest mt-1">Lock Charting Terminal & cTrader feed globally</p>
+                                        </div>
+                                        <button 
+                                            onClick={() => handleUpdateSystemSetting('chartLocked' as any, !systemSettings.chartLocked)}
+                                            className={`w-14 h-8 rounded-full transition-all relative ${systemSettings.chartLocked ? 'bg-amber-500' : 'bg-slate-300 dark:bg-white/10'}`}
+                                        >
+                                            <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${systemSettings.chartLocked ? 'left-7' : 'left-1'}`} />
+                                        </button>
+                                    </div>
                                 </div>
                             </section>
 
@@ -504,6 +534,97 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                 </div>
                             </section>
                         </div>
+
+                        {/* cTrader Advanced Streaming & Charting Access Gateway with Blurred Lock View */}
+                        <div className="mt-8 bg-white dark:bg-slate-900/50 p-8 rounded-3xl border border-slate-200 dark:border-white/10 shadow-2xl relative overflow-hidden">
+                            <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+                                <div className="flex items-center gap-3">
+                                    <div className="p-3 bg-blue-500/10 text-blue-500 rounded-2xl">
+                                        <Radio className="w-5 h-5 animate-pulse" />
+                                    </div>
+                                    <div>
+                                        <h3 className="text-lg font-black uppercase tracking-widest flex items-center gap-2">
+                                            <span>cTrader Streaming & Charting Gateway</span>
+                                            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-500 font-bold">
+                                                Premium Use
+                                            </span>
+                                        </h3>
+                                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                            Institutional Open API Level 2 Orderbook, Live Trendbars, and Native Charting Terminal Access
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                    <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Access Simulator:</span>
+                                    <button
+                                        type="button"
+                                        onClick={() => setPreviewAccessGranted((prev) => !prev)}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                                            previewAccessGranted
+                                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                                                : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30'
+                                        }`}
+                                    >
+                                        {previewAccessGranted ? <Unlock size={14} /> : <Lock size={14} />}
+                                        <span>{previewAccessGranted ? 'Access Granted (Live)' : 'Access Locked (Blurred)'}</span>
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="relative">
+                                {/* Blurred Lock Screen if Access is not granted */}
+                                {!previewAccessGranted && (
+                                    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white/60 dark:bg-slate-950/70 backdrop-blur-md rounded-2xl border border-amber-500/30 p-8 text-center animate-in fade-in duration-200">
+                                        <div className="w-12 h-12 rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center mb-3 shadow-lg">
+                                            <Lock size={22} />
+                                        </div>
+                                        <h4 className="text-sm font-black uppercase tracking-widest text-slate-900 dark:text-white mb-1">
+                                            cTrader Streaming Access Restricted
+                                        </h4>
+                                        <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md leading-relaxed mb-4">
+                                            Access to cTrader Level 2 streaming and the Native Charting terminal is blurred and locked for this user profile. Grant <strong>Premium Use</strong> in the Users tab to unblur and activate live orderbook streams.
+                                        </p>
+                                        <button
+                                            type="button"
+                                            onClick={() => setPreviewAccessGranted(true)}
+                                            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
+                                        >
+                                            <Unlock size={14} />
+                                            <span>Simulate Unlocking Access</span>
+                                        </button>
+                                    </div>
+                                )}
+
+                                {/* Content: Blurred when access is locked, clear when granted */}
+                                <div className={`grid grid-cols-1 md:grid-cols-3 gap-4 transition-all duration-300 ${!previewAccessGranted ? 'filter blur-[4px] opacity-40 select-none pointer-events-none' : ''}`}>
+                                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/5">
+                                        <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1">Feed Status</div>
+                                        <div className="text-sm font-bold text-emerald-500 flex items-center gap-1.5 font-mono">
+                                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                                            <span>cTrader Open API Connected</span>
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 mt-2">Latency: ~18ms TLS WebSocket</div>
+                                    </div>
+
+                                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/5">
+                                        <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1">Level 2 Depth of Market</div>
+                                        <div className="text-sm font-bold text-slate-800 dark:text-white font-mono">
+                                            Aggregated Order Book Active
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 mt-2">ProtoOASubscribeDepthReq: 10 Bids / 10 Asks</div>
+                                    </div>
+
+                                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/5">
+                                        <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1">Native Chart Terminal</div>
+                                        <div className="text-sm font-bold text-blue-500 font-mono">
+                                            TradingView Lightweight Charts
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 mt-2">Synchronized with Gemini 4 Live Vision</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </motion.div>
                 )}
 
@@ -518,7 +639,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Auto Trade</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Products</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Sniper Live</th>
-                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Adv. Streaming</th>
+                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Premium Use (cTrader & Charting)</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Status</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Actions</th>
                                     </tr>
@@ -569,15 +690,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
             </select>
         </td>
         <td className="p-6">
-            <select 
-                value={user.access?.advancedStreaming || 'locked'}
-                onChange={(e) => handleUpdateUserAccess(user.uid, 'advancedStreaming', e.target.value as any)}
-                className="bg-slate-100 dark:bg-white/5 border-none rounded-lg text-[10px] font-bold p-2 focus:ring-2 focus:ring-green-500/50"
-            >
-                <option value="locked">LOCKED</option>
-                <option value="pending">PENDING</option>
-                <option value="granted">GRANTED</option>
-            </select>
+            <div className="flex flex-col gap-1">
+                <select 
+                    value={user.access?.premiumUse || user.access?.advancedStreaming || 'locked'}
+                    onChange={(e) => handleUpdateUserAccess(user.uid, 'premiumUse', e.target.value as any)}
+                    className="bg-slate-100 dark:bg-white/5 border-none rounded-lg text-[10px] font-bold p-2 focus:ring-2 focus:ring-blue-500/50 cursor-pointer"
+                >
+                    <option value="locked">LOCKED 🔒</option>
+                    <option value="pending">PENDING ⏳</option>
+                    <option value="granted">GRANTED ✅</option>
+                </select>
+                <span className="text-[8px] font-mono text-slate-400">cTrader + Charting</span>
+            </div>
         </td>
         <td className="p-6">
             <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-widest ${

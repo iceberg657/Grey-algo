@@ -1,0 +1,1503 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  ArrowLeft,
+  Search,
+  ChevronDown,
+  Sliders,
+  Activity,
+  Maximize2,
+  Minimize2,
+  PanelRightOpen,
+  PanelRightClose,
+  RefreshCw,
+  AlertTriangle,
+  Wifi,
+  WifiOff,
+  History,
+  Database,
+  Info,
+  Lock,
+} from 'lucide-react';
+import {
+  fetchCTraderCatalogue,
+  getBiQuoteChartCatalogue,
+  groupChartInstrumentsByCategory,
+  isSyntheticChartSymbolBlocked,
+  normalizeChartSymbolInput,
+} from '../services/chartInstrumentCatalog';
+import { fetchBiQuoteLatestBatch } from '../services/biquoteService';
+import {
+  fetchChartHistoricalCandles,
+  fetchChartHistoricalTicks,
+  getTimeframeSpec,
+  startChartLiveFeed,
+} from '../services/chartDataGateway';
+import {
+  hydrateChartPreferencesFromCloud,
+  hydrateDrawingsFromCloud,
+  loadLocalChartPreferences,
+  loadLocalDrawingsMap,
+  saveChartPreferences,
+  saveDrawingsForSymbol,
+  type ChartWorkspacePreferences,
+} from '../services/chartStorageService';
+import { detectRealVolumeAvailability } from '../utils/analyticsFoundation';
+import { computeGreyAlphaCustomOverlays, GREYALPHA_CUSTOM_INDICATOR_REGISTRY } from '../utils/chartCustomIndicators';
+import { buildStructuredChartContext } from '../utils/chartContextBuilder';
+import { computePositionMetrics } from '../utils/positionSizingMath';
+import {
+  computeBacktestStats,
+  computeTradePnl,
+  evaluateSimulatedTradesOnBar,
+  evaluateSimulatedTradesOnTick,
+} from '../utils/barReplayEngine';
+import { ChartCanvas, type ChartCanvasHandle } from './charting/ChartCanvas';
+import { DrawingToolbar, SelectedDrawingBar } from './charting/DrawingToolbar';
+import { IndicatorManagerModal } from './charting/IndicatorManagerModal';
+import { ChartSettingsModal } from './charting/ChartSettingsModal';
+import { ChartAiPanel } from './charting/ChartAiPanel';
+import { BarReplayControls } from './charting/BarReplayControls';
+import { useTheme } from './contexts/ThemeContext';
+import { ThemeToggleButton } from './ThemeToggleButton';
+import {
+  CHART_TIMEFRAMES,
+  isLightColor,
+  type ChartCandle,
+  type ChartDataSourceType,
+  type ChartDrawing,
+  type ChartFeedStatus,
+  type ChartHistoricalTick,
+  type ChartInstrumentSpec,
+  type ChartMarketProvider,
+  type ChartTimeframeId,
+  type DrawingToolType,
+  type GreyAlphaCustomIndicatorId,
+  type ReplayGranularityMode,
+  type ReplaySpeed,
+  type SimulatedReplayTrade,
+  type VisibleRangeSnapshot,
+} from '../types/charting';
+import type { UserMetadata } from '../types';
+
+interface ChartingTerminalPageProps {
+  onBack: () => void;
+  userMetadata?: UserMetadata | null;
+}
+
+function getInstrumentPrecision(
+  symbol: string,
+  spec?: ChartInstrumentSpec | null,
+  lastPrice?: number | null
+): number {
+  if (spec && Number.isFinite(spec.digits)) return spec.digits;
+  const s = symbol.toUpperCase();
+  if (s.includes('JPY')) return 3;
+  if (s.includes('XAU')) return 2;
+  if (s.includes('XAG')) return 3;
+  if (/^(US30|US500|SPX|NAS100|USTEC|GER40|DE40|UK100|JP225|AUS200)/.test(s)) return 2;
+  if (/^(EUR|GBP|AUD|NZD|USD|CAD|CHF){2}/.test(s.replace('/', ''))) return 5;
+  if (lastPrice !== undefined && lastPrice !== null && lastPrice < 5) return 5;
+  if (lastPrice !== undefined && lastPrice !== null && lastPrice < 50) return 3;
+  return 2;
+}
+
+export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBack, userMetadata }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const chartCanvasRef = useRef<ChartCanvasHandle | null>(null);
+
+  const isPremiumGranted = Boolean(
+    userMetadata && (
+      userMetadata.role === 'admin' ||
+      userMetadata.access?.premiumUse === 'granted' ||
+      userMetadata.access?.advancedStreaming === 'granted'
+    )
+  );
+
+  // Workspace preferences (cTrader default provider, persisted local + Firestore)
+  const [prefs, setPrefs] = useState<ChartWorkspacePreferences>(() => loadLocalChartPreferences());
+  const [drawingsBySymbol, setDrawingsBySymbol] = useState<Record<string, ChartDrawing[]>>(() =>
+    loadLocalDrawingsMap()
+  );
+
+  const { theme } = useTheme();
+  const isLight = theme === 'light';
+
+  // Automatically synchronize canvas background when user switches global theme
+  const prevThemeRef = useRef(theme);
+  useEffect(() => {
+    if (prevThemeRef.current !== theme) {
+      const wasLight = prevThemeRef.current === 'light';
+      const nowLight = theme === 'light';
+      prevThemeRef.current = theme;
+
+      if (nowLight && !wasLight) {
+        if (!isLightColor(prefs.appearance.backgroundColor)) {
+          setPrefs((p) => ({
+            ...p,
+            appearance: {
+              ...p.appearance,
+              backgroundColor: '#ffffff',
+            },
+          }));
+        }
+      } else if (!nowLight && wasLight) {
+        if (isLightColor(prefs.appearance.backgroundColor)) {
+          setPrefs((p) => ({
+            ...p,
+            appearance: {
+              ...p.appearance,
+              backgroundColor: theme === 'midnight' ? '#05080f' : '#080b11',
+            },
+          }));
+        }
+      }
+    }
+  }, [theme, prefs.appearance.backgroundColor]);
+
+  useEffect(() => {
+    hydrateChartPreferencesFromCloud().then((cloudPrefs) => {
+      if (cloudPrefs) setPrefs(cloudPrefs);
+    });
+    hydrateDrawingsFromCloud().then((cloudDrawings) => {
+      if (cloudDrawings) setDrawingsBySymbol(cloudDrawings);
+    });
+  }, []);
+
+  useEffect(() => {
+    saveChartPreferences(prefs);
+  }, [prefs]);
+
+  const provider: ChartMarketProvider = !isPremiumGranted
+    ? 'biquote'
+    : prefs.provider === 'biquote'
+      ? 'biquote'
+      : 'ctrader';
+  const symbol = normalizeChartSymbolInput(prefs.symbol);
+  const timeframe = prefs.timeframe;
+  const tfSpec = useMemo(() => getTimeframeSpec(timeframe), [timeframe]);
+
+  // Dynamic Instrument Catalogue
+  const [ctraderCatalog, setCtraderCatalog] = useState<ChartInstrumentSpec[]>([]);
+  const [ctraderConnected, setCtraderConnected] = useState<boolean>(false);
+  const [ctraderEnvLabel, setCtraderEnvLabel] = useState<'live' | 'demo' | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
+  const [biquoteQuotesSnapshot, setBiquoteQuotesSnapshot] = useState<Record<string, { bid: number; ask: number; spread: number }>>({});
+  const [historyMeta, setHistoryMeta] = useState<{ digits?: number; pipPosition?: number; lotSize?: number } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (provider !== 'ctrader') return;
+    setCatalogLoading(true);
+    fetchCTraderCatalogue().then((res) => {
+      if (!active) return;
+      setCatalogLoading(false);
+      setCtraderConnected(res.connected);
+      setCtraderEnvLabel(res.environment);
+      if (res.connected && res.symbols.length > 0) {
+        setCtraderCatalog(res.symbols);
+        if (typeof res.accountBalance === 'number' && res.accountBalance > 0) {
+          setPrefs((prev) => ({
+            ...prev,
+            accountBalance: Number(res.accountBalance!.toFixed(2)),
+            accountCurrency: res.accountCurrency || prev.accountCurrency,
+          }));
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [provider]);
+
+  const baseCatalog = useMemo<ChartInstrumentSpec[]>(() => {
+    if (provider === 'biquote') {
+      return getBiQuoteChartCatalogue().map((item) => {
+        const q = biquoteQuotesSnapshot[item.symbol];
+        return q ? { ...item, bid: q.bid, ask: q.ask, spread: q.spread } : item;
+      });
+    }
+    return ctraderCatalog.length > 0 ? ctraderCatalog : getBiQuoteChartCatalogue();
+  }, [provider, ctraderCatalog, biquoteQuotesSnapshot]);
+
+  const activeInstrumentSpec = useMemo(() => {
+    const clean = symbol.toUpperCase().replace('/', '');
+    const matched =
+      baseCatalog.find(
+        (i) => i.symbol.toUpperCase() === symbol.toUpperCase() || i.symbol.toUpperCase().replace('/', '') === clean
+      ) || null;
+    if (matched) {
+      return historyMeta
+        ? {
+            ...matched,
+            digits: historyMeta.digits ?? matched.digits,
+            pipPosition: historyMeta.pipPosition ?? matched.pipPosition,
+            lotSize: historyMeta.lotSize ?? matched.lotSize,
+          }
+        : matched;
+    }
+    if (historyMeta && historyMeta.digits !== undefined) {
+      return {
+        symbol,
+        displayName: symbol,
+        description: `${symbol} Market Feed`,
+        category: 'Forex - Major' as const,
+        digits: historyMeta.digits,
+        pipPosition: historyMeta.pipPosition ?? Math.max(0, historyMeta.digits - 1),
+        lotSize: historyMeta.lotSize ?? 100000,
+        available: true,
+        provider,
+      };
+    }
+    return null;
+  }, [baseCatalog, symbol, historyMeta, provider]);
+
+  // Live & Historical Market Data state
+  const [candles, setCandles] = useState<ChartCandle[]>([]);
+  const [seriesRevision, setSeriesRevision] = useState<number>(1);
+  const [dataSource, setDataSource] = useState<ChartDataSourceType>('ctrader');
+  const [feedStatus, setFeedStatus] = useState<ChartFeedStatus>('LOADING');
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [needsCTraderAuth, setNeedsCTraderAuth] = useState<boolean>(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false);
+  const [loadingOlderHistory, setLoadingOlderHistory] = useState<boolean>(false);
+  const [volumeAvailable, setVolumeAvailable] = useState<boolean>(false);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [liveBid, setLiveBid] = useState<number | undefined>(undefined);
+  const [liveAsk, setLiveAsk] = useState<number | undefined>(undefined);
+  const [visibleRange, setVisibleRange] = useState<VisibleRangeSnapshot | null>(null);
+
+  // Bar Replay State (strictly isolated from live market state during replay)
+  const [replayActive, setReplayActive] = useState<boolean>(false);
+  const [replayDataset, setReplayDataset] = useState<ChartCandle[]>([]);
+  const [replayStartIndex, setReplayStartIndex] = useState<number>(0);
+  const [replayIndex, setReplayIndex] = useState<number>(0);
+  const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
+  const [replayPickMode, setReplayPickMode] = useState<boolean>(false);
+  const [replaySpeed, setReplaySpeed] = useState<ReplaySpeed>(1);
+  const [replayGranularity, setReplayGranularity] = useState<ReplayGranularityMode>('candles');
+  const [replayTicks, setReplayTicks] = useState<ChartHistoricalTick[]>([]);
+  const [replayTickCursor, setReplayTickCursor] = useState<number>(0);
+  const [replayTickFormingBar, setReplayTickFormingBar] = useState<ChartCandle | null>(null);
+  const [replayTickLoading, setReplayTickLoading] = useState<boolean>(false);
+  const [replayTickNote, setReplayTickNote] = useState<string | null>(null);
+  const [replayTrades, setReplayTrades] = useState<SimulatedReplayTrade[]>([]);
+
+  // Drawing & Modal UI state
+  const [activeTool, setActiveTool] = useState<DrawingToolType>('cursor');
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [showIndicatorModal, setShowIndicatorModal] = useState<boolean>(false);
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  // Instrument Search Popover
+  const [assetMenuOpen, setAssetMenuOpen] = useState<boolean>(false);
+  const [assetQuery, setAssetQuery] = useState<string>('');
+  const assetPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (assetPopoverRef.current && !assetPopoverRef.current.contains(e.target as Node)) {
+        setAssetMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  useEffect(() => {
+    if (!assetMenuOpen || provider !== 'biquote') return;
+    const syms = getBiQuoteChartCatalogue()
+      .slice(0, 28)
+      .map((s) => s.symbol);
+    fetchBiQuoteLatestBatch(syms)
+      .then((res) => {
+        const next: Record<string, { bid: number; ask: number; spread: number }> = {};
+        for (const [k, q] of Object.entries(res.quotesByBiQuoteSymbol || {})) {
+          next[k] = { bid: q.bid, ask: q.ask, spread: q.spread };
+        }
+        setBiquoteQuotesSnapshot(next);
+      })
+      .catch(() => {});
+  }, [assetMenuOpen, provider]);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  // Drawing toolbar single-key shortcuts matching DrawingToolbar tooltips
+  useEffect(() => {
+    const SHORTCUT_MAP: Record<string, DrawingToolType> = {
+      v: 'cursor',
+      c: 'crosshair',
+      u: 'long_position',
+      d: 'short_position',
+      h: 'horizontal_line',
+      l: 'vertical_line',
+      t: 'trendline',
+      r: 'ray',
+      b: 'rectangle',
+      f: 'fib_retracement',
+      e: 'fib_extension',
+      x: 'text',
+      p: 'price_label',
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
+      const mapped = SHORTCUT_MAP[e.key.toLowerCase()];
+      if (mapped) {
+        e.preventDefault();
+        setActiveTool(mapped);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        const el = rootRef.current || document.documentElement;
+        await el.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {}
+  };
+
+  // Fetch Historical Data & Attach Live Feed (Automatically paused/detached while replayActive === true)
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  useEffect(() => {
+    if (replayActive) return;
+    if (isSyntheticChartSymbolBlocked(symbol)) {
+      setPrefs((p) => ({ ...p, symbol: 'XAUUSD' }));
+      return;
+    }
+
+    let cancelled = false;
+    let feedController: { destroy: () => void } | null = null;
+
+    setFeedStatus('LOADING');
+    setHistoryError(null);
+    setNeedsCTraderAuth(false);
+    setCandles([]);
+    setLivePrice(null);
+    setLiveBid(undefined);
+    setLiveAsk(undefined);
+    setHistoryMeta(null);
+    setSelectedDrawingId(null);
+
+    fetchChartHistoricalCandles({
+      provider,
+      symbol,
+      timeframe,
+      months: tfSpec.granularitySec >= 900 ? 6 : undefined,
+    }).then((res) => {
+      if (cancelled) return;
+
+      if (res.candles.length === 0) {
+        setCandles([]);
+        setDataSource(res.source);
+        setVolumeAvailable(false);
+        setHasMoreHistory(false);
+        setNeedsCTraderAuth(Boolean(res.needsAuth));
+        setFeedStatus(res.needsAuth ? 'AUTH_REQUIRED' : 'UNAVAILABLE');
+        setHistoryError(res.error || 'No historical market candles returned for this instrument.');
+        return;
+      }
+
+      if (res.digits !== undefined || res.pipPosition !== undefined || res.lotSize !== undefined) {
+        setHistoryMeta({
+          digits: res.digits,
+          pipPosition: res.pipPosition,
+          lotSize: res.lotSize,
+        });
+      }
+      const volCheck = detectRealVolumeAvailability(res.candles);
+      setCandles(res.candles);
+      setSeriesRevision((r) => r + 1);
+      setDataSource(res.source);
+      setHasMoreHistory(res.hasMore);
+      setVolumeAvailable(res.volumeAvailable || volCheck.available);
+      setLivePrice(res.candles[res.candles.length - 1].close);
+      setFeedStatus('LIVE');
+
+      feedController = startChartLiveFeed({
+        provider,
+        symbol,
+        timeframe,
+        initialCandles: res.candles,
+        onStatusChange: (st) => {
+          if (!cancelled) setFeedStatus(st);
+        },
+        onUpdate: (upd) => {
+          if (cancelled) return;
+          setLivePrice(upd.lastPrice);
+          if (upd.bid !== undefined) setLiveBid(upd.bid);
+          if (upd.ask !== undefined) setLiveAsk(upd.ask);
+          setDataSource(upd.source);
+          setCandles((prev) => {
+            if (prev.length === 0) return [upd.candle];
+            const last = prev[prev.length - 1];
+            if (upd.candle.time > last.time) {
+              return [...prev, upd.candle];
+            }
+            if (upd.candle.time === last.time) {
+              const next = prev.slice();
+              next[next.length - 1] = upd.candle;
+              return next;
+            }
+            return prev;
+          });
+        },
+        onGapRecovery: (recoveredCandles) => {
+          if (cancelled || recoveredCandles.length === 0) return;
+          setCandles((prev) => {
+            const map = new Map<number, ChartCandle>();
+            for (const c of prev) map.set(c.time, c);
+            for (const c of recoveredCandles) map.set(c.time, c);
+            return Array.from(map.values()).sort((a, b) => a.time - b.time);
+          });
+          setSeriesRevision((r) => r + 1);
+        },
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      feedController?.destroy();
+    };
+  }, [provider, symbol, timeframe, tfSpec.granularitySec, reloadNonce, replayActive]);
+
+  // Load earlier historical chunks (up to 6+ months for intraday 1m/3m/5m as well)
+  const handleLoadOlderHistory = async () => {
+    if (replayActive || loadingOlderHistory || candles.length === 0 || provider !== 'ctrader') return;
+    setLoadingOlderHistory(true);
+    try {
+      const earliestMs = candles[0].time * 1000 - 1000;
+      const chunkDays = tfSpec.granularitySec <= 180 ? 14 : 45;
+      const fromMs = earliestMs - chunkDays * 86400_000;
+      const res = await fetchChartHistoricalCandles({
+        provider: 'ctrader',
+        symbol,
+        timeframe,
+        fromTimestampMs: fromMs,
+        toTimestampMs: earliestMs,
+      });
+      if (res.candles.length > 0) {
+        setCandles((prev) => {
+          const map = new Map<number, ChartCandle>();
+          for (const c of res.candles) map.set(c.time, c);
+          for (const c of prev) map.set(c.time, c);
+          return Array.from(map.values()).sort((a, b) => a.time - b.time);
+        });
+        setHasMoreHistory(res.hasMore);
+      } else {
+        setHasMoreHistory(false);
+      }
+    } finally {
+      setLoadingOlderHistory(false);
+    }
+  };
+
+  // --- Historical Bar Replay Controllers ---
+  const enterReplayMode = () => {
+    if (candles.length < 10) return;
+    const snapshot = candles.map((c) => ({ ...c }));
+    const defaultStart = Math.max(20, snapshot.length - Math.min(120, Math.floor(snapshot.length * 0.4)));
+    setReplayDataset(snapshot);
+    setReplayStartIndex(defaultStart);
+    setReplayIndex(defaultStart);
+    setReplayPlaying(false);
+    setReplayPickMode(false);
+    setReplayGranularity('candles');
+    setReplayTicks([]);
+    setReplayTickCursor(0);
+    setReplayTickFormingBar(null);
+    setReplayTickNote(null);
+    setReplayTrades([]);
+    setReplayActive(true);
+    setSeriesRevision((r) => r + 1);
+  };
+
+  const exitReplayMode = () => {
+    setReplayPlaying(false);
+    setReplayPickMode(false);
+    setReplayActive(false);
+    setReplayDataset([]);
+    setReplayTicks([]);
+    setReplayTickFormingBar(null);
+    setReplayTrades([]);
+    setReloadNonce((n) => n + 1);
+  };
+
+  const stepReplayForward = useCallback(() => {
+    if (!replayActive) return;
+
+    // Tick-level stepping inside upcoming bar
+    if (replayGranularity === 'ticks' && replayTicks.length > 0 && replayIndex < replayDataset.length - 1) {
+      const nextBar = replayDataset[replayIndex + 1];
+      const barStartMs = nextBar.time * 1000;
+      const barEndMs = barStartMs + tfSpec.granularitySec * 1000;
+
+      // Find next tick in current nextBar window
+      let ptr = replayTickCursor;
+      while (ptr < replayTicks.length && replayTicks[ptr].timestamp < barStartMs) {
+        ptr += 1;
+      }
+
+      if (ptr < replayTicks.length && replayTicks[ptr].timestamp < barEndMs) {
+        const tick = replayTicks[ptr];
+        setReplayTickCursor(ptr + 1);
+        setReplayTickFormingBar((prevBar) => {
+          if (!prevBar || prevBar.time !== nextBar.time) {
+            return {
+              time: nextBar.time,
+              open: tick.price,
+              high: tick.price,
+              low: tick.price,
+              close: tick.price,
+            };
+          }
+          return {
+            time: nextBar.time,
+            open: prevBar.open,
+            high: Math.max(prevBar.high, tick.price),
+            low: Math.min(prevBar.low, tick.price),
+            close: tick.price,
+          };
+        });
+        setReplayTrades((prevTrades) => evaluateSimulatedTradesOnTick(prevTrades, tick));
+        return;
+      }
+      // Finished ticks for this bar -> advance full candle cleanly
+      setReplayTickFormingBar(null);
+    }
+
+    setReplayIndex((prev) => {
+      if (prev >= replayDataset.length - 1) {
+        setReplayPlaying(false);
+        return prev;
+      }
+      const nextIdx = prev + 1;
+      const revealedBar = replayDataset[nextIdx];
+      setReplayTrades((prevTrades) => evaluateSimulatedTradesOnBar(prevTrades, revealedBar));
+      if (nextIdx >= replayDataset.length - 1) {
+        setReplayPlaying(false);
+      }
+      return nextIdx;
+    });
+  }, [replayActive, replayGranularity, replayTicks, replayIndex, replayDataset, replayTickCursor, tfSpec.granularitySec]);
+
+  const stepReplayBackward = useCallback(() => {
+    if (!replayActive) return;
+    setReplayPlaying(false);
+    setReplayTickFormingBar(null);
+    setReplayTickCursor(0);
+    setReplayIndex((prev) => Math.max(1, prev - 1));
+  }, [replayActive]);
+
+  const handleSelectReplayStartBar = useCallback(
+    (barTimeSec: number) => {
+      if (!replayActive || replayDataset.length === 0) return;
+      let nearestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < replayDataset.length; i++) {
+        const diff = Math.abs(replayDataset[i].time - barTimeSec);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          nearestIdx = i;
+        }
+      }
+      const clamped = Math.max(5, Math.min(replayDataset.length - 2, nearestIdx));
+      setReplayPlaying(false);
+      setReplayPickMode(false);
+      setReplayTickFormingBar(null);
+      setReplayTickCursor(0);
+      setReplayStartIndex(clamped);
+      setReplayIndex(clamped);
+      setReplayTrades([]);
+      setSeriesRevision((r) => r + 1);
+    },
+    [replayActive, replayDataset]
+  );
+
+  // Replay autoplay loop
+  useEffect(() => {
+    if (!replayActive || !replayPlaying) return;
+    const baseMs = replayGranularity === 'ticks' && replayTicks.length > 0 ? 180 : 650;
+    const intervalMs = Math.max(45, Math.round(baseMs / replaySpeed));
+    const timer = window.setInterval(() => {
+      stepReplayForward();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [replayActive, replayPlaying, replaySpeed, replayGranularity, replayTicks.length, stepReplayForward]);
+
+  const handleToggleReplayGranularity = async (mode: ReplayGranularityMode) => {
+    setReplayPlaying(false);
+    setReplayTickFormingBar(null);
+    if (mode === 'candles') {
+      setReplayGranularity('candles');
+      setReplayTickNote(null);
+      return;
+    }
+
+    if (provider !== 'ctrader') {
+      setReplayGranularity('candles');
+      setReplayTickNote('Historical tick replay requires cTrader provider (ProtoOAGetTickDataReq).');
+      return;
+    }
+
+    const cursorBar = replayDataset[replayIndex];
+    const endBar = replayDataset[Math.min(replayDataset.length - 1, replayIndex + 24)];
+    if (!cursorBar || !endBar) return;
+
+    setReplayTickLoading(true);
+    setReplayTickNote(null);
+    const fromMs = cursorBar.time * 1000;
+    const toMs = Math.min(fromMs + 5 * 86400_000, (endBar.time + tfSpec.granularitySec) * 1000);
+    const tickRes = await fetchChartHistoricalTicks({
+      symbol,
+      fromTimestampMs: fromMs,
+      toTimestampMs: toMs,
+      type: 'BID',
+    });
+    setReplayTickLoading(false);
+
+    if (tickRes.ticks.length === 0) {
+      setReplayGranularity('candles');
+      setReplayTickNote(tickRes.error || 'No tick history returned for this bar range; using Candle Replay.');
+      return;
+    }
+
+    setReplayTicks(tickRes.ticks);
+    setReplayTickCursor(0);
+    setReplayGranularity('ticks');
+    setReplayTickNote(`Loaded ${tickRes.ticks.length} historical cTrader BID ticks`);
+  };
+
+  // Displayed candles strictly enforce replay isolation!
+  const displayedCandles = useMemo(() => {
+    if (!replayActive) return candles;
+    const sliced = replayDataset.slice(0, replayIndex + 1);
+    if (replayTickFormingBar && sliced.length > 0 && replayTickFormingBar.time > sliced[sliced.length - 1].time) {
+      return [...sliced, replayTickFormingBar];
+    }
+    return sliced;
+  }, [replayActive, candles, replayDataset, replayIndex, replayTickFormingBar]);
+
+  const activeCurrentBar = displayedCandles[displayedCandles.length - 1] || null;
+  const activePrice = replayActive ? activeCurrentBar?.close ?? null : livePrice;
+  const precision = useMemo(
+    () => getInstrumentPrecision(symbol, activeInstrumentSpec, activePrice),
+    [symbol, activeInstrumentSpec, activePrice]
+  );
+
+  // Drawings for current symbol
+  const currentDrawings = useMemo(() => drawingsBySymbol[symbol] || [], [drawingsBySymbol, symbol]);
+  const selectedDrawing = useMemo(
+    () => currentDrawings.find((d) => d.id === selectedDrawingId) || null,
+    [currentDrawings, selectedDrawingId]
+  );
+
+  const persistSymbolDrawings = useCallback(
+    (nextList: ChartDrawing[]) => {
+      setDrawingsBySymbol((prev) => ({ ...prev, [symbol]: nextList }));
+      saveDrawingsForSymbol(symbol, nextList);
+    },
+    [symbol]
+  );
+
+  const handleAddDrawing = useCallback(
+    (drawing: ChartDrawing) => {
+      persistSymbolDrawings([...currentDrawings, drawing]);
+    },
+    [currentDrawings, persistSymbolDrawings]
+  );
+
+  const handleUpdateDrawing = useCallback(
+    (updated: ChartDrawing) => {
+      persistSymbolDrawings(currentDrawings.map((d) => (d.id === updated.id ? updated : d)));
+    },
+    [currentDrawings, persistSymbolDrawings]
+  );
+
+  const handleDeleteDrawing = useCallback(
+    (id: string) => {
+      persistSymbolDrawings(currentDrawings.filter((d) => d.id !== id));
+      if (selectedDrawingId === id) setSelectedDrawingId(null);
+    },
+    [currentDrawings, persistSymbolDrawings, selectedDrawingId]
+  );
+
+  const handleClearAllDrawings = useCallback(() => {
+    persistSymbolDrawings([]);
+    setSelectedDrawingId(null);
+  }, [persistSymbolDrawings]);
+
+  // Simulated Replay Orders (from transport buttons or Position drawing)
+  const placeSimulatedReplayTrade = useCallback(
+    (side: 'LONG' | 'SHORT', customEntry?: number, customSl?: number, customTp?: number) => {
+      if (!activeCurrentBar) return;
+      const entry = customEntry ?? activeCurrentBar.close;
+      const tail = displayedCandles.slice(-14);
+      const atr =
+        tail.length > 0
+          ? tail.reduce((acc, c) => acc + Math.max(0, c.high - c.low), 0) / tail.length
+          : entry * 0.002;
+      const dist = Math.max(atr * 1.4, entry * 0.0012);
+      const sl = customSl ?? (side === 'LONG' ? entry - dist : entry + dist);
+      const tp = customTp ?? (side === 'LONG' ? entry + dist * 2 : entry - dist * 2);
+
+      const metrics = computePositionMetrics({
+        side,
+        entryPrice: entry,
+        stopLossPrice: sl,
+        takeProfitPrice: tp,
+        config: {
+          accountBalance: prefs.accountBalance,
+          accountCurrency: prefs.accountCurrency,
+          riskMode: 'percent',
+          riskPercent: prefs.riskPercent,
+        },
+        instrument: activeInstrumentSpec,
+      });
+
+      const trade: SimulatedReplayTrade = {
+        id: `sim_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        side,
+        entryTime: activeCurrentBar.time,
+        entryPrice: Number(entry.toFixed(precision)),
+        stopLoss: Number(sl.toFixed(precision)),
+        takeProfit: Number(tp.toFixed(precision)),
+        lots: metrics.lots,
+        riskAmount: metrics.riskAmount,
+        pipPosition: activeInstrumentSpec?.pipPosition ?? Math.max(0, precision - 1),
+        lotSize: activeInstrumentSpec?.lotSize ?? 100000,
+        quoteToAccountRate: metrics.quoteToAccountRate,
+        status: 'OPEN',
+      };
+      setReplayTrades((prev) => [...prev, trade]);
+    },
+    [activeCurrentBar, displayedCandles, prefs.accountBalance, prefs.accountCurrency, prefs.riskPercent, activeInstrumentSpec, symbol, precision]
+  );
+
+  const handleSimulateFromDrawing = useCallback(
+    (drawing: ChartDrawing) => {
+      if ((drawing.tool !== 'long_position' && drawing.tool !== 'short_position') || drawing.points.length < 3) return;
+      placeSimulatedReplayTrade(
+        drawing.tool === 'long_position' ? 'LONG' : 'SHORT',
+        drawing.points[0].price,
+        drawing.points[1].price,
+        drawing.points[2].price
+      );
+    },
+    [placeSimulatedReplayTrade]
+  );
+
+  const handleCloseOpenReplayTrade = useCallback(
+    (tradeId: string) => {
+      if (!activeCurrentBar) return;
+      setReplayTrades((prev) =>
+        prev.map((t) => {
+          if (t.id !== tradeId || t.status !== 'OPEN') return t;
+          const res = computeTradePnl(t, activeCurrentBar.close);
+          return {
+            ...t,
+            status: 'CLOSED_MANUAL',
+            exitTime: activeCurrentBar.time,
+            exitPrice: activeCurrentBar.close,
+            pnl: res.pnl,
+            rMultiple: res.rMultiple,
+          };
+        })
+      );
+    },
+    [activeCurrentBar]
+  );
+
+  const replayStats = useMemo(
+    () => computeBacktestStats(replayTrades, prefs.accountBalance, activePrice ?? undefined),
+    [replayTrades, prefs.accountBalance, activePrice]
+  );
+
+  // GreyAlpha Custom Overlays & Telemetry (computed strictly on displayedCandles!)
+  const customOverlays = useMemo(
+    () => computeGreyAlphaCustomOverlays(displayedCandles, prefs.customIndicators, precision),
+    [displayedCandles, prefs.customIndicators, precision]
+  );
+
+  // Structured Context for Gemini 4 Live & Text Chat (strictly isolated to replay cursor during Replay!)
+  const chartContext = useMemo(
+    () =>
+      buildStructuredChartContext({
+        symbol,
+        timeframe,
+        dataSource,
+        candles: displayedCandles,
+        livePrice: activePrice,
+        precision,
+        instrument: activeInstrumentSpec,
+        indicators: prefs.indicators,
+        customTelemetry: customOverlays.telemetry,
+        drawings: currentDrawings,
+        visibleRange,
+        replayActive,
+        replayCursorTimeSec: activeCurrentBar?.time ?? null,
+      }),
+    [
+      symbol,
+      timeframe,
+      dataSource,
+      displayedCandles,
+      activePrice,
+      precision,
+      activeInstrumentSpec,
+      prefs.indicators,
+      customOverlays.telemetry,
+      currentDrawings,
+      visibleRange,
+      replayActive,
+      activeCurrentBar?.time,
+    ]
+  );
+
+  const handleForceRefreshContext = useCallback(() => chartContext, [chartContext]);
+  const handleCaptureChartFrame = useCallback(() => chartCanvasRef.current?.captureChartFrame() ?? null, []);
+  const visualLayoutKey = useMemo(
+    () =>
+      [
+        chartContext.fingerprint,
+        visibleRange ? `${visibleRange.fromTime}:${visibleRange.toTime}:${visibleRange.barsInView}` : 'no-range',
+        prefs.appearance.backgroundColor,
+        prefs.appearance.upColor,
+        prefs.appearance.downColor,
+        prefs.appearance.gridVisible ? 'g1' : 'g0',
+        prefs.indicators.map((i) => `${i.id}:${i.visible ? 1 : 0}:${JSON.stringify(i.params)}`).join(','),
+        JSON.stringify(prefs.customIndicators),
+      ].join('|'),
+    [chartContext.fingerprint, visibleRange, prefs.appearance, prefs.indicators, prefs.customIndicators]
+  );
+
+  const groupedInstruments = useMemo(
+    () => groupChartInstrumentsByCategory(baseCatalog, assetQuery),
+    [baseCatalog, assetQuery]
+  );
+
+  // Price movement metrics
+  const firstSessionClose =
+    displayedCandles.length > 1 ? displayedCandles[Math.max(0, displayedCandles.length - 96)].open : null;
+  const priceDelta = activePrice !== null && firstSessionClose !== null ? activePrice - firstSessionClose : null;
+  const priceDeltaPct =
+    priceDelta !== null && firstSessionClose && firstSessionClose !== 0
+      ? (priceDelta / firstSessionClose) * 100
+      : null;
+
+  const toggleCustomIndicator = (id: GreyAlphaCustomIndicatorId, enabled: boolean) => {
+    setPrefs((prev) => ({
+      ...prev,
+      customIndicators: { ...prev.customIndicators, [id]: enabled },
+    }));
+  };
+
+  const isTimeframeSupported = (tfId: ChartTimeframeId) => {
+    if (provider === 'biquote') {
+      const spec = getTimeframeSpec(tfId);
+      return Boolean(spec.biquoteInterval);
+    }
+    return true;
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      className={`h-screen w-screen overflow-hidden flex flex-col ${isLight ? 'bg-slate-100 text-slate-900' : 'bg-[#080b11] text-slate-100'} select-none`}
+    >
+      {/* Top Terminal Header */}
+      <header className={`h-14 shrink-0 ${isLight ? 'bg-white border-b border-slate-200 shadow-xs' : 'bg-[#0b101b] border-b border-slate-800/80'} px-3 flex items-center justify-between gap-2.5 z-40`}>
+        {/* Left: Brand Back + Provider Toggle + Categorized Asset Selector + Live Quote */}
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 hover:text-slate-900' : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'} border text-xs font-semibold cursor-pointer shrink-0 transition-colors whitespace-nowrap`}
+            title="Return to GreyAlpha Hub"
+          >
+            <ArrowLeft size={14} />
+            <span className="hidden xl:inline font-black tracking-tight uppercase italic">
+              Grey<span className="text-blue-500">Alpha</span>
+            </span>
+          </button>
+
+          {/* Market Data Provider Selector (data feed only — Lightweight Charts remains the terminal) */}
+          <div
+            className={`flex items-center ${isLight ? 'bg-slate-100 border-slate-300' : 'bg-[#080b11] border-slate-800'} p-0.5 rounded-lg border shrink-0`}
+            title="Market Data Feed Provider: cTrader Data Feed (Default) or BiQuote"
+          >
+            <span className={`hidden 2xl:inline px-1.5 text-[10px] font-mono uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-slate-500'}`}>
+              Feed:
+            </span>
+            <button
+              type="button"
+              disabled={replayActive || !isPremiumGranted}
+              title={!isPremiumGranted ? 'cTrader Advanced Streaming requires Premium Use access 🔒' : 'Switch to cTrader Open API feed'}
+              onClick={() => {
+                if (!isPremiumGranted) return;
+                setPrefs((p) => ({ ...p, provider: 'ctrader' }));
+              }}
+              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                provider === 'ctrader'
+                  ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
+                  : !isPremiumGranted
+                    ? 'opacity-50 cursor-not-allowed text-slate-500'
+                    : isLight
+                      ? 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                      : 'text-slate-400 hover:text-white cursor-pointer'
+              } ${replayActive ? 'opacity-50 cursor-not-allowed' : ''}`}
+            >
+              cTrader{!isPremiumGranted ? ' 🔒' : ctraderEnvLabel ? ` (${ctraderEnvLabel.toUpperCase()})` : ''}
+            </button>
+            <button
+              type="button"
+              disabled={replayActive}
+              onClick={() =>
+                setPrefs((p) => {
+                  const spec = getTimeframeSpec(p.timeframe);
+                  return {
+                    ...p,
+                    provider: 'biquote',
+                    timeframe: spec.biquoteInterval ? p.timeframe : '15m',
+                  };
+                })
+              }
+              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                provider === 'biquote'
+                  ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
+                  : isLight
+                    ? 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                    : 'text-slate-400 hover:text-white cursor-pointer'
+              } ${replayActive ? 'opacity-50 cursor-not-allowed' : ''}`}
+            >
+              BiQuote
+            </button>
+          </div>
+
+          {/* Categorized Instrument Selector */}
+          <div className="relative shrink-0" ref={assetPopoverRef}>
+            <button
+              type="button"
+              disabled={replayActive}
+              onClick={() => {
+                setAssetMenuOpen((o) => !o);
+                setAssetQuery('');
+              }}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg ${isLight ? 'bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-900' : 'bg-[#0e1526] hover:bg-[#131d33] border-slate-700/80 text-white'} disabled:opacity-60 border text-sm font-bold cursor-pointer transition-colors whitespace-nowrap`}
+            >
+              <span>{symbol}</span>
+              <ChevronDown size={14} className={isLight ? 'text-slate-500' : 'text-slate-400'} />
+            </button>
+
+            {assetMenuOpen && (
+              <div className={`absolute left-0 top-11 w-[420px] max-h-[500px] flex flex-col rounded-xl ${isLight ? 'bg-white border-slate-300 text-slate-900 shadow-2xl' : 'bg-[#0d1320] border-slate-700/90 text-white shadow-2xl'} border overflow-hidden z-50`}>
+                <div className={`p-2.5 border-b ${isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#090e18] border-slate-800'} flex items-center gap-2`}>
+                  <Search size={14} className={isLight ? 'text-slate-500 shrink-0' : 'text-slate-400 shrink-0'} />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={assetQuery}
+                    onChange={(e) => setAssetQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && groupedInstruments.length > 0 && groupedInstruments[0].items.length > 0) {
+                        setPrefs((p) => ({ ...p, symbol: groupedInstruments[0].items[0].symbol }));
+                        setAssetMenuOpen(false);
+                      } else if (e.key === 'Escape') {
+                        setAssetMenuOpen(false);
+                      }
+                    }}
+                    placeholder="Search EURUSD, XAUUSD, US30, BTCUSD, USOIL..."
+                    className={`w-full !px-2 !py-1 !text-xs !rounded-lg ${isLight ? '!bg-white !text-slate-900 !border-slate-300 placeholder:!text-slate-400' : '!bg-slate-900 !text-white !border-slate-700 placeholder:!text-slate-500'}`}
+                  />
+                  <span className={`text-[10px] font-mono ${isLight ? 'text-slate-500' : 'text-slate-400'} whitespace-nowrap`}>
+                    {catalogLoading
+                      ? 'Sync...'
+                      : provider === 'ctrader' && ctraderConnected
+                        ? `${baseCatalog.length} cTrader`
+                        : 'BiQuote'}
+                  </span>
+                </div>
+
+                <div className={`overflow-y-auto divide-y ${isLight ? 'divide-slate-200' : 'divide-slate-800/60'}`}>
+                  {groupedInstruments.length === 0 ? (
+                    <div className={`p-5 text-center text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                      No matching conventional instruments available on {provider === 'ctrader' ? 'cTrader' : 'BiQuote'}.
+                    </div>
+                  ) : (
+                    groupedInstruments.map((group) => (
+                      <div key={group.category}>
+                        <div className={`sticky top-0 ${isLight ? 'bg-slate-100/95 text-blue-700 border-slate-200' : 'bg-[#090e18]/95 text-blue-400 border-slate-800/70'} backdrop-blur-xs px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider border-b`}>
+                          {group.category} ({group.items.length})
+                        </div>
+                        <div className={`divide-y ${isLight ? 'divide-slate-100' : 'divide-slate-800/40'}`}>
+                          {group.items.map((item) => (
+                            <button
+                              key={item.symbol}
+                              type="button"
+                              disabled={!item.available}
+                              onClick={() => {
+                                setPrefs((p) => ({ ...p, symbol: item.symbol }));
+                                setAssetMenuOpen(false);
+                              }}
+                              className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 ${isLight ? 'hover:bg-slate-100 text-slate-900' : 'hover:bg-slate-800/70 text-white'} transition-colors cursor-pointer ${
+                                item.symbol === symbol ? (isLight ? 'bg-blue-50' : 'bg-blue-600/15') : ''
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'} truncate flex items-center gap-2`}>
+                                  <span>{item.symbol}</span>
+                                  {item.displayName !== item.symbol && (
+                                    <span className={`text-[10px] font-normal ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>{item.displayName}</span>
+                                  )}
+                                </div>
+                                <div className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-slate-400'} truncate`}>{item.description}</div>
+                              </div>
+                              <div className="text-right font-mono tabular-nums shrink-0">
+                                {item.bid !== undefined && item.ask !== undefined ? (
+                                  <div className={`text-[11px] ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+                                    {item.bid.toFixed(item.digits)} / {item.ask.toFixed(item.digits)}
+                                  </div>
+                                ) : (
+                                  <div className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-slate-500'}`}>{item.digits}d spec</div>
+                                )}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Current Price, Movement & Connection */}
+          <div className={`flex items-center gap-2 pl-2 border-l ${isLight ? 'border-slate-300' : 'border-slate-800/80'} min-w-0`}>
+            <div className={`font-mono tabular-nums text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'} whitespace-nowrap`}>
+              {activePrice !== null ? activePrice.toFixed(precision) : '---'}
+            </div>
+            {priceDelta !== null && priceDeltaPct !== null && (
+              <div
+                className={`font-mono tabular-nums text-xs font-semibold whitespace-nowrap ${
+                  priceDelta >= 0 ? (isLight ? 'text-emerald-600' : 'text-emerald-400') : (isLight ? 'text-rose-600' : 'text-rose-400')
+                }`}
+              >
+                {priceDelta >= 0 ? '+' : ''}
+                {priceDelta.toFixed(precision)} ({priceDeltaPct >= 0 ? '+' : ''}
+                {priceDeltaPct.toFixed(2)}%)
+              </div>
+            )}
+            <span
+              className={`hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border whitespace-nowrap ${
+                replayActive
+                  ? isLight ? 'bg-amber-100 border-amber-300 text-amber-800' : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : feedStatus === 'LIVE' || feedStatus === 'CONNECTED_REST'
+                    ? isLight ? 'bg-emerald-100 border-emerald-300 text-emerald-800' : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : feedStatus === 'LOADING' || feedStatus === 'RECONNECTING'
+                      ? isLight ? 'bg-amber-100 border-amber-300 text-amber-800' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                      : isLight ? 'bg-rose-100 border-rose-300 text-rose-800' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {replayActive ? (
+                <History size={10} />
+              ) : feedStatus === 'UNAVAILABLE' || feedStatus === 'STALE' || feedStatus === 'AUTH_REQUIRED' ? (
+                <WifiOff size={10} />
+              ) : (
+                <Wifi size={10} />
+              )}
+              <span>
+                {replayActive
+                  ? 'REPLAY'
+                  : feedStatus === 'CONNECTED_REST'
+                    ? 'REST SYNC'
+                    : `${provider.toUpperCase()} ${feedStatus}`}
+              </span>
+            </span>
+          </div>
+        </div>
+
+        {/* Center: Timeframes */}
+        <div className={`flex items-center gap-0.5 ${isLight ? 'bg-slate-100 border-slate-300' : 'bg-[#080b11] border-slate-800/80'} p-1 rounded-lg border shrink-0`}>
+          {CHART_TIMEFRAMES.map((tf) => {
+            const supported = isTimeframeSupported(tf.id);
+            const active = timeframe === tf.id;
+            return (
+              <button
+                key={tf.id}
+                type="button"
+                disabled={!supported || replayActive}
+                title={
+                  replayActive
+                    ? 'Exit Bar Replay to change timeframe'
+                    : supported
+                      ? `Switch timeframe to ${tf.label}`
+                      : `${tf.label} requires cTrader provider`
+                }
+                onClick={() => setPrefs((p) => ({ ...p, timeframe: tf.id }))}
+                className={`px-2 py-1 rounded text-xs font-mono font-semibold transition-colors whitespace-nowrap ${
+                  !supported || replayActive
+                    ? isLight ? 'text-slate-400 cursor-not-allowed' : 'text-slate-700 cursor-not-allowed'
+                    : active
+                      ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
+                      : isLight
+                        ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/80 cursor-pointer'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-800/70 cursor-pointer'
+                }`}
+              >
+                {tf.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Right: History, Bar Replay, Indicators, Settings, Theme, Fullscreen, AI Toggle */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {provider === 'ctrader' && hasMoreHistory && !replayActive && (
+            <button
+              type="button"
+              onClick={handleLoadOlderHistory}
+              disabled={loadingOlderHistory}
+              title="Load earlier historical candles (up to 6+ months)"
+              className={`hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300'} border text-[11px] font-mono cursor-pointer whitespace-nowrap`}
+            >
+              <Database size={12} className={loadingOlderHistory ? 'animate-pulse text-blue-500' : (isLight ? 'text-slate-500' : 'text-slate-400')} />
+              <span>{loadingOlderHistory ? 'Loading...' : '+History'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={replayActive ? exitReplayMode : enterReplayMode}
+            disabled={!replayActive && candles.length < 10}
+            title="Historical Bar Replay & Backtesting"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+              replayActive
+                ? isLight ? 'bg-amber-100 border-amber-300 text-amber-800 hover:bg-amber-200' : 'bg-amber-500/20 border-amber-500/50 text-amber-300 hover:bg-amber-500/30'
+                : isLight
+                  ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 disabled:opacity-40'
+                  : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200 disabled:opacity-40'
+            }`}
+          >
+            <History size={14} className={replayActive ? (isLight ? 'text-amber-700' : 'text-amber-300') : 'text-blue-500'} />
+            <span>{replayActive ? 'Replay On' : 'Bar Replay'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowIndicatorModal(true)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'} border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap`}
+          >
+            <Activity size={14} className="text-blue-500" />
+            <span>Indicators</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettingsModal(true)}
+            className={`p-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 hover:text-slate-900' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'} border cursor-pointer transition-colors`}
+            title="Chart Settings"
+            aria-label="Chart Settings"
+          >
+            <Sliders size={14} />
+          </button>
+
+          {/* Theme Selector Toggle Button */}
+          <ThemeToggleButton />
+
+          <a
+            href="https://www.tradingview.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`p-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-500 hover:text-slate-800' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-400 hover:text-slate-200'} border cursor-pointer transition-colors`}
+            title="Charting library: TradingView Lightweight Charts™ (Apache License 2.0)"
+            aria-label="Chart engine attribution: TradingView Lightweight Charts"
+          >
+            <Info size={14} />
+          </a>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className={`p-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 hover:text-slate-900' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'} border cursor-pointer transition-colors`}
+            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen Terminal'}
+            aria-label="Toggle Fullscreen"
+          >
+            {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
+
+          {prefs.aiPanelCollapsed ? (
+            <button
+              type="button"
+              onClick={() => setPrefs((p) => ({ ...p, aiPanelCollapsed: false }))}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shadow-xs"
+            >
+              <PanelRightOpen size={14} />
+              <span>Gemini 4 Live</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPrefs((p) => ({ ...p, aiPanelCollapsed: true }))}
+              className={`p-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 hover:text-slate-900' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'} border cursor-pointer transition-colors`}
+              title="Hide AI Panel"
+              aria-label="Hide AI Panel"
+            >
+              <PanelRightClose size={14} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Enabled GreyAlpha Custom Telemetry Ribbon */}
+      {customOverlays.telemetry.length > 0 && (
+        <div className={`h-8 shrink-0 ${isLight ? 'bg-slate-50 border-b border-slate-200 text-slate-600' : 'bg-[#090e18] border-b border-slate-800/70 text-slate-400'} px-3 flex items-center gap-3 overflow-x-auto no-scrollbar text-[11px]`}>
+          {customOverlays.telemetry.map((t) => {
+            const def = GREYALPHA_CUSTOM_INDICATOR_REGISTRY.find((r) => r.id === t.id);
+            return (
+              <div key={t.id} className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
+                <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: def?.color || '#3b82f6' }} />
+                <span className={isLight ? 'text-slate-500' : 'text-slate-400'}>{def?.shortLabel || t.name}:</span>
+                <span className={t.available ? (isLight ? 'text-slate-800 font-semibold' : 'text-slate-100 font-semibold') : 'text-amber-500'}>
+                  {t.statusLabel}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Main Workspace Flex Row */}
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        <DrawingToolbar
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          selectedDrawing={selectedDrawing}
+          onDeleteSelected={() => selectedDrawingId && handleDeleteDrawing(selectedDrawingId)}
+          onClearAllDrawings={handleClearAllDrawings}
+          drawingCount={currentDrawings.length}
+        />
+
+        {/* Center Chart Viewport + Replay Dock */}
+        <div className={`flex-1 min-w-0 h-full flex flex-col ${isLight ? 'bg-slate-50' : 'bg-[#080b11]'}`}>
+          <main className="flex-1 min-h-0 relative">
+            {selectedDrawing && (
+              <SelectedDrawingBar
+                drawing={selectedDrawing}
+                precision={precision}
+                instrument={activeInstrumentSpec}
+                replayActive={replayActive}
+                onSimulatePosition={handleSimulateFromDrawing}
+                onUpdate={handleUpdateDrawing}
+                onDelete={() => handleDeleteDrawing(selectedDrawing.id)}
+              />
+            )}
+
+            {feedStatus === 'LOADING' && displayedCandles.length === 0 && (
+              <div className={`absolute inset-0 z-30 flex flex-col items-center justify-center ${isLight ? 'bg-white/85 text-slate-700' : 'bg-[#080b11]/85 text-slate-300'} backdrop-blur-xs gap-3`}>
+                <RefreshCw size={24} className="text-blue-500 animate-spin" />
+                <p className={`text-xs font-mono ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                  Loading {symbol} ({timeframe}) from {provider === 'ctrader' ? 'cTrader Open API' : 'BiQuote'}...
+                </p>
+              </div>
+            )}
+
+            {historyError && displayedCandles.length === 0 && (
+              <div className={`absolute inset-0 z-30 flex items-center justify-center ${isLight ? 'bg-slate-100/90' : 'bg-[#080b11]/95'} p-6`}>
+                <div className={`max-w-md w-full rounded-2xl ${isLight ? 'bg-white border-slate-200 shadow-xl' : 'bg-[#0e1526] border-slate-800 shadow-2xl'} border p-6 text-center space-y-4`}>
+                  <AlertTriangle size={28} className="text-amber-500 mx-auto" />
+                  <div>
+                    <h3 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'} mb-1`}>
+                      {needsCTraderAuth ? 'cTrader Account Authorization Needed' : 'Market Feed Unavailable'}
+                    </h3>
+                    <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} leading-relaxed`}>{historyError}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReloadNonce((n) => n + 1)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                    >
+                      <RefreshCw size={13} />
+                      <span>Retry {provider === 'ctrader' ? 'cTrader' : 'BiQuote'}</span>
+                    </button>
+                    {provider === 'ctrader' && (
+                      <button
+                        type="button"
+                        onClick={() => setPrefs((p) => ({ ...p, provider: 'biquote' }))}
+                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} border text-xs font-semibold cursor-pointer`}
+                      >
+                        <span>Switch to BiQuote Feed</span>
+                      </button>
+                    )}
+                    {needsCTraderAuth && (
+                      <button
+                        type="button"
+                        onClick={onBack}
+                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'} border text-xs font-semibold cursor-pointer`}
+                      >
+                        <span>Open Settings to Link cTrader</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <ChartCanvas
+              ref={chartCanvasRef}
+              symbol={symbol}
+              timeframe={timeframe}
+              granularitySec={tfSpec.granularitySec}
+              precision={precision}
+              instrument={activeInstrumentSpec}
+              candles={displayedCandles}
+              seriesRevision={seriesRevision}
+              bid={liveBid}
+              ask={liveAsk}
+              defaultAccountBalance={prefs.accountBalance}
+              defaultAccountCurrency={prefs.accountCurrency}
+              defaultRiskPercent={prefs.riskPercent}
+              replayActive={replayActive}
+              replayPickMode={replayPickMode}
+              onReplaySelectBar={handleSelectReplayStartBar}
+              appearance={prefs.appearance}
+              indicators={prefs.indicators}
+              customOverlays={customOverlays}
+              drawings={currentDrawings}
+              activeTool={activeTool}
+              selectedDrawingId={selectedDrawingId}
+              onSelectDrawing={setSelectedDrawingId}
+              onAddDrawing={handleAddDrawing}
+              onUpdateDrawing={handleUpdateDrawing}
+              onDeleteDrawing={handleDeleteDrawing}
+              onToolComplete={() => setActiveTool('cursor')}
+              onVisibleRangeChange={setVisibleRange}
+            />
+          </main>
+
+          {replayActive && (
+            <BarReplayControls
+              symbol={symbol}
+              precision={precision}
+              accountCurrency={prefs.accountCurrency}
+              isPlaying={replayPlaying}
+              pickStartMode={replayPickMode}
+              speed={replaySpeed}
+              granularityMode={replayGranularity}
+              tickLoading={replayTickLoading}
+              tickStatusNote={replayTickNote}
+              currentIndex={replayIndex}
+              startIndex={replayStartIndex}
+              totalBars={replayDataset.length}
+              currentBarTimeSec={activeCurrentBar?.time ?? null}
+              currentPrice={activePrice}
+              trades={replayTrades}
+              stats={replayStats}
+              canStepBack={replayIndex > 1}
+              canStepForward={replayIndex < replayDataset.length - 1 || Boolean(replayTickFormingBar)}
+              onTogglePickStart={() => setReplayPickMode((p) => !p)}
+              onTogglePlay={() => setReplayPlaying((p) => !p)}
+              onStepForward={stepReplayForward}
+              onStepBackward={stepReplayBackward}
+              onRestart={() => {
+                setReplayPlaying(false);
+                setReplayTickFormingBar(null);
+                setReplayTickCursor(0);
+                setReplayIndex(replayStartIndex);
+                setReplayTrades([]);
+                setSeriesRevision((r) => r + 1);
+              }}
+              onExit={exitReplayMode}
+              onChangeSpeed={setReplaySpeed}
+              onToggleGranularityMode={handleToggleReplayGranularity}
+              onPlaceSimulatedOrder={(side) => placeSimulatedReplayTrade(side)}
+              onCloseOpenTrade={handleCloseOpenReplayTrade}
+              onResetBacktest={() => setReplayTrades([])}
+            />
+          )}
+        </div>
+
+        {/* Right AI Panel (Gemini 4 Live + Vision + Text Chat — receives replay-sliced context & live chart frames) */}
+        {!prefs.aiPanelCollapsed && (
+          <ChartAiPanel
+            symbol={symbol}
+            timeframe={timeframe}
+            chartContext={chartContext}
+            visualLayoutKey={visualLayoutKey}
+            onForceRefreshContext={handleForceRefreshContext}
+            onCaptureChartFrame={handleCaptureChartFrame}
+            onCollapse={() => setPrefs((p) => ({ ...p, aiPanelCollapsed: true }))}
+            userMetadata={userMetadata}
+          />
+        )}
+      </div>
+
+      {/* Modals */}
+      {showIndicatorModal && (
+        <IndicatorManagerModal
+          indicators={prefs.indicators}
+          onChangeIndicators={(next) => setPrefs((p) => ({ ...p, indicators: next }))}
+          customFlags={prefs.customIndicators}
+          onToggleCustomFlag={toggleCustomIndicator}
+          customTelemetry={customOverlays.telemetry}
+          volumeAvailable={volumeAvailable}
+          onClose={() => setShowIndicatorModal(false)}
+        />
+      )}
+
+      {showSettingsModal && (
+        <ChartSettingsModal
+          settings={prefs.appearance}
+          onChange={(next) => setPrefs((p) => ({ ...p, appearance: next }))}
+          onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {/* Premium Use Access Gate Overlay (blurred preview when ungranted) */}
+      {!isPremiumGranted && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center p-6 bg-slate-950/75 backdrop-blur-md">
+          <div className={`max-w-md w-full p-8 rounded-3xl ${isLight ? 'bg-white border-slate-200' : 'bg-[#0d1320] border-slate-700/80'} border shadow-2xl text-center space-y-4 animate-in fade-in zoom-in-95 duration-200`}>
+            <div className="w-14 h-14 rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center mx-auto shadow-lg">
+              <Lock size={26} />
+            </div>
+            <div>
+              <h3 className={`text-base font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                Premium Use Access Required
+              </h3>
+              <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} mt-1.5 leading-relaxed`}>
+                The Native Charting Terminal and cTrader Advanced Streaming are restricted to accounts with <strong>Premium Use</strong> access.
+              </p>
+            </div>
+            <div className="pt-2 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={onBack}
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-md cursor-pointer"
+              >
+                Return to GreyAlpha Hub
+              </button>
+              <p className="text-[10px] text-slate-500">
+                Contact your administrator to grant Premium Use access.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

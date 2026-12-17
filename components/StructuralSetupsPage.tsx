@@ -61,6 +61,7 @@ import { logTrade } from '../services/tradeLogger';
 import { generateAndPlayAudio, stopAudio } from '../services/ttsService';
 import { ThemeToggleButton } from './ThemeToggleButton';
 import { FullscreenToggleButton } from './FullscreenToggleButton';
+import { checkCanUseAi, recordAiUsage, getDailyAiUsageSummary } from '../services/dailyAiUsageService';
 import type { UserMetadata, MarketDataItem } from '../types';
 
 interface StructuralSetupsPageProps {
@@ -456,7 +457,11 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
     const [l2Depth, setL2Depth] = useState<{ bids: [number, number][]; asks: [number, number][] } | null>(null);
     const [l2Metrics, setL2Metrics] = useState<{ spread?: number; bid?: number; ask?: number } | null>(null);
 
-    const isAdvancedStreamingGranted = userMetadata?.role === 'admin' || userMetadata?.access?.advancedStreaming === 'granted';
+    const isAdvancedStreamingGranted = userMetadata?.role === 'admin' || userMetadata?.access?.premiumUse === 'granted' || userMetadata?.access?.advancedStreaming === 'granted';
+    const [setupsQuota, setSetupsQuota] = useState(() => getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
+    useEffect(() => {
+        setSetupsQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
+    }, [userMetadata]);
 
     useEffect(() => {
         if (!isAdvancedStreamingGranted && dataProvider === 'ctrader') {
@@ -861,6 +866,18 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         const query = (textToSend || inputPrompt).trim();
         if ((!query && attachedImages.length === 0) || isGenerating) return;
 
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'setups', userMetadata);
+        if (!quotaCheck.allowed) {
+            setMessages(prev => [...prev, {
+                id: `quota_${Date.now()}`,
+                sender: 'assistant',
+                text: `🔒 ${quotaCheck.reason || 'Daily AI Limit Reached: Structural Setups AI Scanner is capped at 1 request per day.'}`,
+                timestamp: Date.now(),
+                activeAsset: selectedAsset
+            }]);
+            return;
+        }
+
         const effectivePrompt = query || `Analyze the uploaded chart screenshot(s) and formulate a dual structural setup for ${selectedAsset}`;
         const imagesPayload = attachedImages.map(img => ({ mimeType: img.mimeType, data: img.data }));
         const imagePreviews = attachedImages.map(img => img.url);
@@ -884,6 +901,8 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         setAnalysisStage('scanning_candles');
 
         try {
+            await recordAiUsage(userMetadata?.uid, 'setups', userMetadata);
+            setSetupsQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
             const currentPrice = livePriceItem?.price || getMarketFallbackPrice(selectedAsset) || ACCURATE_MARKET_FALLBACKS[selectedAsset]?.price || 100;
             const result = await generateStructuralMarketSetup(
                 effectivePrompt, 
@@ -1093,6 +1112,19 @@ Generated: ${new Date().toUTCString()}`;
 
                     <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                         <div className="flex items-center gap-1.5 sm:gap-2.5 overflow-x-auto no-scrollbar min-w-0">
+                        {userMetadata?.role === 'admin' ? (
+                            <span className="text-[10px] font-mono px-2 py-1 rounded-xl bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20 shrink-0 whitespace-nowrap">
+                                Admin (Unlimited)
+                            </span>
+                        ) : (
+                            <span className={`text-[10px] font-mono px-2 py-1 rounded-xl font-bold border shrink-0 whitespace-nowrap ${
+                                setupsQuota.setups >= 1
+                                    ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
+                                    : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
+                            }`}>
+                                AI: {setupsQuota.setups}/1 used
+                            </span>
+                        )}
                         {/* Data Provider Switcher (Deriv L1 vs cTrader L2) */}
                         <div className="flex items-center bg-slate-100 dark:bg-slate-800/80 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700/60 shadow-xs shrink-0">
                             <button

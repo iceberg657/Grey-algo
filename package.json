@@ -25,6 +25,7 @@
     "framer-motion": "^12.38.0",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
+    "lightweight-charts": "^5.4.0",
     "lucide-react": "^0.577.0",
     "metaapi.cloud-sdk": "^29.3.3",
     "motion": "^12.38.0",

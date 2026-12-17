@@ -31,6 +31,8 @@ import { findChatModelConfig } from '../services/retryUtils';
 import { ThemeToggleButton } from './ThemeToggleButton';
 import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { Loader } from './Loader';
+import { useAuthContext } from './contexts/AuthContext';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 interface EventPageProps {
     onBack: () => void;
@@ -51,6 +53,7 @@ const CURRENCIES = [
 ];
 
 export const EventPage: React.FC<EventPageProps> = ({ onBack, onNavigateToChat }) => {
+    const { userMetadata } = useAuthContext();
     const [events, setEvents] = useState<EconomicEvent[]>([]);
     const [isLoadingEvents, setIsLoadingEvents] = useState<boolean>(true);
     const [fetchError, setFetchError] = useState<string | null>(null);
@@ -129,6 +132,15 @@ export const EventPage: React.FC<EventPageProps> = ({ onBack, onNavigateToChat }
     }, [events, selectedCurrency, selectedImpact, selectedTimeframe, searchQuery]);
 
     const handleRunAnalysis = async (evt: EconomicEvent) => {
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'general', userMetadata);
+        if (!quotaCheck.allowed) {
+            setActiveEventForAnalysis(evt);
+            activeEventRef.current = evt;
+            setAnalysisResult(null);
+            setAnalysisError(quotaCheck.reason || 'Daily AI Limit Reached: Event AI Analysis is capped at 1 request per day.');
+            setIsAnalyzing(false);
+            return;
+        }
         setActiveEventForAnalysis(evt);
         activeEventRef.current = evt;
         setIsAnalyzing(true);
@@ -136,6 +148,7 @@ export const EventPage: React.FC<EventPageProps> = ({ onBack, onNavigateToChat }
         setAnalysisError(null);
 
         try {
+            await recordAiUsage(userMetadata?.uid, 'general', userMetadata);
             const res = await analyzeEconomicEvent(evt, undefined, (queueStatus) => {
                 setQueuedEventStatuses((prev) => ({
                     ...prev,

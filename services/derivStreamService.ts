@@ -19,10 +19,74 @@ type PriceListener = (prices: MarketDataItem[]) => void;
 type SingleTickListener = (item: MarketDataItem) => void;
 export type DerivConnectionStatus = 'CONNECTING' | 'STREAMING' | 'STANDBY' | 'RECONNECTING' | 'DISCONNECTED';
 
+export interface ChartLiveFeedEvent {
+    type: 'tick' | 'ohlc' | 'ws_status';
+    symbol: string;
+    derivSymbol: string;
+    price?: number;
+    bid?: number;
+    ask?: number;
+    epoch?: number;
+    ohlc?: {
+        openTime: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        granularity: number;
+    };
+    wsConnected?: boolean;
+}
+
+export function mapDisplaySymbolToDeriv(symbol: string): string {
+    if (DERIV_DASHBOARD_SYMBOLS[symbol]) return DERIV_DASHBOARD_SYMBOLS[symbol];
+    const normalized = symbol.toUpperCase().replace('/', '').replace(/\s+/g, '').replace(/[^A-Z0-9_]/g, '');
+    if (normalized === 'BTC' || normalized === 'BTCUSD' || normalized === 'CRYBTCUSD') return 'cryBTCUSD';
+    if (normalized === 'ETH' || normalized === 'ETHUSD' || normalized === 'CRYETHUSD') return 'cryETHUSD';
+    if (normalized === 'LTC' || normalized === 'LTCUSD' || normalized === 'CRYLTCUSD') return 'cryLTCUSD';
+    if (normalized === 'US30' || normalized === 'DJI' || normalized === 'OTCDJI') return 'OTC_DJI';
+    if (normalized === 'NAS100' || normalized === 'NDX' || normalized === 'US100' || normalized === 'OTCNDX') return 'OTC_NDX';
+    if (normalized === 'SPX500' || normalized === 'SP500' || normalized === 'US500' || normalized === 'OTCSPC') return 'OTC_SPC';
+    if (normalized === 'GER40' || normalized === 'GERMANY40' || normalized === 'DAX' || normalized === 'OTCGDAXI') return 'OTC_GDAXI';
+    if (normalized === 'UK100' || normalized === 'FTSE' || normalized === 'FTSE100' || normalized === 'OTCFTSE') return 'OTC_FTSE';
+    if (normalized === 'VOLATILITY10' || normalized === 'V10' || normalized === 'R_10' || normalized === 'R10') return 'R_10';
+    if (normalized === 'VOLATILITY25' || normalized === 'V25' || normalized === 'R_25' || normalized === 'R25') return 'R_25';
+    if (normalized === 'VOLATILITY50' || normalized === 'V50' || normalized === 'R_50' || normalized === 'R50') return 'R_50';
+    if (normalized === 'VOLATILITY75' || normalized === 'V75' || normalized === 'R_75' || normalized === 'R75') return 'R_75';
+    if (normalized === 'VOLATILITY100' || normalized === 'V100' || normalized === 'R_100' || normalized === 'R100') return 'R_100';
+    if (normalized === 'VOLATILITY751S' || normalized === 'V751S' || normalized === '1HZ75V') return '1HZ75V';
+    if (normalized === 'VOLATILITY101S' || normalized === 'V101S' || normalized === '1HZ10V') return '1HZ10V';
+    if (normalized === 'VOLATILITY251S' || normalized === 'V251S' || normalized === '1HZ25V') return '1HZ25V';
+    if (normalized === 'VOLATILITY501S' || normalized === 'V501S' || normalized === '1HZ50V') return '1HZ50V';
+    if (normalized === 'VOLATILITY1001S' || normalized === 'V1001S' || normalized === '1HZ100V') return '1HZ100V';
+    if (normalized === 'BOOM1000') return 'BOOM1000';
+    if (normalized === 'BOOM500') return 'BOOM500';
+    if (normalized === 'CRASH1000') return 'CRASH1000';
+    if (normalized === 'CRASH500') return 'CRASH500';
+    if (normalized === 'STEPINDEX' || normalized === 'STEP' || normalized === 'STP') return 'STP';
+    if (normalized === 'RANGE100' || normalized === 'RB_100' || normalized === 'RB100') return 'RB_100';
+    if (normalized.startsWith('JUMP')) return `JDM${normalized.replace('JUMP', '')}`;
+    if (normalized === 'GOLD' || normalized === 'XAUUSD') return 'frxXAUUSD';
+    if (normalized === 'SILVER' || normalized === 'XAGUSD') return 'frxXAGUSD';
+    if (normalized.length === 6 && !normalized.startsWith('FRX')) return `frx${normalized}`;
+    return normalized;
+}
+
+interface ChartFeedSubscriber {
+    id: string;
+    displaySymbol: string;
+    derivSymbol: string;
+    granularitySec: number;
+    callback: (event: ChartLiveFeedEvent) => void;
+    tickSubId?: string;
+    ohlcSubId?: string;
+}
+
 interface TrackedRequest {
     displaySymbol: string;
     derivSymbol: string;
-    type: 'ticks' | 'ticks_history' | 'auth';
+    type: 'ticks' | 'ticks_history' | 'auth' | 'chart_ticks' | 'chart_ohlc';
+    chartSubscriberId?: string;
 }
 
 class DerivStreamService {
@@ -47,6 +111,8 @@ class DerivStreamService {
     private reqIdCounter: number = 100;
     private currentToken: string = '';
     private requestMap: Map<number, TrackedRequest> = new Map();
+    private chartFeedSubscribers: Map<string, ChartFeedSubscriber> = new Map();
+    private chartFeedCounter: number = 1;
 
     private endpointIndex: number = 0;
     private appIdIndex: number = 0;
@@ -258,8 +324,9 @@ class DerivStreamService {
                     this.ws?.send(JSON.stringify({ authorize: token, req_id: authReqId }));
                 }
 
-                // Subscribe to all dashboard tickers
+                // Subscribe to all dashboard tickers + active chart terminal feed
                 this.subscribeAllSymbols();
+                this.resubscribeChartFeeds();
 
                 // Heartbeat keep-alive every 25 seconds
                 if (this.pingInterval) clearInterval(this.pingInterval);
@@ -291,11 +358,13 @@ class DerivStreamService {
                 if (this.endpointIndex === 0) {
                     this.appIdIndex = (this.appIdIndex + 1) % DerivStreamService.FALLBACK_APP_IDS.length;
                 }
+                this.notifyChartWsStatus(false);
                 this.setStatus('STREAMING');
             };
 
             this.ws.onclose = () => {
                 if (this.connectionWatchdog) clearTimeout(this.connectionWatchdog);
+                this.notifyChartWsStatus(false);
                 this.setStatus('STREAMING');
                 if (this.pingInterval) clearInterval(this.pingInterval);
                 
@@ -376,7 +445,7 @@ class DerivStreamService {
             return;
         }
 
-        // 1. Handle live streaming tick update from Deriv
+        // 1. Handle live streaming tick update from Deriv (REAL WS DATA ONLY)
         if (data.msg_type === 'tick' && data.tick) {
             this.lastWsTickTime = Date.now();
             const tick = data.tick;
@@ -389,6 +458,18 @@ class DerivStreamService {
 
             if (!isNaN(quote)) {
                 this.updateSymbolPrice(displaySymbol, quote, tick.bid, tick.ask, tick.epoch);
+                const tracked = data.req_id ? this.requestMap.get(data.req_id) : null;
+                if (tracked?.chartSubscriberId && data.subscription?.id) {
+                    const sub = this.chartFeedSubscribers.get(tracked.chartSubscriberId);
+                    if (sub) sub.tickSubId = data.subscription.id;
+                }
+                this.dispatchChartRealTick(
+                    derivSymbol,
+                    quote,
+                    Number(tick.epoch || Math.floor(Date.now() / 1000)),
+                    tick.bid !== undefined ? Number(tick.bid) : undefined,
+                    tick.ask !== undefined ? Number(tick.ask) : undefined
+                );
             }
         }
 
@@ -414,8 +495,9 @@ class DerivStreamService {
             }
         }
 
-        // 3. Handle OHLC bar updates
+        // 3. Handle OHLC bar updates (REAL WS DATA ONLY)
         if (data.msg_type === 'ohlc' && data.ohlc) {
+            this.lastWsTickTime = Date.now();
             const ohlc = data.ohlc;
             const derivSymbol = ohlc.symbol;
             const displaySymbol = REVERSE_DERIV_MAP[derivSymbol] || 
@@ -425,6 +507,22 @@ class DerivStreamService {
 
             if (!isNaN(quote) && displaySymbol) {
                 this.updateSymbolPrice(displaySymbol, quote);
+            }
+
+            const tracked = data.req_id ? this.requestMap.get(data.req_id) : null;
+            if (tracked?.chartSubscriberId && data.subscription?.id) {
+                const sub = this.chartFeedSubscribers.get(tracked.chartSubscriberId);
+                if (sub) sub.ohlcSubId = data.subscription.id;
+            }
+
+            const openTime = Number(ohlc.open_time || ohlc.epoch);
+            const open = parseFloat(ohlc.open);
+            const high = parseFloat(ohlc.high);
+            const low = parseFloat(ohlc.low);
+            const close = parseFloat(ohlc.close);
+            const granularity = Number(ohlc.granularity || 60);
+            if (!isNaN(openTime) && !isNaN(open) && !isNaN(high) && !isNaN(low) && !isNaN(close)) {
+                this.dispatchChartRealOhlc(derivSymbol, { openTime, open, high, low, close, granularity });
             }
         }
     }
@@ -617,6 +715,143 @@ class DerivStreamService {
         this.startStream();
     }
 
+    private notifyChartWsStatus(connected: boolean) {
+        this.chartFeedSubscribers.forEach((sub) => {
+            sub.callback({
+                type: 'ws_status',
+                symbol: sub.displaySymbol,
+                derivSymbol: sub.derivSymbol,
+                wsConnected: connected,
+            });
+        });
+    }
+
+    private dispatchChartRealTick(derivSymbol: string, price: number, epoch: number, bid?: number, ask?: number) {
+        const targetNorm = derivSymbol.toUpperCase();
+        this.chartFeedSubscribers.forEach((sub) => {
+            if (sub.derivSymbol.toUpperCase() === targetNorm) {
+                sub.callback({
+                    type: 'tick',
+                    symbol: sub.displaySymbol,
+                    derivSymbol: sub.derivSymbol,
+                    price,
+                    bid,
+                    ask,
+                    epoch,
+                    wsConnected: true,
+                });
+            }
+        });
+    }
+
+    private dispatchChartRealOhlc(
+        derivSymbol: string,
+        ohlc: { openTime: number; open: number; high: number; low: number; close: number; granularity: number }
+    ) {
+        const targetNorm = derivSymbol.toUpperCase();
+        this.chartFeedSubscribers.forEach((sub) => {
+            if (sub.derivSymbol.toUpperCase() === targetNorm && (sub.granularitySec === ohlc.granularity || sub.granularitySec > 86400)) {
+                sub.callback({
+                    type: 'ohlc',
+                    symbol: sub.displaySymbol,
+                    derivSymbol: sub.derivSymbol,
+                    price: ohlc.close,
+                    epoch: ohlc.openTime,
+                    ohlc,
+                    wsConnected: true,
+                });
+            }
+        });
+    }
+
+    private sendChartSubscription(sub: ChartFeedSubscriber) {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+        // Subscribe to real live ticks
+        const tickReqId = ++this.reqIdCounter;
+        this.requestMap.set(tickReqId, {
+            displaySymbol: sub.displaySymbol,
+            derivSymbol: sub.derivSymbol,
+            type: 'chart_ticks',
+            chartSubscriberId: sub.id,
+        });
+        this.ws.send(JSON.stringify({
+            ticks: sub.derivSymbol,
+            subscribe: 1,
+            req_id: tickReqId,
+        }));
+
+        // Subscribe to native Deriv OHLC candle stream for supported granularities (<= 86400s)
+        const nativeGran = sub.granularitySec <= 86400 ? sub.granularitySec : 86400;
+        const ohlcReqId = ++this.reqIdCounter;
+        this.requestMap.set(ohlcReqId, {
+            displaySymbol: sub.displaySymbol,
+            derivSymbol: sub.derivSymbol,
+            type: 'chart_ohlc',
+            chartSubscriberId: sub.id,
+        });
+        this.ws.send(JSON.stringify({
+            ticks_history: sub.derivSymbol,
+            adjust_start_time: 1,
+            count: 2,
+            end: 'latest',
+            style: 'candles',
+            granularity: nativeGran,
+            subscribe: 1,
+            req_id: ohlcReqId,
+        }));
+    }
+
+    private resubscribeChartFeeds() {
+        this.chartFeedSubscribers.forEach((sub) => {
+            sub.tickSubId = undefined;
+            sub.ohlcSubId = undefined;
+            this.sendChartSubscription(sub);
+        });
+    }
+
+    /**
+     * Subscribes the Charting Terminal to genuine Deriv WebSocket ticks & candle bars
+     * using the shared connection without opening duplicate sockets or emitting simulated prices.
+     */
+    public subscribeChartLiveFeed(
+        displaySymbol: string,
+        granularitySec: number,
+        callback: (event: ChartLiveFeedEvent) => void
+    ): () => void {
+        const id = `chart_sub_${++this.chartFeedCounter}`;
+        const derivSymbol = mapDisplaySymbolToDeriv(displaySymbol);
+        const entry: ChartFeedSubscriber = {
+            id,
+            displaySymbol,
+            derivSymbol,
+            granularitySec,
+            callback,
+        };
+        this.chartFeedSubscribers.set(id, entry);
+        this.startStream();
+
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.sendChartSubscription(entry);
+        }
+
+        return () => {
+            const existing = this.chartFeedSubscribers.get(id);
+            this.chartFeedSubscribers.delete(id);
+            if (existing && this.ws && this.ws.readyState === WebSocket.OPEN) {
+                try {
+                    // Only forget dedicated chart OHLC subscription; keep dashboard ticks intact if shared
+                    if (existing.ohlcSubId) {
+                        this.ws.send(JSON.stringify({ forget: existing.ohlcSubId }));
+                    }
+                    if (existing.tickSubId && !this.activeSubscriptions.has(existing.derivSymbol)) {
+                        this.ws.send(JSON.stringify({ forget: existing.tickSubId }));
+                    }
+                } catch {}
+            }
+        };
+    }
+
     public destroy() {
         this.isDestroyed = true;
         if (this.pingInterval) clearInterval(this.pingInterval);
@@ -629,6 +864,7 @@ class DerivStreamService {
         }
         this.listeners.clear();
         this.singleListeners.clear();
+        this.chartFeedSubscribers.clear();
     }
 }
 

@@ -22,8 +22,10 @@ import {
     ArrowUpRight,
     ArrowDownRight,
     Layers,
-    Globe
+    Globe,
+    CandlestickChart
 } from 'lucide-react';
+import { useDesktopTerminalCapability } from '../utils/deviceCapability';
 import { SignalGeneratorForm } from './SignalGeneratorForm';
 import { AgentAnalysisLoader } from './AgentAnalysisLoader';
 import { Loader } from './Loader';
@@ -45,6 +47,7 @@ import { analyzeRCA } from '../utils/rcaEngine';
 import { QuantEnginePipeline, MarketSeries } from '../utils/advancedExecutionEngines';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, query, where, orderBy, limit, onSnapshot, updateDoc, doc, deleteDoc } from 'firebase/firestore';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 interface HomePageProps {
     onLogout: () => void;
@@ -59,6 +62,7 @@ interface HomePageProps {
     onNavigateToSetups?: () => void;
     onNavigateToBlueprint: () => void;
     onNavigateToEvent?: () => void;
+    onNavigateToChart?: () => void;
     onOpenSettings?: () => void;
     onAssetSelect?: (asset: string) => void;
     userMetadata: UserMetadata | null;
@@ -115,11 +119,13 @@ export const HomePage: React.FC<HomePageProps> = ({
     onNavigateToSetups,
     onNavigateToBlueprint,
     onNavigateToEvent,
+    onNavigateToChart,
     onOpenSettings,
     onAssetSelect,
     userMetadata,
     systemSettings
 }) => {
+    const desktopCapability = useDesktopTerminalCapability();
     const [isLoading, setIsLoading] = useState<boolean>(false);
     const [error, setError] = useState<string | null>(null);
     const [criticalError, setCriticalError] = useState<Error | null>(null);
@@ -260,6 +266,11 @@ export const HomePage: React.FC<HomePageProps> = ({
     };
 
     const handleGenerateSignal = useCallback(async (requestData: Omit<AnalysisRequest, 'userSettings' | 'globalContext' | 'learnedStrategies'>, primaryImageFile: File) => {
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'general', userMetadata);
+        if (!quotaCheck.allowed) {
+            setError(quotaCheck.reason || 'Daily AI Limit Reached: GreyAlpha AI Analysis is capped at 1 request per day.');
+            return;
+        }
         setIsLoading(true);
         setError(null);
 
@@ -432,6 +443,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     grade: 'NO TRADE'
                 };
             } else {
+                await recordAiUsage(userMetadata?.uid, 'general', userMetadata);
                 const resultsContext = await Promise.all([
                     generateTradingSignal(fullRequest),
                     new Promise(resolve => setTimeout(resolve, 12000)) // Minimum 12s thorough analysis
@@ -535,6 +547,20 @@ export const HomePage: React.FC<HomePageProps> = ({
         },
     ];
 
+    const desktopNavItems = desktopCapability.isDesktopOrLaptop && onNavigateToChart
+        ? [
+            {
+                onClick: onNavigateToChart,
+                label: 'GreyAlpha Chart',
+                ariaLabel: 'Open GreyAlpha Chart Terminal',
+                highlight: true,
+                isLocked: (systemSettings?.chartLocked || (userMetadata?.access?.premiumUse !== 'granted' && userMetadata?.access?.advancedStreaming !== 'granted')) && !isAdmin,
+                icon: <CandlestickChart size={20} />
+            },
+            ...navItems
+        ]
+        : navItems;
+
     return (
         <div className="min-h-screen bg-slate-50/15 dark:bg-[#070b14]/50 text-slate-800 dark:text-slate-200 font-sans flex flex-col transition-colors duration-500 pb-28 md:pb-16 overflow-y-auto overflow-x-hidden backdrop-blur-xl">
             
@@ -609,7 +635,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                 {/* Mobile Quick Action Strip (Compact Thumb-Friendly Navigation) */}
                 <div className="md:hidden mb-3 -mx-1 px-1 relative z-10">
                     <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                        {navItems.map((item) => (
+                        {desktopNavItems.map((item) => (
                             <button
                                 key={item.label}
                                 onClick={item.onClick}
@@ -633,8 +659,8 @@ export const HomePage: React.FC<HomePageProps> = ({
                 </div>
 
                 {/* Desktop Full Navigation Grid */}
-                <nav className="hidden md:grid md:grid-cols-5 lg:grid-cols-10 gap-2 sm:gap-2.5 mb-6 relative z-10">
-                    {navItems.map((item, idx) => (
+                <nav className="hidden md:grid md:grid-cols-4 lg:grid-cols-6 gap-2 sm:gap-2.5 mb-6 relative z-10">
+                    {desktopNavItems.map((item, idx) => (
                         <NavButton
                             key={item.label}
                             onClick={item.onClick}

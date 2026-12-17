@@ -1,0 +1,299 @@
+import { BIQUOTE_INSTRUMENT_MAP, isDerivSyntheticInstrument } from './biquoteInstrumentMap';
+import {
+  CHART_SYMBOL_CATEGORIES,
+  type ChartInstrumentSpec,
+  type ChartSymbolCategory,
+} from '../types/charting';
+
+const MAJOR_FOREX_SET = new Set([
+  'EURUSD',
+  'GBPUSD',
+  'USDJPY',
+  'USDCHF',
+  'USDCAD',
+  'AUDUSD',
+  'NZDUSD',
+]);
+
+const DESCRIPTIONS_FALLBACK: Record<string, string> = {
+  EURUSD: 'Euro / US Dollar',
+  GBPUSD: 'British Pound / US Dollar',
+  USDJPY: 'US Dollar / Japanese Yen',
+  USDCHF: 'US Dollar / Swiss Franc',
+  USDCAD: 'US Dollar / Canadian Dollar',
+  AUDUSD: 'Australian Dollar / US Dollar',
+  NZDUSD: 'New Zealand Dollar / US Dollar',
+  EURGBP: 'Euro / British Pound',
+  EURJPY: 'Euro / Japanese Yen',
+  EURCHF: 'Euro / Swiss Franc',
+  EURAUD: 'Euro / Australian Dollar',
+  EURNZD: 'Euro / New Zealand Dollar',
+  EURCAD: 'Euro / Canadian Dollar',
+  GBPJPY: 'British Pound / Japanese Yen',
+  GBPCHF: 'British Pound / Swiss Franc',
+  GBPAUD: 'British Pound / Australian Dollar',
+  GBPCAD: 'British Pound / Canadian Dollar',
+  GBPNZD: 'British Pound / New Zealand Dollar',
+  AUDJPY: 'Australian Dollar / Japanese Yen',
+  AUDCAD: 'Australian Dollar / Canadian Dollar',
+  AUDCHF: 'Australian Dollar / Swiss Franc',
+  AUDNZD: 'Australian Dollar / New Zealand Dollar',
+  NZDJPY: 'New Zealand Dollar / Japanese Yen',
+  NZDCAD: 'New Zealand Dollar / Canadian Dollar',
+  NZDCHF: 'New Zealand Dollar / Swiss Franc',
+  CADJPY: 'Canadian Dollar / Japanese Yen',
+  CADCHF: 'Canadian Dollar / Swiss Franc',
+  CHFJPY: 'Swiss Franc / Japanese Yen',
+  XAUUSD: 'Gold Spot / US Dollar',
+  XAGUSD: 'Silver Spot / US Dollar',
+  USOIL: 'WTI Crude Oil CFD',
+  UKOIL: 'Brent Crude Oil CFD',
+  BTCUSD: 'Bitcoin / US Dollar',
+  ETHUSD: 'Ethereum / US Dollar',
+  LTCUSD: 'Litecoin / US Dollar',
+  SOLUSD: 'Solana / US Dollar',
+  XRPUSD: 'Ripple / US Dollar',
+  BNBUSD: 'Binance Coin / US Dollar',
+  US30: 'Dow Jones Industrial Average 30 CFD',
+  US500: 'S&P 500 Index CFD',
+  SPX500: 'S&P 500 Index CFD',
+  NAS100: 'Nasdaq 100 Tech Index CFD',
+  USTEC: 'Nasdaq 100 Tech Index CFD',
+  UK100: 'FTSE 100 UK Index CFD',
+  GER40: 'DAX 40 Germany Index CFD',
+  DE40: 'DAX 40 Germany Index CFD',
+  JP225: 'Nikkei 225 Japan Index CFD',
+  AUS200: 'ASX 200 Australia Index CFD',
+  FR40: 'CAC 40 France Index CFD',
+  HK50: 'Hang Seng 50 Index CFD',
+};
+
+export interface CTraderClientAuthContext {
+  token: string;
+  accountId: string;
+  environment: string;
+  clientId?: string;
+  clientSecret?: string;
+}
+
+export function readStoredCTraderAuth(): CTraderClientAuthContext {
+  if (typeof window === 'undefined') {
+    return { token: '', accountId: '', environment: 'demo' };
+  }
+  let token = '';
+  let accountId = '';
+  let environment = 'demo';
+  let clientId = '';
+  let clientSecret = '';
+
+  try {
+    token = localStorage.getItem('ctrader_access_token') || '';
+    accountId = localStorage.getItem('ctrader_account_id') || '';
+    environment = localStorage.getItem('ctrader_environment') || 'demo';
+    const rawSettings = localStorage.getItem('greyquant_user_settings');
+    if (rawSettings) {
+      const parsed = JSON.parse(rawSettings);
+      if (parsed?.ctraderClientId) clientId = String(parsed.ctraderClientId);
+      if (parsed?.ctraderClientSecret) clientSecret = String(parsed.ctraderClientSecret);
+    }
+  } catch {}
+
+  return { token, accountId, environment, clientId, clientSecret };
+}
+
+export function isSyntheticChartSymbolBlocked(symbol: string): boolean {
+  if (!symbol) return true;
+  if (isDerivSyntheticInstrument(symbol)) return true;
+  const s = symbol.trim().toUpperCase();
+  return (
+    /^(BOOM|CRASH|VOLATILITY|JUMP|STEP\s*INDEX|STEPINDEX|RANGE\s*BREAK)/i.test(s) ||
+    /^1HZ\d+V$/i.test(s) ||
+    /^R_\d+$/i.test(s) ||
+    /^JD(M)?\d+$/i.test(s) ||
+    /^RB_\d+$/i.test(s) ||
+    /^(RDBEAR|RDBULL|WLDAUD|WLDEUR|WLDGBP|WLDUSD|WLDXAU)$/i.test(s) ||
+    /^V(10|25|50|75|100|150|200|250|300)(_1S|\(1S\))?$/i.test(s) ||
+    /^STP(RNG|IND)?$/i.test(s)
+  );
+}
+
+export function normalizeChartSymbolInput(symbol: string): string {
+  const clean = (symbol || '').trim();
+  if (!clean || isSyntheticChartSymbolBlocked(clean)) {
+    return 'XAUUSD';
+  }
+  // Normalize slash format e.g. XAU/USD -> XAUUSD for clean broker alignment
+  if (/^[A-Z0-9]{3,5}\/[A-Z0-9]{3,5}$/i.test(clean)) {
+    return clean.replace('/', '').toUpperCase();
+  }
+  return clean;
+}
+
+export interface CTraderCatalogueResponse {
+  connected: boolean;
+  accountId: number | null;
+  environment: 'live' | 'demo' | null;
+  accountBalance: number | null;
+  accountCurrency: string;
+  symbols: ChartInstrumentSpec[];
+  error?: string;
+}
+
+export async function fetchCTraderCatalogue(): Promise<CTraderCatalogueResponse> {
+  const auth = readStoredCTraderAuth();
+  const url = new URL('/api/ctrader/symbols', window.location.origin);
+  if (auth.accountId) url.searchParams.set('accountId', auth.accountId);
+  if (auth.environment) url.searchParams.set('environment', auth.environment);
+  if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
+  if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
+
+  const headers: Record<string, string> = {};
+  if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+
+  try {
+    const res = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(18000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.connected) {
+      return {
+        connected: false,
+        accountId: null,
+        environment: null,
+        accountBalance: null,
+        accountCurrency: 'USD',
+        symbols: [],
+        error: data?.error || `cTrader account not connected (HTTP ${res.status})`,
+      };
+    }
+
+    const rawList: any[] = Array.isArray(data.symbols) ? data.symbols : [];
+    const symbols: ChartInstrumentSpec[] = rawList
+      .filter((s) => s && s.symbolName && !isSyntheticChartSymbolBlocked(s.symbolName))
+      .map((s) => {
+        const name = String(s.symbolName);
+        const displayName =
+          s.baseAsset && s.quoteAsset && name.length === 6 && String(s.category).startsWith('Forex')
+            ? `${s.baseAsset}/${s.quoteAsset}`
+            : name;
+        return {
+          symbol: name,
+          displayName,
+          description: String(s.description || DESCRIPTIONS_FALLBACK[name.toUpperCase()] || name),
+          category: s.category as ChartSymbolCategory,
+          symbolId: Number(s.symbolId),
+          digits: Number(s.digits ?? 5),
+          pipPosition: Number(s.pipPosition ?? 4),
+          lotSize: Number(s.lotSize ?? 100000),
+          minVolume: Number(s.minVolume ?? 1000),
+          stepVolume: Number(s.stepVolume ?? 1000),
+          baseAsset: String(s.baseAsset || name.slice(0, 3)),
+          quoteAsset: String(s.quoteAsset || 'USD'),
+          available: s.enabled !== false,
+        };
+      });
+
+    return {
+      connected: true,
+      accountId: data.accountId ? Number(data.accountId) : null,
+      environment: data.environment || 'demo',
+      accountBalance: typeof data.accountBalance === 'number' ? data.accountBalance : null,
+      accountCurrency: String(data.accountCurrency || 'USD'),
+      symbols,
+    };
+  } catch (err: any) {
+    return {
+      connected: false,
+      accountId: null,
+      environment: null,
+      accountBalance: null,
+      accountCurrency: 'USD',
+      symbols: [],
+      error: err?.message || 'Unable to reach cTrader broker catalogue.',
+    };
+  }
+}
+
+export function getBiQuoteChartCatalogue(): ChartInstrumentSpec[] {
+  const out: ChartInstrumentSpec[] = [];
+  for (const entry of Object.values(BIQUOTE_INSTRUMENT_MAP)) {
+    if (!entry.supportsBiQuote || entry.category === 'SYNTHETIC' || !entry.biquoteSymbol) continue;
+    const sym = entry.biquoteSymbol.toUpperCase();
+    let category: ChartSymbolCategory;
+    let digits = 5;
+    let pipPosition = 4;
+    let lotSize = 100000;
+    let baseAsset = sym.slice(0, 3);
+    let quoteAsset = 'USD';
+
+    if (entry.category === 'FOREX') {
+      category = MAJOR_FOREX_SET.has(sym) ? 'Forex - Major' : 'Forex - Minor & Cross';
+      quoteAsset = sym.slice(3, 6);
+      if (sym.includes('JPY')) {
+        digits = 3;
+        pipPosition = 2;
+      }
+    } else if (entry.category === 'METALS') {
+      category = 'Metals';
+      digits = sym === 'XAUUSD' ? 2 : 3;
+      pipPosition = sym === 'XAUUSD' ? 1 : 2;
+      lotSize = sym === 'XAUUSD' ? 100 : 5000;
+    } else if (entry.category === 'COMMODITIES') {
+      category = 'Commodities';
+      digits = 2;
+      pipPosition = 1;
+      lotSize = 1000;
+      baseAsset = sym;
+    } else if (entry.category === 'CRYPTO') {
+      category = 'Cryptocurrency';
+      digits = sym === 'BTCUSD' || sym === 'ETHUSD' ? 2 : 4;
+      pipPosition = sym === 'BTCUSD' || sym === 'ETHUSD' ? 1 : 3;
+      lotSize = 1;
+    } else {
+      category = 'Indices';
+      digits = 2;
+      pipPosition = 1;
+      lotSize = 1;
+      baseAsset = sym;
+    }
+
+    out.push({
+      symbol: sym,
+      displayName: entry.displaySymbol,
+      description: entry.note || DESCRIPTIONS_FALLBACK[sym] || entry.displaySymbol,
+      category,
+      digits,
+      pipPosition,
+      lotSize,
+      minVolume: 1000,
+      stepVolume: 1000,
+      baseAsset,
+      quoteAsset,
+      available: true,
+    });
+  }
+  return out;
+}
+
+export function groupChartInstrumentsByCategory(
+  instruments: ChartInstrumentSpec[],
+  query: string
+): Array<{ category: ChartSymbolCategory; items: ChartInstrumentSpec[] }> {
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? instruments.filter(
+        (item) =>
+          item.symbol.toLowerCase().includes(q) ||
+          item.displayName.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q)
+      )
+    : instruments;
+
+  const grouped: Array<{ category: ChartSymbolCategory; items: ChartInstrumentSpec[] }> = [];
+  for (const cat of CHART_SYMBOL_CATEGORIES) {
+    const items = filtered.filter((i) => i.category === cat);
+    if (items.length > 0) {
+      grouped.push({ category: cat, items });
+    }
+  }
+  return grouped;
+}

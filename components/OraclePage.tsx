@@ -7,6 +7,8 @@ import { HighlightedTradeText } from './StructuralSetupsPage';
 import { generateStructuralFallbackSetup, generateStructuralMarketSetup, buildSetupSummaryMarkdown, getPipMetrics } from '../services/structuralSetupService';
 import { derivStream } from '../services/derivStreamService';
 import { ACCURATE_MARKET_FALLBACKS, findAssetPrice } from '../services/marketDataConstants';
+import { useAuthContext } from './contexts/AuthContext';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 interface OraclePageProps {
   onBack: () => void;
@@ -16,6 +18,7 @@ interface OraclePageProps {
 }
 
 export const OraclePage: React.FC<OraclePageProps> = ({ onBack, isHidden = false, onOpen, onNavigateTo }) => {
+  const { userMetadata } = useAuthContext();
   const [isActive, setIsActive] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
   const [initStage, setInitStage] = useState<string>('');
@@ -248,6 +251,11 @@ export const OraclePage: React.FC<OraclePageProps> = ({ onBack, isHidden = false
   }, []);
 
   const startOracle = async (includeCamera: boolean) => {
+    const quotaCheck = checkCanUseAi(userMetadata?.uid, 'chat', userMetadata);
+    if (!quotaCheck.allowed) {
+      setError(quotaCheck.reason || 'Daily AI Limit Reached: Oracle Live is capped at 1 request per day.');
+      return;
+    }
     stopOracle();
     setIsInitializing(true);
     setInitStage('Acquiring Neural Security Handshake...');
@@ -347,6 +355,7 @@ export const OraclePage: React.FC<OraclePageProps> = ({ onBack, isHidden = false
             setIsActive(true);
             setIsInitializing(false);
             setInitStage('');
+            void recordAiUsage(userMetadata?.uid, 'chat', userMetadata);
 
             // Send initial real-time market telemetry benchmark safely
             fetchMultipleLevel1Ticks([

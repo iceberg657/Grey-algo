@@ -28,7 +28,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
     const [saved, setSaved] = useState(false);
     const [tokenTestStatus, setTokenTestStatus] = useState<Record<string, { loading: boolean; status?: 'active' | 'error'; message?: string }>>({});
     const { user, userMetadata } = useAuthContext();
-    const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.advancedStreaming === 'granted') : false;
+    const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.premiumUse === 'granted' || userMetadata.access?.advancedStreaming === 'granted') : false;
 
     const handleVerifyDerivToken = (tokenValue: string | undefined, key: string) => {
         const token = tokenValue?.trim();
@@ -579,7 +579,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                                                     Access Restricted
                                                 </p>
                                                 <p className="text-[10px] text-slate-600 dark:text-slate-400 mt-1 text-center px-4 max-w-xs">
-                                                    Advanced Streaming is restricted to Admin accounts.
+                                                    Premium Use (cTrader Streaming & Charting) is restricted to granted accounts.
                                                 </p>
                                             </div>
                                             <div className="opacity-40 pointer-events-none select-none blur-[1px]">

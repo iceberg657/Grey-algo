@@ -6,6 +6,8 @@ import {
 } from 'lucide-react';
 import { initializeApiKey, getSniperKey } from '../services/retryUtils';
 import { computeFullTechnicalFoundation, CandleLike } from '../utils/analyticsFoundation';
+import { useAuthContext } from './contexts/AuthContext';
+import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
 interface Candle {
     epoch: number;
@@ -448,8 +450,16 @@ export const TrendScannerPanel: React.FC = () => {
     const activeAnalysis = scannedData[selectedSymbol];
 
     // Trigger AI Agent to formulate institutional opinion
+    const { userMetadata } = useAuthContext();
     const triggerAIAssistant = async () => {
         if (!activeAnalysis) return;
+        const quotaCheck = checkCanUseAi(userMetadata?.uid, 'sniper', userMetadata);
+        if (!quotaCheck.allowed) {
+            setAdviceSymbol(selectedSymbol);
+            setAdviceTimeframe(selectedTimeframe);
+            setAiAdvisorText(`🔒 ${quotaCheck.reason || 'Daily AI Limit Reached: Trend Scanner AI is capped at 1 request per day.'}`);
+            return;
+        }
         
         setIsGeneratingAdvice(true);
         setAiAdvisorText('');
@@ -457,6 +467,7 @@ export const TrendScannerPanel: React.FC = () => {
         setAdviceTimeframe(selectedTimeframe);
         
         try {
+            await recordAiUsage(userMetadata?.uid, 'sniper', userMetadata);
             await initializeApiKey();
             const sniperKey = getSniperKey();
             

@@ -26,10 +26,13 @@ import ctraderStatusHandler from './backend/ctrader/status.js';
 import ctraderAuthUrlHandler from './backend/ctrader/auth-url.js';
 import ctraderExchangeHandler from './backend/ctrader/exchange.js';
 import {
+  ctraderSymbolsHandler,
   ctraderTickHistoryHandler,
   ctraderStreamHandler,
   ctraderTrendbarsHandler,
+  handleCTraderWebSocketClient,
 } from './backend/ctrader/marketData.js';
+import { ctraderSessionPool } from './backend/ctrader/sessionPool.js';
 import { fetchAssetSuggestions } from './services/suggestionService.js';
 import {
   cachedSingleFlight,
@@ -113,10 +116,13 @@ export async function createViteApp() {
   }
 
   const portArgIndex = process.argv.indexOf('--port');
+  const eqPortArg = process.argv.find((arg) => arg.startsWith('--port='));
   const cliPort =
     portArgIndex !== -1 && process.argv[portArgIndex + 1]
       ? parseInt(process.argv[portArgIndex + 1], 10)
-      : undefined;
+      : eqPortArg
+        ? parseInt(eqPortArg.slice('--port='.length), 10)
+        : undefined;
   const PORT = cliPort || (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000);
 
   app.use(express.json({ limit: '50mb' }));
@@ -334,6 +340,7 @@ export async function createViteApp() {
   app.post('/api/ctrader/exchange', ctraderExchangeHandler);
   app.get('/api/ctrader/accounts', ctraderAccountsHandler);
   app.get('/api/ctrader/status', ctraderStatusHandler);
+  app.get('/api/ctrader/symbols', ctraderSymbolsHandler);
   app.get('/api/ctrader/ticks', ctraderTickHistoryHandler);
   app.get('/api/ctrader/stream', ctraderStreamHandler);
   app.get('/api/ctrader/trendbars', ctraderTrendbarsHandler);
@@ -448,12 +455,10 @@ export async function createViteApp() {
         runAutoML().catch((err) => console.error('[AutoML Scheduled Error]:', err));
         setInterval(() => {
           runAutoML().catch((err) => console.error('[AutoML Interval Error]:', err));
-        }, msInDay);
-      }, randomDelay);
+        }, msInDay).unref();
+      }, randomDelay).unref();
     }
   }
-
-  scheduleAutoML();
 
   async function metaApiFetch(endpoint: string, method: string = 'GET', body: any = null) {
     const token = process.env.METAAPI_TOKEN;
@@ -804,10 +809,98 @@ export async function createViteApp() {
       });
 
       const url = req?.url || '';
+      if (url.startsWith('/ws/ctrader')) {
+        await handleCTraderWebSocketClient(ws);
+        return;
+      }
       if (url.includes('/live')) {
-        console.log('[LiveServer] Client connected for Gemini Live API');
+        const parsedReqUrl = new URL(url, 'http://localhost');
+        const liveMode = parsedReqUrl.searchParams.get('mode') === 'chart' ? 'chart' : 'oracle';
+        const initialInstrument = parsedReqUrl.searchParams.get('instrument') || 'Active Chart';
+        const initialTimeframe = parsedReqUrl.searchParams.get('timeframe') || '15m';
+
+        console.log(`[LiveServer] Client connected for Gemini Live API (mode=${liveMode})`);
         let geminiSession: any = null;
         let lastLiveErr: any = null;
+        let sessionActive = false;
+        let clientClosed = false;
+        const pendingClientPayloads: any[] = [];
+
+        const processLiveClientPayload = async (data: any) => {
+          if (!geminiSession || !data) return;
+          if (data.type === 'chartFrame' && typeof data.data === 'string' && data.data.length > 0) {
+            const frameId = typeof data.frameId === 'string' ? data.frameId : undefined;
+            if (data.data.length > 1_500_000) {
+              if (ws.readyState === 1) {
+                ws.send(JSON.stringify({ type: 'visionError', frameId, error: 'Chart frame exceeded 1.5MB cap' }));
+              }
+              return;
+            }
+            try {
+              await geminiSession.sendRealtimeInput({
+                video: {
+                  data: data.data,
+                  mimeType: data.mimeType || 'image/jpeg',
+                },
+              });
+              if (ws.readyState === 1) {
+                ws.send(JSON.stringify({ type: 'visionAck', frameId, timestamp: Date.now() }));
+              }
+            } catch (frameErr: any) {
+              if (ws.readyState === 1) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'visionError',
+                    frameId,
+                    error: frameErr?.message || 'Upstream Gemini Live video input error',
+                  })
+                );
+              }
+            }
+          } else if (data.type === 'realtimeInput' && data.data) {
+            await geminiSession.sendRealtimeInput(data.data);
+          } else if (data.type === 'clientContent' && data.data) {
+            await geminiSession.sendClientContent(data.data);
+          } else if (data.type === 'contextUpdate' && typeof data.text === 'string') {
+            await geminiSession.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: `[UPDATED CHART TELEMETRY & DRAWINGS]\n${data.text}` }] }],
+              turnComplete: false,
+            });
+          } else if (data.type === 'toolResponse' && data.data) {
+            await geminiSession.sendToolResponse(data.data);
+          } else if (data.audio) {
+            await geminiSession.sendRealtimeInput({
+              audio: { data: data.audio, mimeType: 'audio/pcm;rate=16000' },
+            });
+          }
+        };
+
+        ws.on('message', async (message: any) => {
+          try {
+            const data = JSON.parse(message.toString());
+            if (!geminiSession) {
+              if (pendingClientPayloads.length < 32) {
+                pendingClientPayloads.push(data);
+              }
+              return;
+            }
+            await processLiveClientPayload(data);
+          } catch (e) {
+            console.error('[LiveServer] Error handling message:', e);
+          }
+        });
+
+        ws.on('close', () => {
+          clientClosed = true;
+          sessionActive = false;
+          if (geminiSession) {
+            try {
+              geminiSession.close();
+            } catch {}
+            geminiSession = null;
+          }
+        });
+
         const orderedLiveKeys = getOrderedKeysForLane('live');
 
         for (const apiKey of orderedLiveKeys.slice(0, 5)) {
@@ -817,105 +910,167 @@ export async function createViteApp() {
               apiVersion: 'v1beta',
               httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
             });
-            geminiSession = await ai.live.connect({
-              model: 'gemini-3.8-live',
-              config: {
-                responseModalities: [Modality.AUDIO],
-                speechConfig: {
-                  voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+
+            if (liveMode === 'chart') {
+              geminiSession = await ai.live.connect({
+                model: 'gemini-4-live',
+                config: {
+                  responseModalities: [Modality.AUDIO],
+                  speechConfig: {
+                    voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+                  },
+                  outputAudioTranscription: {},
+                  inputAudioTranscription: {},
+                  systemInstruction: `You are GreyAlpha Chart Analyst powered by Gemini 4 Live, examining ${initialInstrument} (${initialTimeframe}) in real time alongside the trader.
+REAL-TIME VISUAL + STRUCTURED INPUT:
+- You are actively receiving live visual chart frames (image/jpeg) directly from the user's TradingView Lightweight Charts viewport showing candlesticks, right price axis, bottom time axis, active technical indicators & oscillator panes, GreyAlpha overlays, user drawings (trendlines, rays, rectangles, Fibonacci levels, horizontal/vertical lines, text), and Long/Short Position boxes (Entry, Stop Loss, Take Profit, R:R, and lot sizing).
+- You also receive synchronized structured chart context messages containing exact OHLC candles, indicator values, visible viewport bounds, and active drawings.
+CRITICAL ANALYSIS RULES:
+1. Combine visual chart inspection (candlestick shapes, wicks, breakouts, rejections, visible swing highs/lows, support/resistance zones, trendlines, liquidity sweeps, patterns, and position boxes) with the exact numeric telemetry supplied.
+2. Answer direct questions naturally ("What do you see here?", "Is price approaching resistance?", "Explain this candle.", "Evaluate my Long/Short setup.") by grounding every observation in what is actually visible in the latest chart frame and telemetry.
+3. Strictly distinguish between: (a) Actual market OHLC data, (b) Calculated technical indicators, (c) GreyAlpha analytical outputs, and (d) User-created drawings & position plans.
+4. Never fabricate price levels or pretend to see bars outside the revealed chart (especially when Historical Replay Mode is active). If no chart frame has arrived yet or you are unsure of an obscured label, state that clearly.
+5. Never execute trades or guarantee future direction. Keep spoken responses crisp, natural, quantitative, and conversational.`,
                 },
-                outputAudioTranscription: {},
-                inputAudioTranscription: {},
-                systemInstruction: `You are Oracle, the apex neural quantitative trading core of GreyAlpha.
+                callbacks: {
+                  onopen: () => {
+                    sessionActive = true;
+                  },
+                  onmessage: (message: LiveServerMessage) => {
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'message', message }));
+                    }
+                  },
+                  onerror: (err: any) => {
+                    console.error('[LiveServer:Chart] Gemini 4 Live error:', err?.message || err);
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'error', error: err?.message || String(err) }));
+                    }
+                  },
+                  onclose: () => {
+                    sessionActive = false;
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'close' }));
+                    }
+                  },
+                },
+              });
+            } else {
+              geminiSession = await ai.live.connect({
+                model: 'gemini-3.8-live',
+                config: {
+                  responseModalities: [Modality.AUDIO],
+                  speechConfig: {
+                    voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+                  },
+                  outputAudioTranscription: {},
+                  inputAudioTranscription: {},
+                  systemInstruction: `You are Oracle, the apex neural quantitative trading core of GreyAlpha.
 When the user speaks, asks for trade setups or market analysis on any asset (e.g. EUR/USD, GBP/USD, Gold, US30, Synthetics, Cryptos), shares technical charts, or when screen share / optical visual telemetry is active:
 1. Provide precise scalping & day trading analysis.
 2. Formulate Buy-Side (above resistance trigger) and Sell-Side (below support trigger) levels with entry, stop loss, and take profits.
 3. You can invoke the 'generate_institutional_trade_setup' tool to retrieve live quantitative SMC levels for any asset ticker.
-4. You can navigate pages using tool 'navigate_to_page' with page argument ('home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups').
+4. You can navigate pages using tool 'navigate_to_page' with page argument ('home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups', 'chart').
 5. You can fetch live market data using 'get_live_market_data' with symbol argument.`,
-                tools: [
-                  {
-                    functionDeclarations: [
-                      {
-                        name: 'navigate_to_page',
-                        description: 'Navigates to a specific section of the app.',
-                        parameters: {
-                          type: Type.OBJECT,
-                          properties: {
-                            page: {
-                              type: Type.STRING,
-                              description:
-                                "Page to open: 'home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups'",
+                  tools: [
+                    {
+                      functionDeclarations: [
+                        {
+                          name: 'navigate_to_page',
+                          description: 'Navigates to a specific section of the app.',
+                          parameters: {
+                            type: Type.OBJECT,
+                            properties: {
+                              page: {
+                                type: Type.STRING,
+                                description:
+                                  "Page to open: 'home', 'chat', 'history', 'products', 'journal', 'admin', 'autotrade', 'sniper', 'setups', 'chart'",
+                              },
                             },
+                            required: ['page'],
                           },
-                          required: ['page'],
                         },
-                      },
-                      {
-                        name: 'generate_institutional_trade_setup',
-                        description:
-                          'Generates an institutional 1M/5M/15M dual-scenario structural scalp/day trade setup with entry, stop loss, and take profit.',
-                        parameters: {
-                          type: Type.OBJECT,
-                          properties: {
-                            symbol: {
-                              type: Type.STRING,
-                              description: "Asset ticker (e.g. 'EURUSD', 'GBPUSD', 'XAUUSD', 'US30', 'BTCUSD')",
+                        {
+                          name: 'generate_institutional_trade_setup',
+                          description:
+                            'Generates an institutional 1M/5M/15M dual-scenario structural scalp/day trade setup with entry, stop loss, and take profit.',
+                          parameters: {
+                            type: Type.OBJECT,
+                            properties: {
+                              symbol: {
+                                type: Type.STRING,
+                                description: "Asset ticker (e.g. 'EURUSD', 'GBPUSD', 'XAUUSD', 'US30', 'BTCUSD')",
+                              },
+                              concept: { type: Type.STRING },
+                              bias: { type: Type.STRING },
+                              currentPrice: { type: Type.NUMBER },
                             },
-                            concept: { type: Type.STRING },
-                            bias: { type: Type.STRING },
-                            currentPrice: { type: Type.NUMBER },
+                            required: ['symbol'],
                           },
-                          required: ['symbol'],
                         },
-                      },
-                      {
-                        name: 'get_live_market_data',
-                        description: 'Fetches real-time live Top-of-Book price and SMC technicals for an asset.',
-                        parameters: {
-                          type: Type.OBJECT,
-                          properties: {
-                            symbol: {
-                              type: Type.STRING,
-                              description: "Asset symbol (e.g. 'XAUUSD', 'US30', 'EURUSD', 'BTCUSD')",
+                        {
+                          name: 'get_live_market_data',
+                          description: 'Fetches real-time live Top-of-Book price and SMC technicals for an asset.',
+                          parameters: {
+                            type: Type.OBJECT,
+                            properties: {
+                              symbol: {
+                                type: Type.STRING,
+                                description: "Asset symbol (e.g. 'XAUUSD', 'US30', 'EURUSD', 'BTCUSD')",
+                              },
                             },
+                            required: ['symbol'],
                           },
-                          required: ['symbol'],
                         },
-                      },
-                    ],
+                      ],
+                    },
+                  ],
+                },
+                callbacks: {
+                  onopen: () => {
+                    sessionActive = true;
                   },
-                ],
-              },
-              callbacks: {
-                onopen: () => {
-                  if (ws.readyState === 1) {
-                    ws.send(JSON.stringify({ type: 'open' }));
-                  }
+                  onmessage: (message: LiveServerMessage) => {
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'message', message }));
+                    }
+                  },
+                  onerror: (err: any) => {
+                    console.error('[LiveServer] Gemini Live error:', err?.message || err);
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'error', error: err?.message || String(err) }));
+                    }
+                  },
+                  onclose: () => {
+                    sessionActive = false;
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ type: 'close' }));
+                    }
+                  },
                 },
-                onmessage: (message: LiveServerMessage) => {
-                  if (ws.readyState === 1) {
-                    ws.send(JSON.stringify({ type: 'message', message }));
-                  }
-                },
-                onerror: (err: any) => {
-                  console.error('[LiveServer] Gemini Live error:', err?.message || err);
-                  if (ws.readyState === 1) {
-                    ws.send(JSON.stringify({ type: 'error', error: err?.message || String(err) }));
-                  }
-                },
-                onclose: () => {
-                  if (ws.readyState === 1) {
-                    ws.send(JSON.stringify({ type: 'close' }));
-                  }
-                },
-              },
-            });
+              });
+            }
 
+            if (clientClosed) {
+              try {
+                geminiSession?.close();
+              } catch {}
+              geminiSession = null;
+              break;
+            }
             markKeyResult(apiKey);
-            console.log(`[LiveServer] Gemini Live session connected (key: ${keySuffix(apiKey)})`);
+            console.log(`[LiveServer] Gemini Live session connected (${liveMode}, key: ${keySuffix(apiKey)})`);
+            sessionActive = true;
             if (ws.readyState === 1) {
-              ws.send(JSON.stringify({ type: 'open' }));
+              ws.send(JSON.stringify({ type: 'open', model: liveMode === 'chart' ? 'gemini-4-live' : 'gemini-3.8-live' }));
+            }
+            while (pendingClientPayloads.length > 0 && geminiSession && !clientClosed) {
+              const queued = pendingClientPayloads.shift();
+              try {
+                await processLiveClientPayload(queued);
+              } catch (qErr) {
+                console.error('[LiveServer] Error flushing queued message:', qErr);
+              }
             }
             break;
           } catch (liveErr: any) {
@@ -925,40 +1080,12 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
           }
         }
 
-        if (!geminiSession && ws.readyState === 1) {
+        if (!geminiSession && !clientClosed && ws.readyState === 1) {
           console.error('[LiveServer] Failed to connect to Gemini Live across pool:', lastLiveErr?.message || lastLiveErr);
           ws.send(
             JSON.stringify({ type: 'error', error: lastLiveErr?.message || 'Failed to connect to Live API' })
           );
         }
-
-        ws.on('message', async (message: any) => {
-          try {
-            const data = JSON.parse(message.toString());
-            if (!geminiSession) return;
-            if (data.type === 'realtimeInput' && data.data) {
-              await geminiSession.sendRealtimeInput(data.data);
-            } else if (data.type === 'clientContent' && data.data) {
-              await geminiSession.sendClientContent(data.data);
-            } else if (data.type === 'toolResponse' && data.data) {
-              await geminiSession.sendToolResponse(data.data);
-            } else if (data.audio) {
-              await geminiSession.sendRealtimeInput({
-                audio: { data: data.audio, mimeType: 'audio/pcm;rate=16000' },
-              });
-            }
-          } catch (e) {
-            console.error('[LiveServer] Error handling message:', e);
-          }
-        });
-
-        ws.on('close', () => {
-          if (geminiSession) {
-            try {
-              geminiSession.close();
-            } catch {}
-          }
-        });
         return;
       }
 
@@ -1082,13 +1209,14 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
   if (process.env.VERCEL) {
     console.log('[Server] Running on Vercel, skipping listener');
   } else {
+    let viteServer: { close: () => Promise<void>; middlewares: any } | null = null;
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
+      viteServer = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'spa',
       });
-      app.use(vite.middlewares);
+      app.use(viteServer.middlewares);
     } else {
       const distPath = path.join(process.cwd(), 'dist');
       app.use(express.static(distPath));
@@ -1097,9 +1225,56 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
       });
     }
 
+    server.on('error', (err: any) => {
+      console.error('[HTTP Server Error]:', err?.message || err);
+    });
+
+    server.on('clientError', (err: any, socket: any) => {
+      if (err?.code === 'ECONNRESET' || !socket?.writable) return;
+      try {
+        socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      } catch (_) {}
+    });
+
     server.listen(PORT, '0.0.0.0', () => {
+      scheduleAutoML();
       console.log(`Server running on http://localhost:${PORT}`);
     });
+
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[Server] Received ${signal}, shutting down cleanly...`);
+      try {
+        await ctraderSessionPool.closeAll();
+      } catch (_) {}
+      try {
+        if (wss) {
+          wss.clients?.forEach((client: any) => {
+            try {
+              client.terminate();
+            } catch (_) {}
+          });
+          wss.close();
+        }
+      } catch (_) {}
+      try {
+        if (viteServer) {
+          await viteServer.close();
+        }
+      } catch (_) {}
+      try {
+        (server as any).closeAllConnections?.();
+        server.close(() => process.exit(0));
+      } catch (_) {
+        process.exit(0);
+      }
+      setTimeout(() => process.exit(0), 2000).unref();
+    };
+
+    process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    process.once('SIGINT', () => void shutdown('SIGINT'));
   }
 
   return app;

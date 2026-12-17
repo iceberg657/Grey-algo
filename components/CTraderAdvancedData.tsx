@@ -19,7 +19,7 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
     const [errorMsg, setErrorMsg] = useState('');
     const eventSourceRef = useRef<EventSource | null>(null);
 
-    const isGranted = userMetadata?.access?.advancedStreaming === 'granted' || userMetadata?.role === 'admin';
+    const isGranted = userMetadata?.access?.premiumUse === 'granted' || userMetadata?.access?.advancedStreaming === 'granted' || userMetadata?.role === 'admin';
 
     useEffect(() => {
         if (!isGranted || !symbol) return;
