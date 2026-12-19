@@ -704,6 +704,7 @@ const App: React.FC = () => {
                     onBack={handleNavigateToHome} 
                     userMetadata={userMetadata}
                     isLocked={systemSettings?.sniperLocked && userMetadata?.role !== 'admin'}
+                    isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
                 />
             );
             break;
@@ -712,6 +713,7 @@ const App: React.FC = () => {
                 <StructuralSetupsPage 
                     onBack={handleNavigateToHome} 
                     userMetadata={userMetadata} 
+                    isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
                 />
             );
             break;
@@ -728,7 +730,12 @@ const App: React.FC = () => {
             break;
         case 'chart':
             content = desktopCapability.isDesktopOrLaptop ? (
-                <ChartingTerminalPage onBack={handleNavigateToHome} userMetadata={userMetadata} />
+                <ChartingTerminalPage
+                    onBack={handleNavigateToHome}
+                    userMetadata={userMetadata}
+                    isLocked={Boolean(systemSettings?.chartLocked && userMetadata?.role !== 'admin')}
+                    isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
+                />
             ) : (
                 <ChartMobileBlockedScreen
                     capability={desktopCapability}
@@ -766,7 +773,10 @@ const App: React.FC = () => {
                         exit={{ opacity: 0, scale: 0.9 }}
                         className="fixed inset-0 z-[110]"
                     >
-                        <SettingsModal onClose={() => setShowSettings(false)} />
+                        <SettingsModal
+                            onClose={() => setShowSettings(false)}
+                            isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
+                        />
                     </motion.div>
                 )}
             </AnimatePresence>

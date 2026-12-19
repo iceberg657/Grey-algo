@@ -20,6 +20,7 @@ const MODELS_TO_TRY = [
   'gemini-3.6-flash',       // Model 5
   'gemini-3.8-flash',       // Model 6
   'gemini-4-hydrogen',      // Model 7
+  'gemini-helium',          // Model 8
 ];
 
 function getModelAliases(model: string): string[] {
@@ -127,7 +128,7 @@ export default async function handler(req: Request, res: Response) {
           }
 
           const lower = model.toLowerCase();
-          const isGemini4 = lower.includes('gemini-4');
+          const isGemini4 = lower.includes('gemini-4') || lower.includes('gemini-helium');
           const isGemini3 = lower.includes('gemini-3');
           const isGemini31Lite = lower.includes('3.1-flash-lite');
           const chatConfig: any = {

@@ -25,6 +25,7 @@ import ctraderAccountsHandler from './backend/ctrader/accounts.js';
 import ctraderStatusHandler from './backend/ctrader/status.js';
 import ctraderAuthUrlHandler from './backend/ctrader/auth-url.js';
 import ctraderExchangeHandler from './backend/ctrader/exchange.js';
+import ctraderRefreshHandler from './backend/ctrader/refresh.js';
 import {
   ctraderSymbolsHandler,
   ctraderTickHistoryHandler,
@@ -338,6 +339,7 @@ export async function createViteApp() {
   // cTrader API Routes
   app.get('/api/ctrader/auth-url', ctraderAuthUrlHandler);
   app.post('/api/ctrader/exchange', ctraderExchangeHandler);
+  app.post('/api/ctrader/refresh', ctraderRefreshHandler);
   app.get('/api/ctrader/accounts', ctraderAccountsHandler);
   app.get('/api/ctrader/status', ctraderStatusHandler);
   app.get('/api/ctrader/symbols', ctraderSymbolsHandler);

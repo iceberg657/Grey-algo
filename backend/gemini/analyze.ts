@@ -13,6 +13,7 @@ import { extractAndRepairJson, extractNonThoughtText } from '../../utils/jsonSan
 
 const STANDARD_FLASH_CASCADE = [
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
@@ -35,7 +36,7 @@ function getModelAliases(model: string): string[] {
 function getEffectiveConfigForModel(targetModel: string, rawConfig: any, hasImage: boolean): any {
   const effectiveConfig: any = rawConfig ? { ...rawConfig } : {};
   const lower = targetModel.toLowerCase();
-  const isGemini4 = lower.includes('gemini-4');
+  const isGemini4 = lower.includes('gemini-4') || lower.includes('gemini-helium');
   const isGemini3 = lower.includes('gemini-3');
   const isGemini31Lite = lower.includes('3.1-flash-lite');
   const isJsonRequest =
@@ -55,19 +56,17 @@ function getEffectiveConfigForModel(targetModel: string, rawConfig: any, hasImag
     const requestedLevel = effectiveConfig.thinkingConfig?.thinkingLevel;
     if (requestedLevel === 'MINIMAL') {
       effectiveConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    } else if (!requestedLevel && isJsonRequest) {
+    } else if (!requestedLevel) {
       effectiveConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
   } else if (isGemini3) {
     const requestedLevel = effectiveConfig.thinkingConfig?.thinkingLevel;
     if (requestedLevel === 'XHIGH') {
       effectiveConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-    } else if (!requestedLevel && isJsonRequest && !hasImage) {
+    } else if (!requestedLevel) {
       effectiveConfig.thinkingConfig = {
         thinkingLevel: isGemini31Lite ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
       };
-    } else if (!requestedLevel && isJsonRequest && isGemini31Lite) {
-      effectiveConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
     }
   }
 
@@ -144,12 +143,16 @@ export default async function handler(req: Request, res: Response) {
       ? requestedTimeoutMs
       : MODEL_TIMEOUT_MS;
 
+  const maxPatienceMs = singleModel
+    ? Math.max(perAttemptTimeoutMs, Math.min(45000, perAttemptTimeoutMs + 6000))
+    : DEFAULT_PATIENCE_MS;
+
   try {
     const plainResponse = await runQueuedGeminiWithPatience({
       lane: 'analyze',
       models: modelSequence,
       clientApiKey,
-      maxPatienceMs: DEFAULT_PATIENCE_MS,
+      maxPatienceMs,
       backoffMs: DEFAULT_PATIENCE_BACKOFF_MS,
       abortSignal: abortController.signal,
       respectModelCooldowns: !singleModel,
@@ -219,7 +222,7 @@ export default async function handler(req: Request, res: Response) {
           effectiveConfig.responseMimeType = 'application/json';
         }
 
-        const attemptTimeout = Math.max(4000, Math.min(perAttemptTimeoutMs, remainingPatienceMs + 2000));
+        const attemptTimeout = Math.max(8000, Math.min(perAttemptTimeoutMs, remainingPatienceMs));
         const sdkResponse = await withAbortableTimeout(
           (signal) =>
             ai.models.generateContent({

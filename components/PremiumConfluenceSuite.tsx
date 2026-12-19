@@ -6,6 +6,13 @@ import {
 } from 'lucide-react';
 import { useAuthContext } from './contexts/AuthContext';
 import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
+import {
+  clearStoredCTraderTokens,
+  isCTraderTokenNearExpiry,
+  persistRefreshedCTraderTokens,
+  readStoredCTraderAuth,
+  refreshCTraderAccessToken,
+} from '../services/chartInstrumentCatalog';
 
   interface PremiumConfluenceSuiteProps {
     isAdvancedStreamingGranted: boolean;
@@ -300,31 +307,43 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
     if (!isAdvancedStreamingGranted) return;
 
     let es: EventSource | null = null;
+    let stopped = false;
+    let attemptedRefresh = false;
     
     const connectStream = async () => {
+      if (stopped) return;
       try {
-        const token = localStorage.getItem('ctrader_access_token');
-        const accountId = localStorage.getItem('ctrader_account_id');
-        const environment = localStorage.getItem('ctrader_environment') || 'demo';
+        let auth = readStoredCTraderAuth();
+        if (auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+          await refreshCTraderAccessToken();
+          auth = readStoredCTraderAuth();
+        }
+
+        const token = auth.token;
+        const accountId = auth.accountId;
+        const environment = auth.environment || 'demo';
 
         const assetsToWatch = ASSETS_BY_CATEGORY[premiumAssetClass] || [];
         const symbols = assetsToWatch.map(getCTraderSymbol).join(',');
 
         const url = new URL('/api/ctrader/stream', window.location.origin);
-        if (token) {
-          url.searchParams.append('token', token);
-        }
-        if (accountId) {
-          url.searchParams.append('accountId', accountId);
-        }
+        if (token) url.searchParams.append('token', token);
+        if (auth.refreshToken) url.searchParams.append('refreshToken', auth.refreshToken);
+        if (accountId) url.searchParams.append('accountId', accountId);
+        if (auth.clientId) url.searchParams.append('clientId', auth.clientId);
+        if (auth.clientSecret) url.searchParams.append('clientSecret', auth.clientSecret);
         url.searchParams.append('environment', environment);
         url.searchParams.append('symbols', symbols);
 
+        if (stopped) return;
         es = new EventSource(url.toString());
 
         es.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
+            if (data?.refreshedTokens?.accessToken) {
+              persistRefreshedCTraderTokens(data.refreshedTokens);
+            }
             if (data.type === 'spot' && data.data) {
               const spot = data.data;
               const sym = spot.symbol; // The requested symbol from ctrader
@@ -344,8 +363,38 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
                   };
                 });
               }
+            } else if (data.type === 'error') {
+              const errStr = String(data.error || '');
+              const isAuthErr = Boolean(
+                data.needsAuth ||
+                data.tokenExpired ||
+                errStr.includes('CH_ACCESS_TOKEN_INVALID') ||
+                errStr.includes('Access token expired')
+              );
+              if (isAuthErr) {
+                es?.close();
+                if (!attemptedRefresh) {
+                  attemptedRefresh = true;
+                  refreshCTraderAccessToken(true).then((renewed) => {
+                    if (stopped) return;
+                    if (renewed) {
+                      connectStream();
+                    } else {
+                      stopped = true;
+                      clearStoredCTraderTokens();
+                    }
+                  });
+                  return;
+                }
+                stopped = true;
+                clearStoredCTraderTokens();
+              }
             }
           } catch (e) {}
+        };
+
+        es.onerror = () => {
+          es?.close();
         };
       } catch (e) {
         console.error("Stream connection error", e);
@@ -355,6 +404,7 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
     connectStream();
 
     return () => {
+      stopped = true;
       if (es) {
         es.close();
       }

@@ -43,6 +43,13 @@ import { SNIPER_MODELS, SNIPER_MODEL_CONFIGS, findSniperModelConfig } from '../s
 import { Loader } from './Loader';
 import { TimingCalibrationWidget } from './TimingCalibrationWidget';
 import { saveAnalysis } from '../services/historyService';
+import {
+  clearStoredCTraderTokens,
+  isCTraderTokenNearExpiry,
+  persistRefreshedCTraderTokens,
+  readStoredCTraderAuth,
+  refreshCTraderAccessToken,
+} from '../services/chartInstrumentCatalog';
 import { fetchBiQuoteLevel1Backup } from '../services/sniperDataStreamService';
 import { providerRouting } from '../services/providerRoutingService';
 import { generateLessonFromTradeLog, getLearnedStrategies } from '../services/learningService';
@@ -355,6 +362,7 @@ interface SniperLiveTradeProps {
   onBack: () => void;
   userMetadata: UserMetadata | null;
   isLocked?: boolean;
+  isCTraderLocked?: boolean;
 }
 
 export interface CustomTimeframePrefs {
@@ -372,7 +380,7 @@ const defaultTimeframePrefs: Record<string, CustomTimeframePrefs> = {
   'swing trading': { entry: 14400, confirm: 86400, htf: 604800, ctEntry: 'H4', ctConfirm: 'D1', ctHtf: 'W1' }
 };
 
-export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMetadata, isLocked }) => {
+export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMetadata, isLocked, isCTraderLocked }) => {
   const [query, setQuery] = useState('');
   const [style, setStyle] = useState<TradingStyle>('day trading(1 to 2hrs)');
   const [timeframePrefs, setTimeframePrefs] = useState<Record<string, CustomTimeframePrefs>>(() => {
@@ -608,7 +616,13 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     }
   };
   
-  const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.premiumUse === 'granted' || userMetadata.access?.advancedStreaming === 'granted') : false;
+  const isAdvancedStreamingGranted = Boolean(
+    !isCTraderLocked &&
+    userMetadata && (
+      userMetadata.role === 'admin' ||
+      (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
+    )
+  );
   const [sniperQuota, setSniperQuota] = useState(() => getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
   useEffect(() => {
     setSniperQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
@@ -646,12 +660,21 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
 
     let es: EventSource | null = null;
     let reconnectTimeout: any = null;
+    let stopped = false;
+    let attemptedRefresh = false;
 
-    const connectStream = () => {
+    const connectStream = async () => {
+      if (stopped) return;
       try {
-        const token = localStorage.getItem('ctrader_access_token');
-        const accountId = localStorage.getItem('ctrader_account_id');
-        const environment = localStorage.getItem('ctrader_environment') || 'demo';
+        let auth = readStoredCTraderAuth();
+        if (auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+          await refreshCTraderAccessToken();
+          auth = readStoredCTraderAuth();
+        }
+
+        const token = auth.token;
+        const accountId = auth.accountId;
+        const environment = auth.environment || 'demo';
 
         if (!token || !accountId) {
           console.warn("[SniperLiveTrade background L2] cTrader credentials missing.");
@@ -671,19 +694,56 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
         };
 
         const activeSymbol = cleanSymbol(lastAnalyzedAsset);
-        const url = `/api/ctrader/stream?token=${encodeURIComponent(token)}&accountId=${accountId}&environment=${environment}&symbols=${activeSymbol}`;
+        const url = new URL('/api/ctrader/stream', window.location.origin);
+        url.searchParams.set('token', token);
+        url.searchParams.set('accountId', accountId);
+        url.searchParams.set('environment', environment);
+        url.searchParams.set('symbols', activeSymbol);
+        if (auth.refreshToken) url.searchParams.set('refreshToken', auth.refreshToken);
+        if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
+        if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
 
-        es = new EventSource(url);
+        if (stopped) return;
+        es = new EventSource(url.toString());
 
         es.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
+            if (data?.refreshedTokens?.accessToken) {
+              persistRefreshedCTraderTokens(data.refreshedTokens);
+            }
             if (data.type === 'depth' && data.data) {
               const parsedDepth = {
                 bids: data.data.bids || [],
                 asks: data.data.asks || []
               };
               ctraderDepthRef.current = parsedDepth;
+            } else if (data.type === 'error') {
+              const errStr = String(data.error || '');
+              const isAuthErr = Boolean(
+                data.needsAuth ||
+                data.tokenExpired ||
+                errStr.includes('CH_ACCESS_TOKEN_INVALID') ||
+                errStr.includes('Access token expired')
+              );
+              if (isAuthErr) {
+                es?.close();
+                if (!attemptedRefresh) {
+                  attemptedRefresh = true;
+                  refreshCTraderAccessToken(true).then((renewed) => {
+                    if (stopped) return;
+                    if (renewed) {
+                      connectStream();
+                    } else {
+                      stopped = true;
+                      clearStoredCTraderTokens();
+                    }
+                  });
+                  return;
+                }
+                stopped = true;
+                clearStoredCTraderTokens();
+              }
             }
           } catch (e) {
             console.error("[SniperLiveTrade background L2] Parse error:", e);
@@ -691,10 +751,11 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
         };
 
         es.onerror = () => {
-          console.warn("[SniperLiveTrade background L2] Connection lost. Reconnecting in 5s...");
           if (es) {
             es.close();
           }
+          if (stopped) return;
+          console.warn("[SniperLiveTrade background L2] Connection lost. Reconnecting in 5s...");
           reconnectTimeout = setTimeout(connectStream, 5000);
         };
       } catch (err) {
@@ -705,6 +766,7 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     connectStream();
 
     return () => {
+      stopped = true;
       if (es) {
         es.close();
       }
@@ -944,15 +1006,16 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
     try {
       // Use on-page selected streaming mode
       let isAdvancedStreaming = selectedStreamingMode === 'Advanced';
-      let ctToken = '';
-      let ctAccount = '';
-      let ctEnvironment = 'demo';
-      
-      try {
-        ctToken = localStorage.getItem('ctrader_access_token') || '';
-        ctAccount = localStorage.getItem('ctrader_account_id') || '';
-        ctEnvironment = localStorage.getItem('ctrader_environment') || 'demo';
-      } catch (e) {}
+      let auth = readStoredCTraderAuth();
+      if (isAdvancedStreaming && auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+        await refreshCTraderAccessToken();
+        auth = readStoredCTraderAuth();
+      }
+
+      let ctToken = auth.token;
+      const ctRefresh = auth.refreshToken;
+      const ctAccount = auth.accountId;
+      const ctEnvironment = auth.environment || 'demo';
 
       // If Advanced Streaming (Level 2) is active but credentials are missing, set notice and fall back
       if (isAdvancedStreaming && (!ctToken || !ctAccount)) {
@@ -1006,32 +1069,61 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
           usedBroker = 'cTrader Level 2';
           const ctAsset = getCTraderSymbol(asset);
           console.log(`[SniperLiveTrade Level 2] Fetching ${counts.entryCount} Bars Level 2 Data from cTrader for ${ctAsset} (raw: ${asset})...`);
-          
-          try {
-              // Fetch from cTrader API
+
+          const fetchCTraderBundle = async (activeToken: string, retried = false): Promise<void> => {
+              const reqHeaders: Record<string, string> = { Authorization: `Bearer ${activeToken}` };
+              if (ctRefresh) reqHeaders['X-cTrader-Refresh-Token'] = ctRefresh;
+
               const [entryRes, confirmRes, htfRes, tickRes] = await Promise.all([
-                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctEntry}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.entryCount}`, { headers: { 'Authorization': `Bearer ${ctToken}` }, signal: controller.signal }),
-                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctConfirm}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.confirmCount}`, { headers: { 'Authorization': `Bearer ${ctToken}` }, signal: controller.signal }),
-                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctHtf}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.htfCount}`, { headers: { 'Authorization': `Bearer ${ctToken}` }, signal: controller.signal }),
-                  fetch(`/api/ctrader/ticks?symbol=${ctAsset}&type=BID&accountId=${ctAccount}&environment=${ctEnvironment}`, { headers: { 'Authorization': `Bearer ${ctToken}` }, signal: controller.signal })
+                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctEntry}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.entryCount}`, { headers: reqHeaders, signal: controller.signal }),
+                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctConfirm}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.confirmCount}`, { headers: reqHeaders, signal: controller.signal }),
+                  fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=${timeframes.ctHtf}&accountId=${ctAccount}&environment=${ctEnvironment}&count=${counts.htfCount}`, { headers: reqHeaders, signal: controller.signal }),
+                  fetch(`/api/ctrader/ticks?symbol=${ctAsset}&type=BID&accountId=${ctAccount}&environment=${ctEnvironment}`, { headers: reqHeaders, signal: controller.signal })
               ]);
-              
+
               const [eData, cData, hData, tData] = await Promise.all([
-                  entryRes.json(), confirmRes.json(), htfRes.json(), tickRes.json()
+                  entryRes.json().catch(() => ({})),
+                  confirmRes.json().catch(() => ({})),
+                  htfRes.json().catch(() => ({})),
+                  tickRes.json().catch(() => ({}))
               ]);
-              
+
+              const refreshed = eData?.refreshedTokens || cData?.refreshedTokens || hData?.refreshedTokens || tData?.refreshedTokens;
+              if (refreshed?.accessToken) {
+                  persistRefreshedCTraderTokens(refreshed);
+              }
+
+              const tokenExpired = [eData, cData, hData, tData].some((d) => d?.tokenExpired) ||
+                  [entryRes, confirmRes, htfRes, tickRes].some((r) => r.status === 401);
+
+              if (tokenExpired) {
+                  if (!retried) {
+                      const renewed = await refreshCTraderAccessToken(true);
+                      if (renewed) {
+                          ctToken = renewed;
+                          return fetchCTraderBundle(renewed, true);
+                      }
+                  }
+                  clearStoredCTraderTokens();
+                  throw new Error('cTrader session expired. Please re-authorize in Settings.');
+              }
+
               if (eData.error || cData.error || hData.error) {
                   const errMsg = eData.error || cData.error || hData.error;
                   throw new Error(`cTrader Error: ${errMsg}`);
               }
-              
+
               entryData = eData;
               confirmData = cData;
               htfData = hData;
               if (tData && tData.ticks) {
-                 ctraderTicks = tData.ticks;
+                  ctraderTicks = tData.ticks;
               }
               level2Success = true;
+          };
+
+          try {
+              await fetchCTraderBundle(ctToken, false);
           } catch (ctError: any) {
               console.warn(`[SniperLiveTrade Level 2] cTrader feed unavailable, falling back to Standard Level 1 feed:`, ctError);
               
@@ -1942,17 +2034,17 @@ ${trendLineSummary}
               </div>
 
               {/* Daily AI Quota Badge (Mobile) */}
-              {userMetadata?.role === 'admin' ? (
+              {sniperQuota.isAdmin || sniperQuota.isUnlimited ? (
                 <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
-                  Admin
+                  {sniperQuota.isAdmin ? 'Admin' : 'Unlimited'}
                 </span>
               ) : (
                 <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded font-bold border ${
-                  sniperQuota.sniper >= 1
+                  sniperQuota.sniper >= sniperQuota.maxPerService
                     ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
                     : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
                 }`}>
-                  AI: {sniperQuota.sniper}/1
+                  AI: {sniperQuota.sniper}/{sniperQuota.maxPerService}
                 </span>
               )}
 
@@ -2171,17 +2263,17 @@ ${trendLineSummary}
             </div>
 
             {/* Daily AI Quota Badge (Desktop) */}
-            {userMetadata?.role === 'admin' ? (
+            {sniperQuota.isAdmin || sniperQuota.isUnlimited ? (
               <span className="text-[10px] font-mono px-2 py-1 rounded-xl bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
-                Admin (Unlimited)
+                {sniperQuota.tierLabel}
               </span>
             ) : (
               <span className={`text-[10px] font-mono px-2 py-1 rounded-xl font-bold border ${
-                sniperQuota.sniper >= 1
+                sniperQuota.sniper >= sniperQuota.maxPerService
                   ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
                   : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
               }`}>
-                AI: {sniperQuota.sniper}/1 used
+                AI: {sniperQuota.sniper}/{sniperQuota.maxPerService} used
               </span>
             )}
 

@@ -136,6 +136,7 @@ function pruneStaleEventJobs() {
 }
 
 function isHardClientError(err: any): boolean {
+  if (isKeyLevelError(err)) return false;
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || '').toLowerCase();
   if (status === 400 && !isTransientCapacityError(err)) {

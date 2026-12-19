@@ -958,19 +958,19 @@ export const ChartAiPanel: React.FC<ChartAiPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {userMetadata?.role === 'admin' ? (
+            {dailyQuota.isAdmin || dailyQuota.isUnlimited ? (
               <span className="hidden sm:inline-flex text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20">
-                Admin (Unlimited)
+                {dailyQuota.tierLabel}
               </span>
             ) : (
               <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded font-bold border ${
-                dailyQuota.chart >= 1
+                dailyQuota.chart >= dailyQuota.maxPerService
                   ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
                   : isLight
                     ? 'bg-blue-50 text-blue-700 border-blue-200'
                     : 'bg-blue-500/10 text-blue-400 border-blue-500/20'
               }`}>
-                AI: {dailyQuota.chart}/1 used
+                AI: {dailyQuota.chart}/{dailyQuota.maxPerService} used
               </span>
             )}
 

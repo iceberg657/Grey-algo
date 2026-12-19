@@ -3,13 +3,21 @@ import { motion } from 'motion/react';
 import { Activity, Database, Lock, Eye, BarChart3, TrendingUp, TrendingDown, ShieldAlert, Award, Zap, CheckCircle2, AlertTriangle, Layers } from 'lucide-react';
 import { useAuthContext } from './contexts/AuthContext';
 import { calculateL2OrderbookMetrics, detectAbsorptions, L2Metrics, AbsorptionLevel, globalOrderFlowEngine } from '../utils/orderflowEngine';
+import {
+    clearStoredCTraderTokens,
+    isCTraderTokenNearExpiry,
+    persistRefreshedCTraderTokens,
+    readStoredCTraderAuth,
+    refreshCTraderAccessToken,
+} from '../services/chartInstrumentCatalog';
 
 interface Props {
     symbol: string;
     onDepthUpdate?: (depth: { bids: [number, number][], asks: [number, number][] } | null) => void;
+    isCTraderLocked?: boolean;
 }
 
-export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) => {
+export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate, isCTraderLocked }) => {
     const { userMetadata } = useAuthContext();
     const [status, setStatus] = useState<'connecting' | 'connected' | 'error' | 'disconnected'>('disconnected');
     const [spot, setSpot] = useState<{ bid?: number, ask?: number } | null>(null);
@@ -19,17 +27,32 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
     const [errorMsg, setErrorMsg] = useState('');
     const eventSourceRef = useRef<EventSource | null>(null);
 
-    const isGranted = userMetadata?.access?.premiumUse === 'granted' || userMetadata?.access?.advancedStreaming === 'granted' || userMetadata?.role === 'admin';
+    const isGranted = Boolean(
+        !isCTraderLocked &&
+        userMetadata && (
+            userMetadata.role === 'admin' ||
+            (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
+        )
+    );
 
     useEffect(() => {
         if (!isGranted || !symbol) return;
 
         let reconnectTimeout: any = null;
+        let stopped = false;
+        let attemptedRefresh = false;
 
-        const connectStream = () => {
-            const token = localStorage.getItem('ctrader_access_token');
-            const accountId = localStorage.getItem('ctrader_account_id');
-            const environment = localStorage.getItem('ctrader_environment') || 'demo';
+        const connectStream = async () => {
+            if (stopped) return;
+            let auth = readStoredCTraderAuth();
+            if (auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+                await refreshCTraderAccessToken();
+                auth = readStoredCTraderAuth();
+            }
+
+            const token = auth.token;
+            const accountId = auth.accountId;
+            const environment = auth.environment || 'demo';
 
             if (!token || !accountId) {
                 setStatus('error');
@@ -51,11 +74,16 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
             const activeSymbol = cleanSymbol(symbol);
 
             // Fetch historical trendbars to compute historical absorption nodes
+            const trendHeaders: Record<string, string> = { Authorization: `Bearer ${token}` };
+            if (auth.refreshToken) trendHeaders['X-cTrader-Refresh-Token'] = auth.refreshToken;
             fetch(`/api/ctrader/trendbars?symbol=${activeSymbol}&period=M1&accountId=${accountId}&environment=${environment}&count=60`, {
-                headers: { 'Authorization': `Bearer ${token}` }
+                headers: trendHeaders
             })
             .then(res => res.json())
             .then(data => {
+                if (data?.refreshedTokens?.accessToken) {
+                    persistRefreshedCTraderTokens(data.refreshedTokens);
+                }
                 if (data && data.candles) {
                     const abs = detectAbsorptions(data.candles);
                     setAbsorptions(abs);
@@ -63,21 +91,33 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
             })
             .catch(e => console.warn("[CTraderAdvancedData] Failed to fetch trendbars for absorptions:", e));
 
+            if (stopped) return;
             setStatus('connecting');
-            const url = `/api/ctrader/stream?token=${encodeURIComponent(token)}&accountId=${accountId}&environment=${environment}&symbols=${activeSymbol}`;
+            const url = new URL('/api/ctrader/stream', window.location.origin);
+            url.searchParams.set('token', token);
+            url.searchParams.set('accountId', accountId);
+            url.searchParams.set('environment', environment);
+            url.searchParams.set('symbols', activeSymbol);
+            if (auth.refreshToken) url.searchParams.set('refreshToken', auth.refreshToken);
+            if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
+            if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
             
             if (eventSourceRef.current) {
                 eventSourceRef.current.close();
             }
 
-            const es = new EventSource(url);
+            const es = new EventSource(url.toString());
             eventSourceRef.current = es;
 
             es.onmessage = (event) => {
                 try {
                     const data = JSON.parse(event.data);
+                    if (data?.refreshedTokens?.accessToken) {
+                        persistRefreshedCTraderTokens(data.refreshedTokens);
+                    }
                     if (data.type === 'connected') {
                         setStatus('connected');
+                        setErrorMsg('');
                     } else if (data.type === 'spot' && data.data) {
                         const spotData = data.data;
                         const bid = spotData.bidDecimal !== undefined ? spotData.bidDecimal : (spotData.bid ? spotData.bid / 100000 : undefined);
@@ -102,8 +142,38 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
                             onDepthUpdate(parsedDepth);
                         }
                     } else if (data.type === 'error') {
+                        const errStr = String(data.error || 'Stream error');
+                        const isAuthErr = Boolean(
+                            data.needsAuth ||
+                            data.tokenExpired ||
+                            errStr.includes('CH_ACCESS_TOKEN_INVALID') ||
+                            errStr.includes('Access token expired')
+                        );
+                        if (isAuthErr) {
+                            es.close();
+                            if (!attemptedRefresh) {
+                                attemptedRefresh = true;
+                                refreshCTraderAccessToken(true).then((renewed) => {
+                                    if (stopped) return;
+                                    if (renewed) {
+                                        connectStream();
+                                        return;
+                                    }
+                                    stopped = true;
+                                    clearStoredCTraderTokens();
+                                    setStatus('error');
+                                    setErrorMsg('cTrader session expired. Please re-authorize in Settings.');
+                                });
+                                return;
+                            }
+                            stopped = true;
+                            clearStoredCTraderTokens();
+                            setStatus('error');
+                            setErrorMsg('cTrader session expired. Please re-authorize in Settings.');
+                            return;
+                        }
                         setStatus('error');
-                        setErrorMsg(data.error || 'Stream error');
+                        setErrorMsg(errStr);
                     }
                 } catch (e) {
                     console.error("Parse error from stream:", e);
@@ -111,16 +181,18 @@ export const CTraderAdvancedData: React.FC<Props> = ({ symbol, onDepthUpdate }) 
             };
 
             es.onerror = () => {
+                es.close();
+                if (stopped) return;
                 setStatus('error');
                 setErrorMsg('Connection lost. Reconnecting...');
-                es.close();
-                reconnectTimeout = setTimeout(connectStream, 5000); // Reconnect
+                reconnectTimeout = setTimeout(connectStream, 5000);
             };
         };
 
         connectStream();
 
         return () => {
+            stopped = true;
             if (eventSourceRef.current) {
                 eventSourceRef.current.close();
             }

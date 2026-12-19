@@ -25,6 +25,7 @@ import {
 
 const SETUP_MODELS = [
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
   'gemini-3.1-flash-lite',
@@ -465,7 +466,7 @@ Respond ONLY with valid JSON matching this exact structure:
         }
 
         const lower = model.toLowerCase();
-        const isGemini4 = lower.includes('gemini-4');
+        const isGemini4 = lower.includes('gemini-4') || lower.includes('gemini-helium');
         const isGemini3 = lower.includes('gemini-3');
         const isGemini31Lite = lower.includes('3.1-flash-lite');
         const setupConfig: any = {

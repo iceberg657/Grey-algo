@@ -554,7 +554,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                 label: 'GreyAlpha Chart',
                 ariaLabel: 'Open GreyAlpha Chart Terminal',
                 highlight: true,
-                isLocked: (systemSettings?.chartLocked || (userMetadata?.access?.premiumUse !== 'granted' && userMetadata?.access?.advancedStreaming !== 'granted')) && !isAdmin,
+                isLocked: (systemSettings?.chartLocked || ((userMetadata?.access?.charting ?? userMetadata?.access?.premiumUse) !== 'granted')) && !isAdmin,
                 icon: <CandlestickChart size={20} />
             },
             ...navItems

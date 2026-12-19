@@ -4,7 +4,7 @@ import { motion } from 'motion/react';
 import { Lock, Unlock, ShieldCheck, Activity, Terminal, Eye, EyeOff, Radio } from 'lucide-react';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { collection, getDocs, query, where, orderBy, limit, addDoc, updateDoc, doc, onSnapshot, setDoc, deleteDoc } from 'firebase/firestore';
-import { Trade, GlobalStrategy, UserMetadata, Broadcast, AutoMLStrategy } from '../types';
+import { Trade, GlobalStrategy, UserMetadata, Broadcast, AutoMLStrategy, AiCapLimitTier } from '../types';
 import { Loader } from './Loader';
 
 interface AdminPanelProps {
@@ -16,7 +16,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
     const [recentStrategies, setRecentStrategies] = useState<GlobalStrategy[]>([]);
     const [autoMLStrategies, setAutoMLStrategies] = useState<AutoMLStrategy[]>([]);
     const [users, setUsers] = useState<UserMetadata[]>([]);
-    const [systemSettings, setSystemSettings] = useState<{ maintenanceMode: boolean; chatLocked: boolean; sniperLocked: boolean; autoTradeLocked: boolean; chartLocked?: boolean }>({ maintenanceMode: false, chatLocked: false, sniperLocked: false, autoTradeLocked: false, chartLocked: false });
+    const [systemSettings, setSystemSettings] = useState<{ maintenanceMode: boolean; chatLocked: boolean; sniperLocked: boolean; autoTradeLocked: boolean; chartLocked?: boolean; ctraderLocked?: boolean }>({ maintenanceMode: false, chatLocked: false, sniperLocked: false, autoTradeLocked: false, chartLocked: false, ctraderLocked: false });
     const [previewAccessGranted, setPreviewAccessGranted] = useState<boolean>(false);
     const [isLoading, setIsLoading] = useState(true);
     const [broadcastMsg, setBroadcastMsg] = useState('');
@@ -74,7 +74,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     chatLocked: data.chatLocked || false,
                     sniperLocked: data.sniperLocked || false,
                     autoTradeLocked: data.autoTradeLocked || false,
-                    chartLocked: data.chartLocked || false
+                    chartLocked: data.chartLocked || false,
+                    ctraderLocked: data.ctraderLocked || false
                 });
             }
         }, (error) => {
@@ -151,7 +152,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
         };
     }, []);
 
-    const handleUpdateSystemSetting = async (setting: 'maintenanceMode' | 'chatLocked' | 'sniperLocked' | 'autoTradeLocked', value: boolean) => {
+    const handleUpdateSystemSetting = async (setting: 'maintenanceMode' | 'chatLocked' | 'sniperLocked' | 'autoTradeLocked' | 'chartLocked' | 'ctraderLocked', value: boolean) => {
         const path = 'admin_settings/system';
         try {
             const settingsRef = doc(db, 'admin_settings', 'system');
@@ -250,7 +251,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
 
     const handleUpdateUserAccess = async (
         userId: string, 
-        feature: 'autoTrade' | 'products' | 'sniperLiveTrade' | 'advancedStreaming' | 'premiumUse', 
+        feature: 'autoTrade' | 'products' | 'sniperLiveTrade' | 'advancedStreaming' | 'charting' | 'premiumUse', 
         status: 'locked' | 'pending' | 'granted'
     ) => {
         const path = `users/${userId}`;
@@ -259,12 +260,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
             const updatePayload: Record<string, any> = {
                 [`access.${feature}`]: status
             };
-            // Keep both premiumUse and advancedStreaming in sync so both legacy and new permission checks pass
-            if (feature === 'premiumUse') {
-                updatePayload['access.advancedStreaming'] = status;
-            } else if (feature === 'advancedStreaming') {
-                updatePayload['access.premiumUse'] = status;
-            }
 
             await updateDoc(userRef, updatePayload);
 
@@ -274,9 +269,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     let featureName = 'Premium Products';
                     if (feature === 'autoTrade') featureName = 'Auto Trade';
                     if (feature === 'sniperLiveTrade') featureName = 'Sniper Live Trade';
-                    if (feature === 'advancedStreaming' || feature === 'premiumUse') {
-                        featureName = 'Premium Use (cTrader Streaming & Charting Terminal)';
-                    }
+                    if (feature === 'advancedStreaming') featureName = 'cTrader Live & Level 2 Streaming';
+                    if (feature === 'charting') featureName = 'Charting Terminal Page';
+                    if (feature === 'premiumUse') featureName = 'Premium Use';
 
                     const idToken = await auth.currentUser?.getIdToken();
                     const response = await fetch('/api/notifications/broadcast', {
@@ -297,6 +292,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                     }
                 } catch (e) {
                     console.error('Failed to send access notification:', e);
+                }
+            }
+        } catch (error) {
+            handleFirestoreError(error, OperationType.UPDATE, path);
+        }
+    };
+
+    const handleUpdateAiCapLimit = async (userId: string, tier: AiCapLimitTier) => {
+        const path = `users/${userId}`;
+        try {
+            const userRef = doc(db, 'users', userId);
+            await updateDoc(userRef, {
+                'access.aiCapLimit': tier,
+                updatedAt: Date.now()
+            });
+
+            const label =
+                tier === 'unlimited'
+                    ? 'Access (Unlimited requests/day)'
+                    : tier === 'free_trial'
+                      ? 'Free Trial (2 requests/day)'
+                      : 'Locked (1 request/day)';
+
+            setStatusMsg({ type: 'success', text: `Updated user AI Cap Limit to ${label}.` });
+            setTimeout(() => setStatusMsg(null), 3500);
+
+            if (tier === 'free_trial' || tier === 'unlimited') {
+                try {
+                    const idToken = await auth.currentUser?.getIdToken();
+                    await fetch('/api/notifications/broadcast', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {})
+                        },
+                        body: JSON.stringify({
+                            title: 'AI Quota Updated!',
+                            body: `Your daily AI limit has been updated to ${label}.`,
+                            targetUserId: userId
+                        })
+                    });
+                } catch (e) {
+                    console.error('Failed to send AI cap notification:', e);
                 }
             }
         } catch (error) {
@@ -502,14 +540,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
 
                                     <div className="flex items-center justify-between p-4 bg-slate-100 dark:bg-white/5 rounded-2xl border border-slate-200 dark:border-white/5">
                                         <div>
-                                            <h4 className="text-sm font-black uppercase tracking-widest">Premium Terminal Lock</h4>
-                                            <p className="text-[10px] opacity-50 uppercase tracking-widest mt-1">Lock Charting Terminal & cTrader feed globally</p>
+                                            <h4 className="text-sm font-black uppercase tracking-widest">Charting Page Lock</h4>
+                                            <p className="text-[10px] opacity-50 uppercase tracking-widest mt-1">Lock Charting Terminal page globally</p>
                                         </div>
                                         <button 
-                                            onClick={() => handleUpdateSystemSetting('chartLocked' as any, !systemSettings.chartLocked)}
+                                            onClick={() => handleUpdateSystemSetting('chartLocked', !systemSettings.chartLocked)}
                                             className={`w-14 h-8 rounded-full transition-all relative ${systemSettings.chartLocked ? 'bg-amber-500' : 'bg-slate-300 dark:bg-white/10'}`}
                                         >
                                             <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${systemSettings.chartLocked ? 'left-7' : 'left-1'}`} />
+                                        </button>
+                                    </div>
+
+                                    <div className="flex items-center justify-between p-4 bg-slate-100 dark:bg-white/5 rounded-2xl border border-slate-200 dark:border-white/5">
+                                        <div>
+                                            <h4 className="text-sm font-black uppercase tracking-widest">cTrader Streaming Lock</h4>
+                                            <p className="text-[10px] opacity-50 uppercase tracking-widest mt-1">Lock cTrader Level 2 & Live Feed globally</p>
+                                        </div>
+                                        <button 
+                                            onClick={() => handleUpdateSystemSetting('ctraderLocked', !systemSettings.ctraderLocked)}
+                                            className={`w-14 h-8 rounded-full transition-all relative ${systemSettings.ctraderLocked ? 'bg-cyan-500' : 'bg-slate-300 dark:bg-white/10'}`}
+                                        >
+                                            <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${systemSettings.ctraderLocked ? 'left-7' : 'left-1'}`} />
                                         </button>
                                     </div>
                                 </div>
@@ -546,7 +597,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                         <h3 className="text-lg font-black uppercase tracking-widest flex items-center gap-2">
                                             <span>cTrader Streaming & Charting Gateway</span>
                                             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-500 font-bold">
-                                                Premium Use
+                                                Independent Locks
                                             </span>
                                         </h3>
                                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -580,10 +631,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                             <Lock size={22} />
                                         </div>
                                         <h4 className="text-sm font-black uppercase tracking-widest text-slate-900 dark:text-white mb-1">
-                                            cTrader Streaming Access Restricted
+                                            cTrader Streaming & Charting Restricted
                                         </h4>
                                         <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md leading-relaxed mb-4">
-                                            Access to cTrader Level 2 streaming and the Native Charting terminal is blurred and locked for this user profile. Grant <strong>Premium Use</strong> in the Users tab to unblur and activate live orderbook streams.
+                                            cTrader Streaming and the Charting Page now have separate locks. Grant <strong>cTrader Streaming</strong> and/or <strong>Charting Page</strong> independently in the Users tab to unlock either capability.
                                         </p>
                                         <button
                                             type="button"
@@ -629,7 +680,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                 )}
 
                 {activeTab === 'users' && (
-                    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="bg-white dark:bg-slate-900/50 rounded-3xl border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
+                    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="space-y-6">
+                        <div className="bg-white dark:bg-slate-900/50 p-5 rounded-3xl border border-slate-200 dark:border-white/10 shadow-xl flex flex-wrap items-center justify-between gap-4">
+                            <div>
+                                <h3 className="text-xs font-black uppercase tracking-widest text-slate-800 dark:text-white">
+                                    AI Cap Limit Tiers
+                                </h3>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                    Control daily per-service AI request limits across Charting, Sniper Live, Setups, and Chat.
+                                </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[10px] font-black uppercase tracking-wider">
+                                <span className="px-3 py-1.5 rounded-xl bg-rose-500/10 text-rose-500 border border-rose-500/20">
+                                    Locked: 1 Req / Day ({users.filter(u => u.role !== 'admin' && (u.access?.aiCapLimit || 'locked') === 'locked').length})
+                                </span>
+                                <span className="px-3 py-1.5 rounded-xl bg-amber-500/10 text-amber-500 border border-amber-500/20">
+                                    Free Trial: 2 Req / Day ({users.filter(u => u.role !== 'admin' && u.access?.aiCapLimit === 'free_trial').length})
+                                </span>
+                                <span className="px-3 py-1.5 rounded-xl bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+                                    Access: Unlimited ({users.filter(u => u.role === 'admin' || u.access?.aiCapLimit === 'unlimited').length})
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className="bg-white dark:bg-slate-900/50 rounded-3xl border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
                         <div className="overflow-x-auto">
                             <table className="w-full text-left border-collapse">
                                 <thead>
@@ -639,13 +713,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Auto Trade</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Products</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Sniper Live</th>
-                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Premium Use (cTrader & Charting)</th>
+                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">cTrader Streaming</th>
+                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Charting Page</th>
+                                        <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">AI Cap Limit</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Status</th>
                                         <th className="p-6 text-[10px] font-black uppercase tracking-widest opacity-50">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                                    {users.map(user => (
+                                    {users.map(user => {
+                                        const effectiveAiCap: AiCapLimitTier = user.role === 'admin' ? 'unlimited' : (user.access?.aiCapLimit || 'locked');
+                                        const aiToday = user.dailyAiUsage?.totalRequests || 0;
+                                        const ctraderAccess = user.access?.advancedStreaming ?? user.access?.premiumUse ?? 'locked';
+                                        const chartingAccess = user.access?.charting ?? user.access?.premiumUse ?? 'locked';
+                                        return (
     <tr key={user.uid} className="hover:bg-slate-50 dark:hover:bg-white/[0.02] transition-colors">
         <td className="p-6">
             <div className="flex flex-col">
@@ -692,15 +773,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
         <td className="p-6">
             <div className="flex flex-col gap-1">
                 <select 
-                    value={user.access?.premiumUse || user.access?.advancedStreaming || 'locked'}
-                    onChange={(e) => handleUpdateUserAccess(user.uid, 'premiumUse', e.target.value as any)}
+                    value={ctraderAccess}
+                    onChange={(e) => handleUpdateUserAccess(user.uid, 'advancedStreaming', e.target.value as any)}
+                    className="bg-slate-100 dark:bg-white/5 border-none rounded-lg text-[10px] font-bold p-2 focus:ring-2 focus:ring-cyan-500/50 cursor-pointer"
+                >
+                    <option value="locked">LOCKED 🔒</option>
+                    <option value="pending">PENDING ⏳</option>
+                    <option value="granted">GRANTED ✅</option>
+                </select>
+                <span className="text-[8px] font-mono text-slate-400">cTrader L2 & Stream</span>
+            </div>
+        </td>
+        <td className="p-6">
+            <div className="flex flex-col gap-1">
+                <select 
+                    value={chartingAccess}
+                    onChange={(e) => handleUpdateUserAccess(user.uid, 'charting', e.target.value as any)}
                     className="bg-slate-100 dark:bg-white/5 border-none rounded-lg text-[10px] font-bold p-2 focus:ring-2 focus:ring-blue-500/50 cursor-pointer"
                 >
                     <option value="locked">LOCKED 🔒</option>
                     <option value="pending">PENDING ⏳</option>
                     <option value="granted">GRANTED ✅</option>
                 </select>
-                <span className="text-[8px] font-mono text-slate-400">cTrader + Charting</span>
+                <span className="text-[8px] font-mono text-slate-400">Chart Terminal</span>
+            </div>
+        </td>
+        <td className="p-6">
+            <div className="flex flex-col gap-1">
+                <select
+                    value={effectiveAiCap}
+                    disabled={user.role === 'admin'}
+                    onChange={(e) => handleUpdateAiCapLimit(user.uid, e.target.value as AiCapLimitTier)}
+                    className={`border-none rounded-lg text-[10px] font-bold p-2 focus:ring-2 cursor-pointer ${
+                        effectiveAiCap === 'unlimited'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 focus:ring-emerald-500/50'
+                            : effectiveAiCap === 'free_trial'
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 focus:ring-amber-500/50'
+                              : 'bg-slate-100 dark:bg-white/5 focus:ring-rose-500/50'
+                    }`}
+                >
+                    <option value="locked">LOCKED 🔒 (1 Req/Day)</option>
+                    <option value="free_trial">FREE TRIAL ⏳ (2 Req/Day)</option>
+                    <option value="unlimited">ACCESS ✅ (Unlimited)</option>
+                </select>
+                <span className="text-[8px] font-mono text-slate-400">
+                    {user.role === 'admin'
+                        ? 'Admin Exempt'
+                        : `${effectiveAiCap === 'unlimited' ? 'Unlimited' : effectiveAiCap === 'free_trial' ? '2/day max' : '1/day max'}${user.dailyAiUsage?.date ? ` · ${aiToday} used (${user.dailyAiUsage.date})` : ''}`}
+                </span>
             </div>
         </td>
         <td className="p-6">
@@ -725,9 +845,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
             </button>
         </td>
     </tr>
-))}
+                                        );
+                                    })}
                                 </tbody>
                             </table>
+                        </div>
                         </div>
                     </motion.div>
                 )}

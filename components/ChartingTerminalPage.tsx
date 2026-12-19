@@ -82,6 +82,8 @@ import type { UserMetadata } from '../types';
 interface ChartingTerminalPageProps {
   onBack: () => void;
   userMetadata?: UserMetadata | null;
+  isLocked?: boolean;
+  isCTraderLocked?: boolean;
 }
 
 function getInstrumentPrecision(
@@ -101,15 +103,28 @@ function getInstrumentPrecision(
   return 2;
 }
 
-export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBack, userMetadata }) => {
+export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
+  onBack,
+  userMetadata,
+  isLocked,
+  isCTraderLocked,
+}) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const chartCanvasRef = useRef<ChartCanvasHandle | null>(null);
 
-  const isPremiumGranted = Boolean(
+  const isChartingGranted = Boolean(
+    !isLocked &&
     userMetadata && (
       userMetadata.role === 'admin' ||
-      userMetadata.access?.premiumUse === 'granted' ||
-      userMetadata.access?.advancedStreaming === 'granted'
+      (userMetadata.access?.charting ?? userMetadata.access?.premiumUse) === 'granted'
+    )
+  );
+
+  const isCTraderGranted = Boolean(
+    !isCTraderLocked &&
+    userMetadata && (
+      userMetadata.role === 'admin' ||
+      (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
     )
   );
 
@@ -167,7 +182,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
     saveChartPreferences(prefs);
   }, [prefs]);
 
-  const provider: ChartMarketProvider = !isPremiumGranted
+  const provider: ChartMarketProvider = !isCTraderGranted
     ? 'biquote'
     : prefs.provider === 'biquote'
       ? 'biquote'
@@ -433,7 +448,12 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
         timeframe,
         initialCandles: res.candles,
         onStatusChange: (st) => {
-          if (!cancelled) setFeedStatus(st);
+          if (!cancelled) {
+            setFeedStatus(st);
+            if (st === 'AUTH_REQUIRED') {
+              setNeedsCTraderAuth(true);
+            }
+          }
         },
         onUpdate: (upd) => {
           if (cancelled) return;
@@ -945,23 +965,23 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
             </span>
             <button
               type="button"
-              disabled={replayActive || !isPremiumGranted}
-              title={!isPremiumGranted ? 'cTrader Advanced Streaming requires Premium Use access 🔒' : 'Switch to cTrader Open API feed'}
+              disabled={replayActive || !isCTraderGranted}
+              title={!isCTraderGranted ? 'cTrader Streaming is locked by administrator 🔒' : 'Switch to cTrader Open API feed'}
               onClick={() => {
-                if (!isPremiumGranted) return;
+                if (!isCTraderGranted) return;
                 setPrefs((p) => ({ ...p, provider: 'ctrader' }));
               }}
               className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
                 provider === 'ctrader'
                   ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
-                  : !isPremiumGranted
+                  : !isCTraderGranted
                     ? 'opacity-50 cursor-not-allowed text-slate-500'
                     : isLight
                       ? 'text-slate-600 hover:text-slate-900 cursor-pointer'
                       : 'text-slate-400 hover:text-white cursor-pointer'
               } ${replayActive ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
-              cTrader{!isPremiumGranted ? ' 🔒' : ctraderEnvLabel ? ` (${ctraderEnvLabel.toUpperCase()})` : ''}
+              cTrader{!isCTraderGranted ? ' 🔒' : ctraderEnvLabel ? ` (${ctraderEnvLabel.toUpperCase()})` : ''}
             </button>
             <button
               type="button"
@@ -1468,8 +1488,8 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
         />
       )}
 
-      {/* Premium Use Access Gate Overlay (blurred preview when ungranted) */}
-      {!isPremiumGranted && (
+      {/* Charting Page Access Gate Overlay (blurred preview when ungranted or locked) */}
+      {!isChartingGranted && (
         <div className="absolute inset-0 z-50 flex items-center justify-center p-6 bg-slate-950/75 backdrop-blur-md">
           <div className={`max-w-md w-full p-8 rounded-3xl ${isLight ? 'bg-white border-slate-200' : 'bg-[#0d1320] border-slate-700/80'} border shadow-2xl text-center space-y-4 animate-in fade-in zoom-in-95 duration-200`}>
             <div className="w-14 h-14 rounded-2xl bg-amber-500/15 text-amber-500 flex items-center justify-center mx-auto shadow-lg">
@@ -1477,10 +1497,10 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
             </div>
             <div>
               <h3 className={`text-base font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                Premium Use Access Required
+                Charting Terminal Access Required
               </h3>
               <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} mt-1.5 leading-relaxed`}>
-                The Native Charting Terminal and cTrader Advanced Streaming are restricted to accounts with <strong>Premium Use</strong> access.
+                The Native Charting Terminal is currently locked. Accounts require <strong>Charting Page</strong> access to use this workspace.
               </p>
             </div>
             <div className="pt-2 flex flex-col gap-2">
@@ -1492,7 +1512,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({ onBa
                 Return to GreyAlpha Hub
               </button>
               <p className="text-[10px] text-slate-500">
-                Contact your administrator to grant Premium Use access.
+                Contact your administrator to grant Charting Page access.
               </p>
             </div>
           </div>

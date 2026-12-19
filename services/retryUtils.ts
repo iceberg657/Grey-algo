@@ -51,7 +51,30 @@ export async function initializeApiKey() {
             k10: (typeof process !== 'undefined' && process.env) ? (process.env.VITE_API_KEY_10 || process.env.API_KEY_10) : (typeof window !== 'undefined' && meta && meta.env) ? (meta.env.VITE_API_KEY_10 || meta.env.API_KEY_10) : undefined
         };
 
-        const isValid = (k: any) => typeof k === 'string' && k.trim().length > 5 && k !== 'undefined' && k !== 'null';
+        const isValid = (k: any) => {
+            if (typeof k !== 'string') return false;
+            const trimmed = k.trim();
+            if (trimmed.length <= 12) return false;
+            const lower = trimmed.toLowerCase();
+            return !(
+                lower === 'undefined' ||
+                lower === 'null' ||
+                lower.includes('placeholder') ||
+                lower.includes('your_') ||
+                lower.includes('your-') ||
+                lower.includes('insert_') ||
+                lower.includes('replace_') ||
+                lower.includes('enter_') ||
+                lower.includes('example') ||
+                lower.includes('dummy') ||
+                lower.includes('sample') ||
+                lower.includes('...') ||
+                trimmed.includes('${') ||
+                trimmed.includes('{{') ||
+                /\s/.test(trimmed) ||
+                /^[A-Z0-9_-]*_KEY$/i.test(trimmed)
+            );
+        };
         // Assign all valid env keys to KEYS
         Object.entries(envKeys).forEach(([key, val]) => {
             if (isValid(val)) (KEYS as any)[key] = (val as string).trim();
@@ -100,7 +123,11 @@ const K = {
 export async function getApiKey() {
     await initializeApiKey();
     const candidate = K.K9() || K.K1() || API_KEY || K.K2() || K.K3() || K.K4() || K.K5() || K.K6() || K.K7() || K.K8() || K.K10() || K.P() || '';
-    return (typeof candidate === 'string' && candidate.trim().length > 5) ? candidate.trim() : '';
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed.length <= 12 || /^[A-Z0-9_-]*_KEY$/i.test(trimmed) || trimmed.toLowerCase().includes('placeholder')) {
+        return '';
+    }
+    return trimmed;
 }
 
 // Helper to get unique keys from a list of potential keys
@@ -112,6 +139,7 @@ const getUniqueKeys = (keys: string[]) => {
 export const getAnalysisPool = () => getUniqueKeys([K.K1(), K.K2(), K.K3(), K.K4()]); 
 export const ANALYSIS_MODELS = [
     'gemini-4-hydrogen',
+    'gemini-helium',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
     'gemini-3.1-flash-lite',
@@ -132,6 +160,7 @@ export const getSniperPool = () => {
 };
 export const SNIPER_MODELS = [
     'auto-select',            // Auto Select
+    'gemini-helium',          // Model 8
     'gemini-4-hydrogen',      // Model 7
     'gemini-3.8-flash',       // Model 6
     'gemini-3.6-flash',       // Model 5
@@ -210,6 +239,13 @@ export const SNIPER_MODEL_CONFIGS: SniperModelOption[] = [
         sublabel: '',
         isGreen: true,
         color: 'emerald'
+    },
+    {
+        id: 'gemini-helium',
+        label: 'Model 8',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
     }
 ];
 
@@ -250,6 +286,10 @@ function findUnifiedModelIndex(modelId?: string): number {
     if (clean.includes('hydrogen') || clean.includes('gemini-4') || clean === 'model-7' || clean === 'model 7') {
         return 7;
     }
+    // Model 8: gemini-helium
+    if (clean.includes('helium') || clean === 'model-8' || clean === 'model 8') {
+        return 8;
+    }
     return -1;
 }
 
@@ -281,7 +321,8 @@ export const CHAT_MODELS = [
     'gemini-3.1-flash-lite',  // Model 4
     'gemini-3.6-flash',       // Model 5
     'gemini-3.8-flash',       // Model 6
-    'gemini-4-hydrogen'       // Model 7
+    'gemini-4-hydrogen',      // Model 7
+    'gemini-helium'           // Model 8
 ];
 
 export interface ChatModelOption {
@@ -360,6 +401,14 @@ export const CHAT_MODEL_CONFIGS: ChatModelOption[] = [
         id: 'gemini-4-hydrogen',
         label: 'Model 7',
         name: 'Model 7',
+        sublabel: '',
+        isGreen: true,
+        color: 'emerald'
+    },
+    {
+        id: 'gemini-helium',
+        label: 'Model 8',
+        name: 'Model 8',
         sublabel: '',
         isGreen: true,
         color: 'emerald'

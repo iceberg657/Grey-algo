@@ -70,6 +70,8 @@ const DESCRIPTIONS_FALLBACK: Record<string, string> = {
 
 export interface CTraderClientAuthContext {
   token: string;
+  refreshToken: string;
+  tokenExpiry: number;
   accountId: string;
   environment: string;
   clientId?: string;
@@ -78,9 +80,11 @@ export interface CTraderClientAuthContext {
 
 export function readStoredCTraderAuth(): CTraderClientAuthContext {
   if (typeof window === 'undefined') {
-    return { token: '', accountId: '', environment: 'demo' };
+    return { token: '', refreshToken: '', tokenExpiry: 0, accountId: '', environment: 'demo' };
   }
   let token = '';
+  let refreshToken = '';
+  let tokenExpiry = 0;
   let accountId = '';
   let environment = 'demo';
   let clientId = '';
@@ -88,6 +92,8 @@ export function readStoredCTraderAuth(): CTraderClientAuthContext {
 
   try {
     token = localStorage.getItem('ctrader_access_token') || '';
+    refreshToken = localStorage.getItem('ctrader_refresh_token') || '';
+    tokenExpiry = Number(localStorage.getItem('ctrader_token_expiry') || 0) || 0;
     accountId = localStorage.getItem('ctrader_account_id') || '';
     environment = localStorage.getItem('ctrader_environment') || 'demo';
     const rawSettings = localStorage.getItem('greyquant_user_settings');
@@ -98,7 +104,91 @@ export function readStoredCTraderAuth(): CTraderClientAuthContext {
     }
   } catch {}
 
-  return { token, accountId, environment, clientId, clientSecret };
+  return { token, refreshToken, tokenExpiry, accountId, environment, clientId, clientSecret };
+}
+
+export function persistRefreshedCTraderTokens(tokens?: {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresIn?: number;
+} | null): void {
+  if (typeof window === 'undefined' || !tokens?.accessToken) return;
+  try {
+    localStorage.setItem('ctrader_access_token', tokens.accessToken);
+    if (tokens.refreshToken) {
+      localStorage.setItem('ctrader_refresh_token', tokens.refreshToken);
+    }
+    if (Number.isFinite(Number(tokens.expiresIn)) && Number(tokens.expiresIn) > 0) {
+      localStorage.setItem('ctrader_token_expiry', String(Date.now() + Number(tokens.expiresIn) * 1000));
+    }
+  } catch {}
+}
+
+export function clearStoredCTraderTokens(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem('ctrader_access_token');
+    localStorage.removeItem('ctrader_refresh_token');
+    localStorage.removeItem('ctrader_token_expiry');
+  } catch {}
+}
+
+export function isCTraderTokenNearExpiry(tokenExpiry?: number): boolean {
+  if (!tokenExpiry || !Number.isFinite(tokenExpiry) || tokenExpiry <= 0) return false;
+  return Date.now() >= tokenExpiry - 5 * 60_000;
+}
+
+let inFlightCTraderRefresh: Promise<string | null> | null = null;
+let refreshCooldownUntil = 0;
+
+export async function refreshCTraderAccessToken(force = false): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  if (!force && Date.now() < refreshCooldownUntil) return null;
+  if (inFlightCTraderRefresh) return inFlightCTraderRefresh;
+
+  inFlightCTraderRefresh = (async () => {
+    const auth = readStoredCTraderAuth();
+    // If user had a local token without a refresh token, cannot refresh it locally
+    if (auth.token && !auth.refreshToken) {
+      return null;
+    }
+
+    try {
+      const res = await fetch('/api/ctrader/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refreshToken: auth.refreshToken || undefined,
+          previousAccessToken: auth.token || undefined,
+          clientId: auth.clientId || undefined,
+          clientSecret: auth.clientSecret || undefined,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.accessToken) {
+        persistRefreshedCTraderTokens(data);
+        refreshCooldownUntil = 0;
+        return String(data.accessToken);
+      }
+
+      if (res.status === 401 || data?.tokenExpired) {
+        if (auth.token) clearStoredCTraderTokens();
+        refreshCooldownUntil = Date.now() + 60_000;
+      } else {
+        refreshCooldownUntil = Date.now() + 15_000;
+      }
+      return null;
+    } catch {
+      refreshCooldownUntil = Date.now() + 15_000;
+      return null;
+    } finally {
+      inFlightCTraderRefresh = null;
+    }
+  })();
+
+  return inFlightCTraderRefresh;
 }
 
 export function isSyntheticChartSymbolBlocked(symbol: string): boolean {
@@ -136,11 +226,17 @@ export interface CTraderCatalogueResponse {
   accountBalance: number | null;
   accountCurrency: string;
   symbols: ChartInstrumentSpec[];
+  needsAuth?: boolean;
   error?: string;
 }
 
-export async function fetchCTraderCatalogue(): Promise<CTraderCatalogueResponse> {
-  const auth = readStoredCTraderAuth();
+export async function fetchCTraderCatalogue(retried = false): Promise<CTraderCatalogueResponse> {
+  let auth = readStoredCTraderAuth();
+  if (!retried && auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+    await refreshCTraderAccessToken();
+    auth = readStoredCTraderAuth();
+  }
+
   const url = new URL('/api/ctrader/symbols', window.location.origin);
   if (auth.accountId) url.searchParams.set('accountId', auth.accountId);
   if (auth.environment) url.searchParams.set('environment', auth.environment);
@@ -149,10 +245,23 @@ export async function fetchCTraderCatalogue(): Promise<CTraderCatalogueResponse>
 
   const headers: Record<string, string> = {};
   if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+  if (auth.refreshToken) headers['X-cTrader-Refresh-Token'] = auth.refreshToken;
 
   try {
     const res = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(18000) });
     const data = await res.json().catch(() => ({}));
+    if (data?.refreshedTokens?.accessToken) {
+      persistRefreshedCTraderTokens(data.refreshedTokens);
+    }
+
+    if (res.status === 401 && data?.tokenExpired && !retried) {
+      const renewed = await refreshCTraderAccessToken(true);
+      if (renewed) {
+        return fetchCTraderCatalogue(true);
+      }
+      if (auth.token) clearStoredCTraderTokens();
+    }
+
     if (!res.ok || !data?.connected) {
       return {
         connected: false,
@@ -161,6 +270,7 @@ export async function fetchCTraderCatalogue(): Promise<CTraderCatalogueResponse>
         accountBalance: null,
         accountCurrency: 'USD',
         symbols: [],
+        needsAuth: Boolean(data?.needsAuth || res.status === 401),
         error: data?.error || `cTrader account not connected (HTTP ${res.status})`,
       };
     }

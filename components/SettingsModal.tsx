@@ -8,6 +8,7 @@ import { derivStream } from '../services/derivStreamService';
 
 interface SettingsModalProps {
     onClose: () => void;
+    isCTraderLocked?: boolean;
 }
 
 const DEFAULT_SETTINGS: UserSettings = {
@@ -23,12 +24,18 @@ const DEFAULT_SETTINGS: UserSettings = {
     enableCTrader: false
 };
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose, isCTraderLocked }) => {
     const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
     const [saved, setSaved] = useState(false);
     const [tokenTestStatus, setTokenTestStatus] = useState<Record<string, { loading: boolean; status?: 'active' | 'error'; message?: string }>>({});
     const { user, userMetadata } = useAuthContext();
-    const isAdvancedStreamingGranted = userMetadata ? (userMetadata.role === 'admin' || userMetadata.access?.premiumUse === 'granted' || userMetadata.access?.advancedStreaming === 'granted') : false;
+    const isAdvancedStreamingGranted = Boolean(
+        !isCTraderLocked &&
+        userMetadata && (
+            userMetadata.role === 'admin' ||
+            (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
+        )
+    );
 
     const handleVerifyDerivToken = (tokenValue: string | undefined, key: string) => {
         const token = tokenValue?.trim();
@@ -579,7 +586,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onClose }) => {
                                                     Access Restricted
                                                 </p>
                                                 <p className="text-[10px] text-slate-600 dark:text-slate-400 mt-1 text-center px-4 max-w-xs">
-                                                    Premium Use (cTrader Streaming & Charting) is restricted to granted accounts.
+                                                    cTrader Streaming is restricted to accounts with granted cTrader Streaming access.
                                                 </p>
                                             </div>
                                             <div className="opacity-40 pointer-events-none select-none blur-[1px]">

@@ -1342,7 +1342,7 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
             models,
             async (modelId) => {
                 const isGemmaModel = modelId.toLowerCase().includes('gemma');
-                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4') || modelId.toLowerCase().includes('gemini-helium');
                 const isLiteModel = modelId.toLowerCase().includes('lite');
                 const config: any = {
                     maxOutputTokens: isGemmaModel ? 2048 : 8192,
@@ -1376,8 +1376,8 @@ Your primary directive is to **ELIMINATE FALSE REVERSAL TRAPS AND STOP-LOSS HUNT
                     };
                 }
 
-                const perModelServerTimeoutMs = 30000;
-                const perModelClientAbortMs = 36000;
+                const perModelServerTimeoutMs = isDeepThinking ? 38000 : 24000;
+                const perModelClientAbortMs = isDeepThinking ? 46000 : 32000;
                 let responseText = '';
                 let candidates = [];
                 let promptFeedback = null;
@@ -1650,7 +1650,7 @@ async function detectAssetFromImage(image: { data: string, mimeType: string }): 
         const response = await runWithModelFallback<{ text: string }>(
             orderedModels,
             async (modelId) => {
-                const isGemini4 = modelId.toLowerCase().includes('gemini-4');
+                const isGemini4 = modelId.toLowerCase().includes('gemini-4') || modelId.toLowerCase().includes('gemini-helium');
                 const config: any = { maxOutputTokens: 1024 };
                 if (!isGemini4) {
                     config.temperature = 0.1;
@@ -2430,7 +2430,7 @@ Return ONLY a JSON object matching the SniperDataSchema. Do NOT add any extra te
             models,
             async (modelId) => {
                 const isGemmaModel = modelId.toLowerCase().includes('gemma');
-                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4') || modelId.toLowerCase().includes('gemini-helium');
                 const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
                 const config: any = {
                     maxOutputTokens: isGemmaModel ? 2048 : 8192,
@@ -3242,7 +3242,7 @@ JSON Structure:
             models,
             async (modelId) => {
                 const isGemmaModel = modelId.toLowerCase().includes('gemma');
-                const isGemini4Model = modelId.toLowerCase().includes('gemini-4');
+                const isGemini4Model = modelId.toLowerCase().includes('gemini-4') || modelId.toLowerCase().includes('gemini-helium');
                 const isLite = modelId.toLowerCase().includes('lite');
                 const activePrompt = isGemmaModel ? compressPromptForGemma(prompt) : prompt;
                 const config: any = {
@@ -3277,8 +3277,8 @@ JSON Structure:
                     };
                 }
 
-                const perModelServerTimeoutMs = 30000;
-                const perModelClientAbortMs = 36000;
+                const perModelServerTimeoutMs = isDeepThinking ? 38000 : 24000;
+                const perModelClientAbortMs = isDeepThinking ? 46000 : 32000;
                 let text = '';
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), perModelClientAbortMs);
@@ -3967,7 +3967,7 @@ function extractJson(str: string): any {
 
 export async function getGeminiAnalysis(prompt: string): Promise<string> {
     const primaryModel = ANALYSIS_MODELS[0];
-    const isGemini4 = primaryModel.includes('gemini-4');
+    const isGemini4 = primaryModel.includes('gemini-4') || primaryModel.includes('gemini-helium');
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 95000);
     const config: any = { maxOutputTokens: 4096 };

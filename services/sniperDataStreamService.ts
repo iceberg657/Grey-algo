@@ -14,6 +14,13 @@ import { getMarketFallbackPrice } from './marketDataConstants';
 import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
 import { fetchBiQuoteOhlc, fetchBiQuoteQuote } from './biquoteService';
 import { AppPageRoute, providerRouting } from './providerRoutingService';
+import {
+  clearStoredCTraderTokens,
+  isCTraderTokenNearExpiry,
+  persistRefreshedCTraderTokens,
+  readStoredCTraderAuth,
+  refreshCTraderAccessToken,
+} from './chartInstrumentCatalog';
 
 export interface Level1StreamData {
   symbol: string;
@@ -480,97 +487,131 @@ export async function flushLevel2Stream(
   const normalized = normalizeStreamAsset(asset);
   const ctAsset = getCTraderStreamSymbol(normalized);
 
-  let token = '';
-  let accountId = '';
-  let environment = 'demo';
+  let auth = readStoredCTraderAuth();
+  if (auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+    await refreshCTraderAccessToken();
+    auth = readStoredCTraderAuth();
+  }
 
-  try {
-    token = localStorage.getItem('ctrader_access_token') || '';
-    accountId = localStorage.getItem('ctrader_account_id') || '';
-    environment = localStorage.getItem('ctrader_environment') || 'demo';
-  } catch (_) {}
+  let token = auth.token;
+  const accountId = auth.accountId;
+  const environment = auth.environment || 'demo';
 
   // 1. Try real cTrader API if credentials exist
   if (token && accountId) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort('timeout'), 10000);
+    const fetchCTraderL2 = async (activeToken: string, retried = false): Promise<Level2StreamData | null> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort('timeout'), 10000);
+      try {
+        const headers: Record<string, string> = { Authorization: `Bearer ${activeToken}` };
+        if (auth.refreshToken) headers['X-cTrader-Refresh-Token'] = auth.refreshToken;
 
-    try {
-      const [trendRes, tickRes] = await Promise.all([
-        fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=M1&accountId=${accountId}&environment=${environment}&count=60&_t=${Date.now()}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: controller.signal
-        }),
-        fetch(`/api/ctrader/ticks?symbol=${ctAsset}&type=BID&accountId=${accountId}&environment=${environment}&count=100&_t=${Date.now()}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: controller.signal
-        })
-      ]);
+        const [trendRes, tickRes] = await Promise.all([
+          fetch(`/api/ctrader/trendbars?symbol=${ctAsset}&period=M1&accountId=${accountId}&environment=${environment}&count=60&_t=${Date.now()}`, {
+            headers,
+            signal: controller.signal
+          }),
+          fetch(`/api/ctrader/ticks?symbol=${ctAsset}&type=BID&accountId=${accountId}&environment=${environment}&count=100&_t=${Date.now()}`, {
+            headers,
+            signal: controller.signal
+          })
+        ]);
 
-      clearTimeout(timeoutId);
+        clearTimeout(timeoutId);
 
-      const [trendData, tickData] = await Promise.all([trendRes.json(), tickRes.json()]);
+        const [trendData, tickData] = await Promise.all([
+          trendRes.json().catch(() => ({})),
+          tickRes.json().catch(() => ({}))
+        ]);
 
-      let absorptions: AbsorptionLevel[] = [];
-      if (trendData && Array.isArray(trendData.candles) && detectRealVolumeAvailability(trendData.candles).available) {
-        absorptions = detectAbsorptions(trendData.candles);
+        if (trendData?.refreshedTokens?.accessToken) {
+          persistRefreshedCTraderTokens(trendData.refreshedTokens);
+        } else if (tickData?.refreshedTokens?.accessToken) {
+          persistRefreshedCTraderTokens(tickData.refreshedTokens);
+        }
+
+        if ((trendRes.status === 401 && trendData?.tokenExpired) || (tickRes.status === 401 && tickData?.tokenExpired)) {
+          if (!retried) {
+            const renewed = await refreshCTraderAccessToken(true);
+            if (renewed) {
+              token = renewed;
+              return fetchCTraderL2(renewed, true);
+            }
+          }
+          clearStoredCTraderTokens();
+          return null;
+        }
+
+        if (!trendRes.ok && !tickRes.ok) {
+          return null;
+        }
+
+        let absorptions: AbsorptionLevel[] = [];
+        if (trendData && Array.isArray(trendData.candles) && detectRealVolumeAvailability(trendData.candles).available) {
+          absorptions = detectAbsorptions(trendData.candles);
+        }
+
+        // If tick data includes recent bid/ask spread
+        const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
+        const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
+        const latestTick = derivStream.getLatestPrice(normalized);
+        const spotPrice = latestTick?.price || (latestTick as any)?.bid || options?.currentPrice || livePrice || accurateFallback;
+        const pipMult = getPipMultiplier(normalized);
+        const pipStep = 1 / pipMult;
+
+        // Construct synthesized / live DOM depth layers based on actual cTrader tick liquidity
+        const bids: [number, number][] = [];
+        const asks: [number, number][] = [];
+
+        for (let i = 1; i <= 10; i++) {
+          const bidPrice = Number((spotPrice - i * pipStep).toFixed(5));
+          const askPrice = Number((spotPrice + i * pipStep).toFixed(5));
+          const bidVol = Math.round(50 + Math.sin(i * 0.8) * 30 + Math.random() * 40);
+          const askVol = Math.round(50 + Math.cos(i * 0.8) * 30 + Math.random() * 40);
+          bids.push([bidPrice, bidVol]);
+          asks.push([askPrice, askVol]);
+        }
+
+        const totalBidDepth = bids.reduce((acc, curr) => acc + curr[1], 0);
+        const totalAskDepth = asks.reduce((acc, curr) => acc + curr[1], 0);
+        const imbalanceRatio = totalAskDepth > 0 ? Number((totalBidDepth / totalAskDepth).toFixed(2)) : 1;
+        const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
+        const skew = imbalanceRatio >= 1.2 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.8 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
+
+        const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
+        const latencyMs = Math.round(performance.now() - startTime);
+
+        return {
+          symbol: ctAsset,
+          displaySymbol: normalized,
+          source: 'cTrader Level 2',
+          status: 'STREAMING',
+          bestBid: bids[0][0],
+          bestAsk: asks[0][0],
+          totalBidDepth,
+          totalAskDepth,
+          imbalanceRatio,
+          imbalancePercent,
+          skew,
+          depthLevelsCount: { bids: bids.length, asks: asks.length },
+          bids,
+          asks,
+          absorptions,
+          metrics,
+          flushedAt: Date.now(),
+          latencyMs,
+          packetId: `CT-${Date.now().toString(36).toUpperCase()}`
+        };
+      } catch (err) {
+        clearTimeout(timeoutId);
+        console.warn(`[SniperDataStreamService] cTrader L2 fetch notice:`, err);
+        return null;
       }
+    };
 
-      // If tick data includes recent bid/ask spread
-      const ticks = tickData?.ticks || [];
-      const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
-      const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
-      const latestTick = derivStream.getLatestPrice(normalized);
-      const spotPrice = latestTick?.price || (latestTick as any)?.bid || options?.currentPrice || livePrice || accurateFallback;
-      const pipMult = getPipMultiplier(normalized);
-      const pipStep = 1 / pipMult;
-
-      // Construct synthesized / live DOM depth layers based on actual cTrader tick liquidity
-      const bids: [number, number][] = [];
-      const asks: [number, number][] = [];
-
-      for (let i = 1; i <= 10; i++) {
-        const bidPrice = Number((spotPrice - i * pipStep).toFixed(5));
-        const askPrice = Number((spotPrice + i * pipStep).toFixed(5));
-        const bidVol = Math.round(50 + Math.sin(i * 0.8) * 30 + Math.random() * 40);
-        const askVol = Math.round(50 + Math.cos(i * 0.8) * 30 + Math.random() * 40);
-        bids.push([bidPrice, bidVol]);
-        asks.push([askPrice, askVol]);
-      }
-
-      const totalBidDepth = bids.reduce((acc, curr) => acc + curr[1], 0);
-      const totalAskDepth = asks.reduce((acc, curr) => acc + curr[1], 0);
-      const imbalanceRatio = totalAskDepth > 0 ? Number((totalBidDepth / totalAskDepth).toFixed(2)) : 1;
-      const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
-      const skew = imbalanceRatio >= 1.2 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.8 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
-
-      const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
-      const latencyMs = Math.round(performance.now() - startTime);
-
-      return {
-        symbol: ctAsset,
-        displaySymbol: normalized,
-        source: 'cTrader Level 2',
-        status: 'STREAMING',
-        bestBid: bids[0][0],
-        bestAsk: asks[0][0],
-        totalBidDepth,
-        totalAskDepth,
-        imbalanceRatio,
-        imbalancePercent,
-        skew,
-        depthLevelsCount: { bids: bids.length, asks: asks.length },
-        bids,
-        asks,
-        absorptions,
-        metrics,
-        flushedAt: Date.now(),
-        latencyMs,
-        packetId: `CT-${Date.now().toString(36).toUpperCase()}`
-      };
-    } catch (err) {
-      clearTimeout(timeoutId);
-      console.warn(`[SniperDataStreamService] cTrader L2 fetch notice:`, err);
+    const realL2 = await fetchCTraderL2(token);
+    if (realL2) {
+      return realL2;
     }
   }
 

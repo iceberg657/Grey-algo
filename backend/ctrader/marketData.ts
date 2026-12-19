@@ -1,7 +1,15 @@
 import { Request, Response } from 'express';
 import { CTraderWSClient, CTRADER_PAYLOAD, CTRADER_TRENDBAR_PERIOD, getPeriodApproxMs } from './wsClient.js';
 import { ctraderSessionPool, type CTraderSessionCredentials, type PooledLiveSubscriptionHandle } from './sessionPool.js';
-import { cachedSingleFlight } from '../utils/trafficController.js';
+import { cachedSingleFlight, clearCachePrefix } from '../utils/trafficController.js';
+import {
+  clearExpiredCTraderTokenMark,
+  getEffectiveCTraderToken,
+  isCTraderTokenExpiredError,
+  isKnownExpiredCTraderToken,
+  markCTraderTokenExpired,
+  tryRecoverCTraderAccessToken,
+} from './refresh.js';
 
 export type CanonicalSymbolCategory =
   | 'Forex - Major'
@@ -248,14 +256,18 @@ async function detectAccountEnvironment(
           if (matching) {
             return matching.isLive ? 'live' : 'demo';
           }
-        } catch (_) {
+        } catch (err: any) {
           try {
             await wsClient.close();
           } catch (_) {}
+          if (isCTraderTokenExpiredError(err)) {
+            throw err;
+          }
         }
       }
       return null;
-    }
+    },
+    { isValid: (v) => v !== null }
   );
 }
 
@@ -288,6 +300,18 @@ export async function getOrDetectEnvironment(
   return fallbackEnv;
 }
 
+export interface ResolvedCTraderAuth {
+  ok: true;
+  creds: CTraderSessionCredentials;
+  environment: 'live' | 'demo';
+  usingSystemToken: boolean;
+  refreshToken?: string;
+}
+
+export type ResolveCTraderAuthResult =
+  | ResolvedCTraderAuth
+  | { ok: false; status: number; error: string; tokenExpired?: boolean; needsAuth?: boolean };
+
 export async function resolveCredentialsFromParams(params: {
   authHeader?: string;
   queryToken?: string;
@@ -295,15 +319,17 @@ export async function resolveCredentialsFromParams(params: {
   queryEnvironment?: string;
   queryClientId?: string;
   queryClientSecret?: string;
-}): Promise<{ ok: true; creds: CTraderSessionCredentials; environment: 'live' | 'demo' } | { ok: false; status: number; error: string }> {
-  let token = params.authHeader?.startsWith('Bearer ')
+  refreshToken?: string;
+}): Promise<ResolveCTraderAuthResult> {
+  let rawToken = params.authHeader?.startsWith('Bearer ')
     ? params.authHeader.slice(7).trim()
     : params.authHeader?.trim();
-  if (!token) token = params.queryToken?.trim();
-  if (!token) token = process.env.CTRADER_ACCESS_TOKEN;
+  if (!rawToken) rawToken = params.queryToken?.trim();
+  const usingSystemToken = !rawToken;
+  if (!rawToken) rawToken = process.env.CTRADER_ACCESS_TOKEN;
 
-  if (!token) {
-    return { ok: false, status: 401, error: 'Missing cTrader access token. Authorize cTrader in Settings.' };
+  if (!rawToken) {
+    return { ok: false, status: 401, needsAuth: true, error: 'Missing cTrader access token. Authorize cTrader in Settings.' };
   }
 
   const clientId = params.queryClientId?.trim() || process.env.CTRADER_CLIENT_ID;
@@ -322,12 +348,70 @@ export async function resolveCredentialsFromParams(params: {
     return { ok: false, status: 400, error: 'Invalid cTrader Account ID.' };
   }
 
-  const environment = await getOrDetectEnvironment(clientId, clientSecret, token, accountId, params.queryEnvironment);
+  const effective = getEffectiveCTraderToken(rawToken, usingSystemToken);
+  let token = effective.token;
+  let refreshToken = params.refreshToken?.trim() || (usingSystemToken ? process.env.CTRADER_REFRESH_TOKEN?.trim() : undefined);
+
+  if (isKnownExpiredCTraderToken(token)) {
+    const recovered = await tryRecoverCTraderAccessToken({
+      expiredAccessToken: token,
+      refreshToken,
+      clientId,
+      clientSecret,
+      usingSystemToken,
+    });
+    if (recovered?.accessToken) {
+      token = recovered.accessToken;
+      refreshToken = recovered.refreshToken;
+    } else {
+      return {
+        ok: false,
+        status: 401,
+        needsAuth: true,
+        tokenExpired: true,
+        error: 'cTrader access token expired. Please re-authorize cTrader in Settings or switch to BiQuote.',
+      };
+    }
+  }
+
+  let environment: 'live' | 'demo';
+  try {
+    environment = await getOrDetectEnvironment(clientId, clientSecret, token, accountId, params.queryEnvironment);
+  } catch (err: any) {
+    if (isCTraderTokenExpiredError(err)) {
+      const recovered = await tryRecoverCTraderAccessToken({
+        expiredAccessToken: token,
+        refreshToken,
+        clientId,
+        clientSecret,
+        usingSystemToken,
+      });
+      if (recovered?.accessToken) {
+        token = recovered.accessToken;
+        refreshToken = recovered.refreshToken;
+        environment = await getOrDetectEnvironment(clientId, clientSecret, token, accountId, params.queryEnvironment);
+      } else {
+        markCTraderTokenExpired(token, err?.message);
+        return {
+          ok: false,
+          status: 401,
+          needsAuth: true,
+          tokenExpired: true,
+          error: 'cTrader access token expired. Please re-authorize cTrader in Settings or switch to BiQuote.',
+        };
+      }
+    } else {
+      environment = 'demo';
+    }
+  }
+
   const host = environment === 'live' ? 'live.ctraderapi.com' : 'demo.ctraderapi.com';
 
   return {
     ok: true,
     environment,
+    usingSystemToken,
+    refreshToken,
     creds: {
       host,
       accountId,
@@ -336,6 +420,52 @@ export async function resolveCredentialsFromParams(params: {
       clientSecret,
     },
   };
+}
+
+async function runWithCTraderRecovery<T>(
+  authRes: ResolvedCTraderAuth,
+  operation: (creds: CTraderSessionCredentials) => Promise<T>
+): Promise<{ result: T; refreshedCreds?: CTraderSessionCredentials; refreshedTokens?: { accessToken: string; refreshToken: string; expiresIn: number } }> {
+  try {
+    const result = await operation(authRes.creds);
+    clearExpiredCTraderTokenMark(authRes.creds.accessToken);
+    return { result };
+  } catch (err: any) {
+    if (!isCTraderTokenExpiredError(err)) {
+      throw err;
+    }
+
+    await ctraderSessionPool.invalidateToken(authRes.creds.accessToken);
+    clearCachePrefix(`ctrader:symbolsBundle:${authRes.creds.host}:${authRes.creds.accountId}`);
+
+    const recovered = await tryRecoverCTraderAccessToken({
+      expiredAccessToken: authRes.creds.accessToken,
+      refreshToken: authRes.refreshToken,
+      clientId: authRes.creds.clientId,
+      clientSecret: authRes.creds.clientSecret,
+      usingSystemToken: authRes.usingSystemToken,
+    });
+
+    if (!recovered?.accessToken) {
+      markCTraderTokenExpired(authRes.creds.accessToken, err?.message);
+      throw err;
+    }
+
+    const nextCreds: CTraderSessionCredentials = {
+      ...authRes.creds,
+      accessToken: recovered.accessToken,
+    };
+    const result = await operation(nextCreds);
+    return {
+      result,
+      refreshedCreds: nextCreds,
+      refreshedTokens: {
+        accessToken: recovered.accessToken,
+        refreshToken: recovered.refreshToken,
+        expiresIn: recovered.expiresIn,
+      },
+    };
+  }
 }
 
 export interface EnrichedCTraderSymbol {
@@ -493,14 +623,23 @@ export const ctraderSymbolsHandler = async (req: Request, res: Response) => {
     queryEnvironment: req.query.environment as string,
     queryClientId: req.query.clientId as string,
     queryClientSecret: req.query.clientSecret as string,
+    refreshToken: (req.headers['x-ctrader-refresh-token'] as string) || (req.query.refreshToken as string),
   });
 
   if (authRes.ok === false) {
-    return res.status(authRes.status).json({ connected: false, error: authRes.error, symbols: [] });
+    return res.status(authRes.status).json({
+      connected: false,
+      needsAuth: Boolean(authRes.needsAuth),
+      tokenExpired: Boolean(authRes.tokenExpired),
+      error: authRes.error,
+      symbols: [],
+    });
   }
 
   try {
-    const bundle = await getAccountSymbolsBundle(authRes.creds, authRes.environment);
+    const { result: bundle, refreshedTokens } = await runWithCTraderRecovery(authRes, (creds) =>
+      getAccountSymbolsBundle(creds, authRes.environment)
+    );
     return res.json({
       connected: true,
       accountId: bundle.accountId,
@@ -510,12 +649,20 @@ export const ctraderSymbolsHandler = async (req: Request, res: Response) => {
       leverageInCents: bundle.leverageInCents,
       totalCount: bundle.symbols.length,
       symbols: bundle.symbols,
+      ...(refreshedTokens ? { refreshedTokens } : {}),
     });
   } catch (err: any) {
-    console.warn('[cTrader] Symbols discovery error:', err?.message || err);
-    return res.status(502).json({
+    const expired = isCTraderTokenExpiredError(err);
+    if (!expired) {
+      console.warn('[cTrader] Symbols discovery error:', err?.message || err);
+    }
+    return res.status(expired ? 401 : 502).json({
       connected: false,
-      error: err?.message || 'Failed to discover symbols from cTrader account.',
+      needsAuth: expired,
+      tokenExpired: expired,
+      error: expired
+        ? 'cTrader access token expired. Please re-authorize cTrader in Settings.'
+        : err?.message || 'Failed to discover symbols from cTrader account.',
       symbols: [],
     });
   }
@@ -594,10 +741,16 @@ export const ctraderTrendbarsHandler = async (req: Request, res: Response) => {
     queryEnvironment: req.query.environment as string,
     queryClientId: req.query.clientId as string,
     queryClientSecret: req.query.clientSecret as string,
+    refreshToken: (req.headers['x-ctrader-refresh-token'] as string) || (req.query.refreshToken as string),
   });
 
   if (authRes.ok === false) {
-    return res.status(authRes.status).json({ error: authRes.error, candles: [] });
+    return res.status(authRes.status).json({
+      error: authRes.error,
+      needsAuth: Boolean(authRes.needsAuth),
+      tokenExpired: Boolean(authRes.tokenExpired),
+      candles: [],
+    });
   }
 
   const symbol = String(req.query.symbol || '').trim();
@@ -640,46 +793,47 @@ export const ctraderTrendbarsHandler = async (req: Request, res: Response) => {
   const cacheKey = `ctrader:trendbars:${authRes.creds.host}:${authRes.creds.accountId}:${symbol}:${period}:${Math.floor(targetFromMs / 60000)}:${Math.floor(reqToMs / 60000)}:${reqCount || 'win'}`;
 
   try {
-    const result = await cachedSingleFlight(
-      cacheKey,
-      8000,
-      30000,
-      async () => {
-        const bundle = await getAccountSymbolsBundle(authRes.creds, authRes.environment);
-        const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
-        if (!sym) {
-          return { notFound: true };
-        }
+    const recoveredCall = await runWithCTraderRecovery(authRes, (activeCreds) =>
+      cachedSingleFlight(
+        cacheKey,
+        8000,
+        30000,
+        async () => {
+          const bundle = await getAccountSymbolsBundle(activeCreds, authRes.environment);
+          const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
+          if (!sym) {
+            return { notFound: true };
+          }
 
-        const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
-        const session = ctraderSessionPool.getSession(authRes.creds);
+          const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
+          const session = ctraderSessionPool.getSession(activeCreds);
 
-        // Max safe window per GET_TRENDBARS_REQ to stay comfortably below cTrader's bar/range cap
-        const chunkMsByPeriod: Record<number, number> = {
-          [CTRADER_TRENDBAR_PERIOD.M1]: 5 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.M3]: 12 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.M5]: 20 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.M15]: 45 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.M30]: 90 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.H1]: 190 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.H4]: 365 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.D1]: 1000 * 86400_000,
-          [CTRADER_TRENDBAR_PERIOD.W1]: 2000 * 86400_000,
-        };
-        const chunkSpanMs = chunkMsByPeriod[periodEnum] || 45 * 86400_000;
-        const maxChunks = 6;
+          // Max safe window per GET_TRENDBARS_REQ to stay comfortably below cTrader's bar/range cap
+          const chunkMsByPeriod: Record<number, number> = {
+            [CTRADER_TRENDBAR_PERIOD.M1]: 5 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.M3]: 12 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.M5]: 20 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.M15]: 45 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.M30]: 90 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.H1]: 190 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.H4]: 365 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.D1]: 1000 * 86400_000,
+            [CTRADER_TRENDBAR_PERIOD.W1]: 2000 * 86400_000,
+          };
+          const chunkSpanMs = chunkMsByPeriod[periodEnum] || 45 * 86400_000;
+          const maxChunks = 6;
 
-        const barMap = new Map<number, any>();
-        let cursorToMs = reqToMs;
-        let hasMore = false;
+          const barMap = new Map<number, any>();
+          let cursorToMs = reqToMs;
+          let hasMore = false;
 
-        await session.runRequest(async (wsClient) => {
-          for (let chunkIdx = 0; chunkIdx < maxChunks && cursorToMs > targetFromMs; chunkIdx++) {
-            const chunkFromMs = Math.max(targetFromMs, cursorToMs - chunkSpanMs);
-            const resp = await wsClient.getTrendbars(authRes.creds.accountId, sym.symbolId, periodEnum, {
-              fromTimestamp: chunkFromMs,
-              toTimestamp: cursorToMs,
-            });
+          await session.runRequest(async (wsClient) => {
+            for (let chunkIdx = 0; chunkIdx < maxChunks && cursorToMs > targetFromMs; chunkIdx++) {
+              const chunkFromMs = Math.max(targetFromMs, cursorToMs - chunkSpanMs);
+              const resp = await wsClient.getTrendbars(activeCreds.accountId, sym.symbolId, periodEnum, {
+                fromTimestamp: chunkFromMs,
+                toTimestamp: cursorToMs,
+              });
 
             const rawBars = Array.isArray(resp?.trendbar) ? resp.trendbar : [];
             let minEpochInChunk = Infinity;
@@ -723,16 +877,27 @@ export const ctraderTrendbarsHandler = async (req: Request, res: Response) => {
           volumeAvailable: true,
         };
       }
-    );
+    ));
 
+    const result = recoveredCall.result;
     if ((result as any)?.notFound) {
       return res.status(404).json({ error: `Symbol ${symbol} not found in cTrader account.`, candles: [] });
     }
-    return res.json(result);
+    return res.json({
+      ...(result as any),
+      ...(recoveredCall.refreshedTokens ? { refreshedTokens: recoveredCall.refreshedTokens } : {}),
+    });
   } catch (e: any) {
-    console.warn('[cTrader] Trendbars error:', e?.message || e);
-    return res.status(502).json({
-      error: e?.message || 'Failed to fetch historical candles from cTrader.',
+    const expired = isCTraderTokenExpiredError(e);
+    if (!expired) {
+      console.warn('[cTrader] Trendbars error:', e?.message || e);
+    }
+    return res.status(expired ? 401 : 502).json({
+      error: expired
+        ? 'cTrader access token expired. Please re-authorize cTrader in Settings or switch to BiQuote.'
+        : e?.message || 'Failed to fetch historical candles from cTrader.',
+      needsAuth: expired,
+      tokenExpired: expired,
       candles: [],
     });
   }
@@ -776,10 +941,16 @@ export const ctraderTickHistoryHandler = async (req: Request, res: Response) => 
     queryEnvironment: req.query.environment as string,
     queryClientId: req.query.clientId as string,
     queryClientSecret: req.query.clientSecret as string,
+    refreshToken: (req.headers['x-ctrader-refresh-token'] as string) || (req.query.refreshToken as string),
   });
 
   if (authRes.ok === false) {
-    return res.status(authRes.status).json({ error: authRes.error, ticks: [] });
+    return res.status(authRes.status).json({
+      error: authRes.error,
+      needsAuth: Boolean(authRes.needsAuth),
+      tokenExpired: Boolean(authRes.tokenExpired),
+      ticks: [],
+    });
   }
 
   const symbol = String(req.query.symbol || '').trim();
@@ -796,46 +967,59 @@ export const ctraderTickHistoryHandler = async (req: Request, res: Response) => 
     : toTs - 2 * 3600_000;
 
   try {
-    const data = await cachedSingleFlight(
-      `ctrader:ticks:${authRes.creds.host}:${authRes.creds.accountId}:${symbol}:${typeParam}:${Math.floor(fromTs / 10000)}:${Math.floor(toTs / 10000)}`,
-      3000,
-      15000,
-      async () => {
-        const bundle = await getAccountSymbolsBundle(authRes.creds, authRes.environment);
-        const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
-        if (!sym) {
-          return { notFound: true };
+    const recoveredCall = await runWithCTraderRecovery(authRes, (activeCreds) =>
+      cachedSingleFlight(
+        `ctrader:ticks:${activeCreds.host}:${activeCreds.accountId}:${symbol}:${typeParam}:${Math.floor(fromTs / 10000)}:${Math.floor(toTs / 10000)}`,
+        3000,
+        15000,
+        async () => {
+          const bundle = await getAccountSymbolsBundle(activeCreds, authRes.environment);
+          const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
+          if (!sym) {
+            return { notFound: true };
+          }
+          const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
+          const tickType = typeParam === 'ASK' ? 2 : 1;
+          const side: 'BID' | 'ASK' = typeParam === 'ASK' ? 'ASK' : 'BID';
+          const session = ctraderSessionPool.getSession(activeCreds);
+
+          const resp = await session.runRequest((wsClient) =>
+            wsClient.getTickData(activeCreds.accountId, sym.symbolId, tickType, fromTs, toTs)
+          );
+          const rawTickData = Array.isArray(resp?.tickData) ? resp.tickData : [];
+          const ticks = decodeTickArray(rawTickData, digits, side);
+
+          return {
+            notFound: false,
+            symbol: sym.symbolName,
+            digits,
+            hasMore: Boolean(resp?.hasMore),
+            tickData: rawTickData,
+            ticks,
+          };
         }
-        const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
-        const tickType = typeParam === 'ASK' ? 2 : 1;
-        const side: 'BID' | 'ASK' = typeParam === 'ASK' ? 'ASK' : 'BID';
-        const session = ctraderSessionPool.getSession(authRes.creds);
-
-        const resp = await session.runRequest((wsClient) =>
-          wsClient.getTickData(authRes.creds.accountId, sym.symbolId, tickType, fromTs, toTs)
-        );
-        const rawTickData = Array.isArray(resp?.tickData) ? resp.tickData : [];
-        const ticks = decodeTickArray(rawTickData, digits, side);
-
-        return {
-          notFound: false,
-          symbol: sym.symbolName,
-          digits,
-          hasMore: Boolean(resp?.hasMore),
-          tickData: rawTickData,
-          ticks,
-        };
-      }
+      )
     );
 
+    const data = recoveredCall.result;
     if ((data as any)?.notFound) {
       return res.status(404).json({ error: `Symbol ${symbol} not found in cTrader.`, ticks: [] });
     }
-    return res.json(data);
+    return res.json({
+      ...(data as any),
+      ...(recoveredCall.refreshedTokens ? { refreshedTokens: recoveredCall.refreshedTokens } : {}),
+    });
   } catch (e: any) {
-    console.warn('[cTrader] Tick history error:', e?.message || e);
-    return res.status(502).json({
-      error: e?.message || 'Failed to fetch tick history from cTrader.',
+    const expired = isCTraderTokenExpiredError(e);
+    if (!expired) {
+      console.warn('[cTrader] Tick history error:', e?.message || e);
+    }
+    return res.status(expired ? 401 : 502).json({
+      error: expired
+        ? 'cTrader access token expired. Please re-authorize cTrader in Settings or switch to BiQuote.'
+        : e?.message || 'Failed to fetch tick history from cTrader.',
+      needsAuth: expired,
+      tokenExpired: expired,
       ticks: [],
     });
   }
@@ -852,11 +1036,16 @@ export const ctraderStreamHandler = async (req: Request, res: Response) => {
     queryEnvironment: req.query.environment as string,
     queryClientId: req.query.clientId as string,
     queryClientSecret: req.query.clientSecret as string,
+    refreshToken: (req.headers['x-ctrader-refresh-token'] as string) || (req.query.refreshToken as string),
   });
 
   const symbolsStr = String(req.query.symbols || '').trim();
   if (authRes.ok === false) {
-    return res.status(authRes.status).json({ error: authRes.error });
+    return res.status(authRes.status).json({
+      error: authRes.error,
+      needsAuth: Boolean(authRes.needsAuth),
+      tokenExpired: Boolean(authRes.tokenExpired),
+    });
   }
   if (!symbolsStr) {
     return res.status(400).json({ error: 'Missing required parameter: symbols' });
@@ -865,28 +1054,34 @@ export const ctraderStreamHandler = async (req: Request, res: Response) => {
   const periodStr = req.query.period ? String(req.query.period) : '';
   const symbols = symbolsStr.split(',').map((s) => s.trim()).filter(Boolean);
 
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
+  let sseStarted = false;
+  const startSseHeaders = () => {
+    if (sseStarted || res.headersSent) return;
+    sseStarted = true;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+  };
 
   const safeWrite = (payload: string) => {
     if (!res.writableEnded && !res.destroyed) {
+      startSseHeaders();
       res.write(payload);
     }
   };
 
-  const heartbeatInterval = setInterval(() => {
-    safeWrite(': ping\n\n');
-  }, 15000);
-
+  let heartbeatInterval: NodeJS.Timeout | null = null;
   let handle: PooledLiveSubscriptionHandle | null = null;
   let isClosed = false;
 
   const cleanup = async () => {
     if (isClosed) return;
     isClosed = true;
-    clearInterval(heartbeatInterval);
+    if (heartbeatInterval) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = null;
+    }
     if (handle) {
       try {
         await handle.unsubscribe();
@@ -900,98 +1095,124 @@ export const ctraderStreamHandler = async (req: Request, res: Response) => {
   });
 
   try {
-    const bundle = await getAccountSymbolsBundle(authRes.creds, authRes.environment);
-    const symbolIdToDetails = new Map<number, { name: string; original: string; digits: number }>();
-    const validSymbolIds: number[] = [];
+    const recoveredCall = await runWithCTraderRecovery(authRes, async (activeCreds) => {
+      const bundle = await getAccountSymbolsBundle(activeCreds, authRes.environment);
+      const symbolIdToDetails = new Map<number, { name: string; original: string; digits: number }>();
+      const validSymbolIds: number[] = [];
 
-    for (const reqSym of symbols) {
-      const sym = resolveSymbolFuzzy(reqSym, bundle.symbols) || resolveSymbolFuzzy(reqSym, bundle.rawSymbols);
-      if (sym && !symbolIdToDetails.has(sym.symbolId)) {
-        validSymbolIds.push(sym.symbolId);
-        symbolIdToDetails.set(sym.symbolId, {
-          name: sym.symbolName,
-          original: reqSym,
-          digits: Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5,
-        });
+      for (const reqSym of symbols) {
+        const sym = resolveSymbolFuzzy(reqSym, bundle.symbols) || resolveSymbolFuzzy(reqSym, bundle.rawSymbols);
+        if (sym && !symbolIdToDetails.has(sym.symbolId)) {
+          validSymbolIds.push(sym.symbolId);
+          symbolIdToDetails.set(sym.symbolId, {
+            name: sym.symbolName,
+            original: reqSym,
+            digits: Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5,
+          });
+        }
       }
-    }
 
-    if (validSymbolIds.length === 0) {
+      if (validSymbolIds.length === 0) {
+        return { empty: true as const };
+      }
+
+      const trendbars: Array<{ symbolId: number; period: number }> = [];
+      if (periodStr) {
+        const { periodEnum } = mapPeriodString(periodStr);
+        for (const sid of validSymbolIds) {
+          trendbars.push({ symbolId: sid, period: periodEnum });
+        }
+      }
+
+      const session = ctraderSessionPool.getSession(activeCreds);
+      const liveHandle = await session.subscribeLive({
+        symbolIds: validSymbolIds,
+        trendbars,
+        onStatus: (status, err) => {
+          if (isClosed) return;
+          safeWrite(`data: ${JSON.stringify({ type: 'status', status, error: err })}\n\n`);
+        },
+        onMessage: (msg: any) => {
+          if (isClosed) return;
+          const pt = msg.payloadType;
+          const payload = msg.payload || msg;
+
+          if (pt === CTRADER_PAYLOAD.SPOT_EVENT) {
+            const details = symbolIdToDetails.get(Number(payload.symbolId));
+            if (!details) return;
+            const bidDecimal = payload.bid !== undefined ? decodeCTraderPrice(payload.bid, details.digits) : null;
+            const askDecimal = payload.ask !== undefined ? decodeCTraderPrice(payload.ask, details.digits) : null;
+
+            if (bidDecimal !== null || askDecimal !== null) {
+              safeWrite(
+                `data: ${JSON.stringify({
+                  type: 'spot',
+                  data: {
+                    symbol: details.original || details.name,
+                    symbolName: details.name,
+                    bid: payload.bid,
+                    ask: payload.ask,
+                    bidDecimal,
+                    askDecimal,
+                    timestamp: payload.timestamp || Date.now(),
+                  },
+                })}\n\n`
+              );
+            }
+
+            if (Array.isArray(payload.trendbar) && payload.trendbar.length > 0) {
+              for (const tb of payload.trendbar) {
+                const decoded = decodeRawTrendbar(tb, details.digits);
+                safeWrite(
+                  `data: ${JSON.stringify({
+                    type: 'trendbar',
+                    data: {
+                      symbol: details.original || details.name,
+                      symbolName: details.name,
+                      period: tb.period,
+                      ...decoded,
+                      time: decoded.epoch,
+                    },
+                  })}\n\n`
+                );
+              }
+            }
+          }
+        },
+      });
+      return { empty: false as const, liveHandle };
+    });
+
+    if (recoveredCall.result.empty) {
       safeWrite(`data: ${JSON.stringify({ type: 'error', error: 'Requested symbols not found in cTrader' })}\n\n`);
       if (!res.writableEnded) res.end();
       await cleanup();
       return;
     }
 
-    const trendbars: Array<{ symbolId: number; period: number }> = [];
-    if (periodStr) {
-      const { periodEnum } = mapPeriodString(periodStr);
-      for (const sid of validSymbolIds) {
-        trendbars.push({ symbolId: sid, period: periodEnum });
-      }
-    }
-
-    const session = ctraderSessionPool.getSession(authRes.creds);
-    handle = await session.subscribeLive({
-      symbolIds: validSymbolIds,
-      trendbars,
-      onStatus: (status, err) => {
-        if (isClosed) return;
-        safeWrite(`data: ${JSON.stringify({ type: 'status', status, error: err })}\n\n`);
-      },
-      onMessage: (msg: any) => {
-        if (isClosed) return;
-        const pt = msg.payloadType;
-        const payload = msg.payload || msg;
-
-        if (pt === CTRADER_PAYLOAD.SPOT_EVENT) {
-          const details = symbolIdToDetails.get(Number(payload.symbolId));
-          if (!details) return;
-          const bidDecimal = payload.bid !== undefined ? decodeCTraderPrice(payload.bid, details.digits) : null;
-          const askDecimal = payload.ask !== undefined ? decodeCTraderPrice(payload.ask, details.digits) : null;
-
-          if (bidDecimal !== null || askDecimal !== null) {
-            safeWrite(
-              `data: ${JSON.stringify({
-                type: 'spot',
-                data: {
-                  symbol: details.original || details.name,
-                  symbolName: details.name,
-                  bid: payload.bid,
-                  ask: payload.ask,
-                  bidDecimal,
-                  askDecimal,
-                  timestamp: payload.timestamp || Date.now(),
-                },
-              })}\n\n`
-            );
-          }
-
-          if (Array.isArray(payload.trendbar) && payload.trendbar.length > 0) {
-            for (const tb of payload.trendbar) {
-              const decoded = decodeRawTrendbar(tb, details.digits);
-              safeWrite(
-                `data: ${JSON.stringify({
-                  type: 'trendbar',
-                  data: {
-                    symbol: details.original || details.name,
-                    symbolName: details.name,
-                    period: tb.period,
-                    ...decoded,
-                    time: decoded.epoch,
-                  },
-                })}\n\n`
-              );
-            }
-          }
-        }
-      },
-    });
-
-    safeWrite(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+    handle = recoveredCall.result.liveHandle;
+    startSseHeaders();
+    heartbeatInterval = setInterval(() => {
+      safeWrite(': ping\n\n');
+    }, 15000);
+    safeWrite(`data: ${JSON.stringify({ type: 'connected', ...(recoveredCall.refreshedTokens ? { refreshedTokens: recoveredCall.refreshedTokens } : {}) })}\n\n`);
   } catch (e: any) {
-    console.warn('[cTrader] Stream error:', e?.message || e);
-    safeWrite(`data: ${JSON.stringify({ type: 'error', error: e?.message || 'cTrader stream error' })}\n\n`);
+    const expired = isCTraderTokenExpiredError(e);
+    if (!expired) {
+      console.warn('[cTrader] Stream error:', e?.message || e);
+    }
+    const errMessage = expired
+      ? 'cTrader access token expired. Please re-authorize cTrader in Settings.'
+      : e?.message || 'cTrader stream error';
+    if (!res.headersSent) {
+      await cleanup();
+      return res.status(expired ? 401 : 502).json({
+        error: errMessage,
+        needsAuth: expired,
+        tokenExpired: expired,
+      });
+    }
+    safeWrite(`data: ${JSON.stringify({ type: 'error', error: errMessage, needsAuth: expired, tokenExpired: expired })}\n\n`);
     if (!res.writableEnded) res.end();
     await cleanup();
   }
@@ -1045,93 +1266,110 @@ export async function handleCTraderWebSocketClient(ws: any) {
         queryEnvironment: cmd.environment,
         queryClientId: cmd.clientId,
         queryClientSecret: cmd.clientSecret,
+        refreshToken: cmd.refreshToken,
       });
 
       if (authRes.ok === false) {
         if (ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'error', error: authRes.error, needsAuth: authRes.status === 401 }));
+          ws.send(JSON.stringify({
+            type: 'error',
+            error: authRes.error,
+            needsAuth: Boolean(authRes.needsAuth || authRes.status === 401),
+            tokenExpired: Boolean(authRes.tokenExpired),
+          }));
         }
         return;
       }
 
       try {
-        const bundle = await getAccountSymbolsBundle(authRes.creds, authRes.environment);
-        const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
-        if (!sym) {
+        const recoveredCall = await runWithCTraderRecovery(authRes, async (activeCreds) => {
+          const bundle = await getAccountSymbolsBundle(activeCreds, authRes.environment);
+          const sym = resolveSymbolFuzzy(symbol, bundle.symbols) || resolveSymbolFuzzy(symbol, bundle.rawSymbols);
+          if (!sym) {
+            return { notFound: true as const };
+          }
+
+          const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
+          const { periodEnum } = mapPeriodString(periodStr);
+          const session = ctraderSessionPool.getSession(activeCreds);
+
+          const sub = await session.subscribeLive({
+            symbolIds: [sym.symbolId],
+            trendbars: [{ symbolId: sym.symbolId, period: periodEnum }],
+            onStatus: (status, err) => {
+              if (!closed && ws.readyState === 1) {
+                ws.send(JSON.stringify({ type: 'status', status, error: err }));
+              }
+            },
+            onMessage: (msg: any) => {
+              if (closed || ws.readyState !== 1) return;
+              if (msg.payloadType !== CTRADER_PAYLOAD.SPOT_EVENT) return;
+              const payload = msg.payload || msg;
+              if (Number(payload.symbolId) !== sym.symbolId) return;
+
+              const bid = payload.bid !== undefined ? decodeCTraderPrice(payload.bid, digits) : undefined;
+              const ask = payload.ask !== undefined ? decodeCTraderPrice(payload.ask, digits) : undefined;
+              const mid =
+                bid !== undefined && ask !== undefined
+                  ? Number(((bid + ask) / 2).toFixed(digits))
+                  : bid ?? ask;
+
+              if (mid !== undefined) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'spot',
+                    symbol,
+                    symbolName: sym.symbolName,
+                    digits,
+                    bid,
+                    ask,
+                    mid,
+                    spread:
+                      bid !== undefined && ask !== undefined
+                        ? Number((ask - bid).toFixed(digits))
+                        : undefined,
+                    timestamp: Number(payload.timestamp || Date.now()),
+                  })
+                );
+              }
+
+              if (Array.isArray(payload.trendbar) && payload.trendbar.length > 0) {
+                for (const tb of payload.trendbar) {
+                  if (tb.period !== undefined && Number(tb.period) !== periodEnum) continue;
+                  const decoded = decodeRawTrendbar(tb, digits);
+                  ws.send(
+                    JSON.stringify({
+                      type: 'trendbar',
+                      symbol,
+                      symbolName: sym.symbolName,
+                      period: periodEnum,
+                      candle: {
+                        time: decoded.epoch,
+                        open: decoded.open,
+                        high: decoded.high,
+                        low: decoded.low,
+                        close: decoded.close,
+                        volume: decoded.volume,
+                      },
+                    })
+                  );
+                }
+              }
+            },
+          });
+
+          return { notFound: false as const, sym, digits, bundle, sub };
+        });
+
+        if (recoveredCall.result.notFound) {
           if (ws.readyState === 1) {
             ws.send(JSON.stringify({ type: 'error', error: `Symbol ${symbol} is not supported on cTrader account.` }));
           }
           return;
         }
 
-        const digits = Number.isFinite(Number(sym.digits)) ? Number(sym.digits) : 5;
-        const { periodEnum } = mapPeriodString(periodStr);
-        const session = ctraderSessionPool.getSession(authRes.creds);
-
-        activeSub = await session.subscribeLive({
-          symbolIds: [sym.symbolId],
-          trendbars: [{ symbolId: sym.symbolId, period: periodEnum }],
-          onStatus: (status, err) => {
-            if (!closed && ws.readyState === 1) {
-              ws.send(JSON.stringify({ type: 'status', status, error: err }));
-            }
-          },
-          onMessage: (msg: any) => {
-            if (closed || ws.readyState !== 1) return;
-            if (msg.payloadType !== CTRADER_PAYLOAD.SPOT_EVENT) return;
-            const payload = msg.payload || msg;
-            if (Number(payload.symbolId) !== sym.symbolId) return;
-
-            const bid = payload.bid !== undefined ? decodeCTraderPrice(payload.bid, digits) : undefined;
-            const ask = payload.ask !== undefined ? decodeCTraderPrice(payload.ask, digits) : undefined;
-            const mid =
-              bid !== undefined && ask !== undefined
-                ? Number(((bid + ask) / 2).toFixed(digits))
-                : bid ?? ask;
-
-            if (mid !== undefined) {
-              ws.send(
-                JSON.stringify({
-                  type: 'spot',
-                  symbol,
-                  symbolName: sym.symbolName,
-                  digits,
-                  bid,
-                  ask,
-                  mid,
-                  spread:
-                    bid !== undefined && ask !== undefined
-                      ? Number((ask - bid).toFixed(digits))
-                      : undefined,
-                  timestamp: Number(payload.timestamp || Date.now()),
-                })
-              );
-            }
-
-            if (Array.isArray(payload.trendbar) && payload.trendbar.length > 0) {
-              for (const tb of payload.trendbar) {
-                if (tb.period !== undefined && Number(tb.period) !== periodEnum) continue;
-                const decoded = decodeRawTrendbar(tb, digits);
-                ws.send(
-                  JSON.stringify({
-                    type: 'trendbar',
-                    symbol,
-                    symbolName: sym.symbolName,
-                    period: periodEnum,
-                    candle: {
-                      time: decoded.epoch,
-                      open: decoded.open,
-                      high: decoded.high,
-                      low: decoded.low,
-                      close: decoded.close,
-                      volume: decoded.volume,
-                    },
-                  })
-                );
-              }
-            }
-          },
-        });
+        activeSub = recoveredCall.result.sub;
+        const { sym, digits, bundle } = recoveredCall.result;
 
         if (!closed && ws.readyState === 1) {
           ws.send(
@@ -1145,12 +1383,21 @@ export async function handleCTraderWebSocketClient(ws: any) {
               lotSize: sym.lotSize ?? 100000,
               accountBalance: bundle.accountBalance,
               accountCurrency: bundle.accountCurrency,
+              ...(recoveredCall.refreshedTokens ? { refreshedTokens: recoveredCall.refreshedTokens } : {}),
             })
           );
         }
       } catch (err: any) {
+        const expired = isCTraderTokenExpiredError(err);
         if (!closed && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'error', error: err?.message || 'cTrader subscription failed' }));
+          ws.send(JSON.stringify({
+            type: 'error',
+            error: expired
+              ? 'cTrader access token expired. Please re-authorize cTrader in Settings.'
+              : err?.message || 'cTrader subscription failed',
+            needsAuth: expired,
+            tokenExpired: expired,
+          }));
         }
       }
     }

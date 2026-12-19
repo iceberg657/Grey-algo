@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { CTraderWSClient, CTRADER_PAYLOAD } from './wsClient.js';
+import { isCTraderTokenExpiredError } from './refresh.js';
 
 export interface CTraderSessionCredentials {
   host: string;
@@ -147,6 +148,10 @@ class ManagedCTraderSession {
       try {
         await this.getClient();
       } catch (err: any) {
+        if (isCTraderTokenExpiredError(err)) {
+          this.notifyStatus('DISCONNECTED', err?.message || 'cTrader access token expired');
+          return;
+        }
         this.notifyStatus('RECONNECTING', err?.message || 'Reconnect retry pending');
         this.scheduleReconnect();
       }
@@ -331,6 +336,17 @@ class CTraderSessionPool {
       existing.updateCredentials(creds);
     }
     return existing;
+  }
+
+  public async invalidateToken(accessToken: string): Promise<void> {
+    if (!accessToken) return;
+    const tokenHash = crypto.createHash('sha256').update(accessToken).digest('hex').slice(0, 12);
+    for (const [key, session] of Array.from(this.sessions.entries())) {
+      if (key.endsWith(`:${tokenHash}`)) {
+        this.sessions.delete(key);
+        await session.destroy();
+      }
+    }
   }
 
   public async closeAll(): Promise<void> {

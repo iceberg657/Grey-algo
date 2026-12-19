@@ -81,7 +81,7 @@ export default async function healthTestHandler(req: Request, res: Response) {
               },
             });
             const lower = rawModel.toLowerCase();
-            const isGemini4 = lower.includes('gemini-4');
+            const isGemini4 = lower.includes('gemini-4') || lower.includes('gemini-helium');
             const isGemini3 = lower.includes('gemini-3');
             const isGemini31Lite = lower.includes('3.1-flash-lite');
             const probeConfig: any = {

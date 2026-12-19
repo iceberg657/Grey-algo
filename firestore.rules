@@ -65,6 +65,8 @@ service cloud.firestore {
              data.role in ['user', 'admin'] &&
              data.analysisCount is number && data.analysisCount >= 0 &&
              data.access is map &&
+             (!data.access.keys().hasAny(['charting']) || data.access.charting in ['locked', 'pending', 'granted']) &&
+             (!data.access.keys().hasAny(['aiCapLimit']) || data.access.aiCapLimit in ['locked', 'free_trial', 'unlimited']) &&
              (!data.keys().hasAny(['fcmToken']) || (data.fcmToken is string && data.fcmToken.size() <= 4096)) &&
              data.createdAt is number;
     }
@@ -75,7 +77,9 @@ service cloud.firestore {
         (incoming().access.get('products', 'locked') in ['locked', 'pending'] || incoming().access.get('products', 'locked') == existing().access.get('products', 'locked')) &&
         (incoming().access.get('sniperLiveTrade', 'locked') in ['locked', 'pending'] || incoming().access.get('sniperLiveTrade', 'locked') == existing().access.get('sniperLiveTrade', 'locked')) &&
         (incoming().access.get('advancedStreaming', 'locked') in ['locked', 'pending'] || incoming().access.get('advancedStreaming', 'locked') == existing().access.get('advancedStreaming', 'locked')) &&
-        (incoming().access.get('premiumUse', 'locked') in ['locked', 'pending'] || incoming().access.get('premiumUse', 'locked') == existing().access.get('premiumUse', 'locked'))
+        (incoming().access.get('charting', 'locked') in ['locked', 'pending'] || incoming().access.get('charting', 'locked') == existing().access.get('charting', 'locked')) &&
+        (incoming().access.get('premiumUse', 'locked') in ['locked', 'pending'] || incoming().access.get('premiumUse', 'locked') == existing().access.get('premiumUse', 'locked')) &&
+        (incoming().access.get('aiCapLimit', 'locked') == existing().access.get('aiCapLimit', 'locked'))
       );
     }
 
@@ -131,7 +135,7 @@ service cloud.firestore {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
       
-      allow create: if isOwner(userId) && isValidUser(incoming()) && (incoming().role == 'user' || isSuperAdmin());
+      allow create: if isOwner(userId) && isValidUser(incoming()) && (incoming().role == 'user' || isSuperAdmin()) && (incoming().access.get('aiCapLimit', 'locked') == 'locked' || isSuperAdmin()) && (incoming().access.get('charting', 'locked') == 'locked' || isSuperAdmin()) && (incoming().access.get('advancedStreaming', 'locked') == 'locked' || isSuperAdmin());
       
       allow update: if (
         (

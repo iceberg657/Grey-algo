@@ -37,12 +37,19 @@ import {
 } from 'lucide-react';
 import { 
     InstrumentItem, 
-    loadUserCustomInstruments, 
+    loadUserCustomInstruments,
     saveUserCustomInstruments, 
     findIntelligentInstrumentMatch, 
     searchInstrumentSuggestions, 
     DEFAULT_CUSTOM_INSTRUMENTS 
 } from '../services/instrumentCatalog';
+import {
+    clearStoredCTraderTokens,
+    isCTraderTokenNearExpiry,
+    persistRefreshedCTraderTokens,
+    readStoredCTraderAuth,
+    refreshCTraderAccessToken,
+} from '../services/chartInstrumentCatalog';
 import { derivStream, DerivConnectionStatus } from '../services/derivStreamService';
 import { ACCURATE_MARKET_FALLBACKS, findAssetPrice, normalizeSymbolKey, getMarketFallbackPrice } from '../services/marketDataConstants';
 import { 
@@ -67,6 +74,7 @@ import type { UserMetadata, MarketDataItem } from '../types';
 interface StructuralSetupsPageProps {
     onBack: () => void;
     userMetadata?: UserMetadata | null;
+    isCTraderLocked?: boolean;
 }
 
 interface AttachedImage {
@@ -337,7 +345,7 @@ export const HighlightedTradeText: React.FC<{ text: string; isUser?: boolean }> 
     );
 };
 
-export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBack, userMetadata }) => {
+export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBack, userMetadata, isCTraderLocked }) => {
     // Customizable Instruments State (stored in localStorage)
     const [customInstruments, setCustomInstruments] = useState<InstrumentItem[]>(() => loadUserCustomInstruments());
     const [selectedAsset, setSelectedAsset] = useState<string>(() => {
@@ -457,7 +465,13 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
     const [l2Depth, setL2Depth] = useState<{ bids: [number, number][]; asks: [number, number][] } | null>(null);
     const [l2Metrics, setL2Metrics] = useState<{ spread?: number; bid?: number; ask?: number } | null>(null);
 
-    const isAdvancedStreamingGranted = userMetadata?.role === 'admin' || userMetadata?.access?.premiumUse === 'granted' || userMetadata?.access?.advancedStreaming === 'granted';
+    const isAdvancedStreamingGranted = Boolean(
+        !isCTraderLocked &&
+        userMetadata && (
+            userMetadata.role === 'admin' ||
+            (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
+        )
+    );
     const [setupsQuota, setSetupsQuota] = useState(() => getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
     useEffect(() => {
         setSetupsQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
@@ -608,35 +622,51 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         return clean;
     };
 
-    const fetchCTraderTicksFallback = useCallback(async (activeSymbol: string, targetPrec: number) => {
+    const fetchCTraderTicksFallback = useCallback(async (activeSymbol: string, targetPrec: number, retried = false) => {
         setCtraderStatus('connecting');
         try {
-            const token = localStorage.getItem('ctrader_access_token');
-            const res = await fetch(`/api/ctrader/ticks?symbol=${activeSymbol}&count=1`, {
-                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (data && (data.bid || data.ask || data.price)) {
-                    const bid = data.bid;
-                    const ask = data.ask;
-                    const price = (bid && ask) ? (bid + ask) / 2 : (bid || ask || data.price);
-                    const formattedPrice = parseFloat(price.toFixed(targetPrec));
-                    setLivePriceItem({
-                        symbol: selectedAsset,
-                        price: formattedPrice,
-                        bid: bid ? parseFloat(bid.toFixed(targetPrec)) : undefined,
-                        ask: ask ? parseFloat(ask.toFixed(targetPrec)) : undefined,
-                        change: data.change || 0,
-                        changePercent: data.changePercent || 0,
-                        source: 'cTrader L2'
-                    } as any);
-                    if (bid && ask) {
-                        setL2Metrics({ bid, ask, spread: parseFloat(Math.abs(ask - bid).toFixed(targetPrec)) });
+            let auth = readStoredCTraderAuth();
+            if (!retried && auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
+                await refreshCTraderAccessToken();
+                auth = readStoredCTraderAuth();
+            }
+            const token = auth.token;
+            const headers: Record<string, string> = {};
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            if (auth.refreshToken) headers['X-cTrader-Refresh-Token'] = auth.refreshToken;
+
+            const res = await fetch(`/api/ctrader/ticks?symbol=${activeSymbol}&count=1`, { headers });
+            const data = await res.json().catch(() => ({}));
+            if (data?.refreshedTokens?.accessToken) {
+                persistRefreshedCTraderTokens(data.refreshedTokens);
+            }
+            if (res.status === 401 && data?.tokenExpired) {
+                if (!retried) {
+                    const renewed = await refreshCTraderAccessToken(true);
+                    if (renewed) {
+                        return fetchCTraderTicksFallback(activeSymbol, targetPrec, true);
                     }
-                    setCtraderStatus('connected');
-                    return;
                 }
+                clearStoredCTraderTokens();
+            } else if (res.ok && data && (data.bid || data.ask || data.price)) {
+                const bid = data.bid;
+                const ask = data.ask;
+                const price = (bid && ask) ? (bid + ask) / 2 : (bid || ask || data.price);
+                const formattedPrice = parseFloat(price.toFixed(targetPrec));
+                setLivePriceItem({
+                    symbol: selectedAsset,
+                    price: formattedPrice,
+                    bid: bid ? parseFloat(bid.toFixed(targetPrec)) : undefined,
+                    ask: ask ? parseFloat(ask.toFixed(targetPrec)) : undefined,
+                    change: data.change || 0,
+                    changePercent: data.changePercent || 0,
+                    source: 'cTrader L2'
+                } as any);
+                if (bid && ask) {
+                    setL2Metrics({ bid, ask, spread: parseFloat(Math.abs(ask - bid).toFixed(targetPrec)) });
+                }
+                setCtraderStatus('connected');
+                return;
             }
         } catch (e) {
             console.warn('[cTrader L2] Fallback fetch notice:', e);
@@ -652,10 +682,11 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         setCtraderStatus('connected');
     }, [selectedAsset]);
 
-    const connectCTraderStream = useCallback(() => {
-        const token = localStorage.getItem('ctrader_access_token');
-        const accountId = localStorage.getItem('ctrader_account_id');
-        const environment = localStorage.getItem('ctrader_environment') || 'demo';
+    const connectCTraderStream = useCallback((attemptedRefresh = false) => {
+        const auth = readStoredCTraderAuth();
+        const token = auth.token;
+        const accountId = auth.accountId;
+        const environment = auth.environment || 'demo';
         const activeSymbol = cleanSymbol(selectedAsset);
         const targetPrec = getPrecisionForSymbol(selectedAsset);
 
@@ -666,8 +697,16 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
 
         if (token && accountId) {
             setCtraderStatus('connecting');
-            const url = `/api/ctrader/stream?token=${encodeURIComponent(token)}&accountId=${accountId}&environment=${environment}&symbols=${activeSymbol}`;
-            const es = new EventSource(url);
+            const url = new URL('/api/ctrader/stream', window.location.origin);
+            url.searchParams.set('token', token);
+            url.searchParams.set('accountId', accountId);
+            url.searchParams.set('environment', environment);
+            url.searchParams.set('symbols', activeSymbol);
+            if (auth.refreshToken) url.searchParams.set('refreshToken', auth.refreshToken);
+            if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
+            if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
+
+            const es = new EventSource(url.toString());
             ctraderEventSourceRef.current = es;
 
             es.onopen = () => {
@@ -677,6 +716,9 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
             es.onmessage = (event) => {
                 try {
                     const data = JSON.parse(event.data);
+                    if (data?.refreshedTokens?.accessToken) {
+                        persistRefreshedCTraderTokens(data.refreshedTokens);
+                    }
                     if (data.type === 'connected') {
                         setCtraderStatus('connected');
                     } else if (data.type === 'spot' && data.data) {
@@ -710,6 +752,30 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
                             bids: data.data.bids || [],
                             asks: data.data.asks || []
                         });
+                    } else if (data.type === 'error') {
+                        const errStr = String(data.error || '');
+                        const isAuthErr = Boolean(
+                            data.needsAuth ||
+                            data.tokenExpired ||
+                            errStr.includes('CH_ACCESS_TOKEN_INVALID') ||
+                            errStr.includes('Access token expired')
+                        );
+                        if (isAuthErr) {
+                            es.close();
+                            if (!attemptedRefresh) {
+                                refreshCTraderAccessToken(true).then((renewed) => {
+                                    if (renewed) {
+                                        connectCTraderStream(true);
+                                    } else {
+                                        clearStoredCTraderTokens();
+                                        setCtraderStatus('error');
+                                    }
+                                });
+                                return;
+                            }
+                            clearStoredCTraderTokens();
+                            setCtraderStatus('error');
+                        }
                     }
                 } catch (err) {
                     console.error('[cTrader L2] Parse error:', err);
@@ -1112,17 +1178,17 @@ Generated: ${new Date().toUTCString()}`;
 
                     <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
                         <div className="flex items-center gap-1.5 sm:gap-2.5 overflow-x-auto no-scrollbar min-w-0">
-                        {userMetadata?.role === 'admin' ? (
+                        {setupsQuota.isAdmin || setupsQuota.isUnlimited ? (
                             <span className="text-[10px] font-mono px-2 py-1 rounded-xl bg-emerald-500/10 text-emerald-500 font-bold border border-emerald-500/20 shrink-0 whitespace-nowrap">
-                                Admin (Unlimited)
+                                {setupsQuota.tierLabel}
                             </span>
                         ) : (
                             <span className={`text-[10px] font-mono px-2 py-1 rounded-xl font-bold border shrink-0 whitespace-nowrap ${
-                                setupsQuota.setups >= 1
+                                setupsQuota.setups >= setupsQuota.maxPerService
                                     ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
                                     : 'bg-blue-500/10 text-blue-500 border-blue-500/20'
                             }`}>
-                                AI: {setupsQuota.setups}/1 used
+                                AI: {setupsQuota.setups}/{setupsQuota.maxPerService} used
                             </span>
                         )}
                         {/* Data Provider Switcher (Deriv L1 vs cTrader L2) */}

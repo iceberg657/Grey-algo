@@ -1,5 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Settings, ExternalLink, CheckCircle, XCircle } from 'lucide-react';
+import {
+    clearStoredCTraderTokens,
+    persistRefreshedCTraderTokens,
+    refreshCTraderAccessToken,
+} from '../services/chartInstrumentCatalog';
 
 interface CTraderConnectionManagerProps {
     manualClientId?: string;
@@ -18,6 +23,7 @@ export const CTraderConnectionManager: React.FC<CTraderConnectionManagerProps> =
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState('');
     const [accounts, setAccounts] = useState<any[]>([]);
+    const [accountsLoading, setAccountsLoading] = useState(false);
     const [selectedAccountId, setSelectedAccountId] = useState<string>('');
     const [isSystemConnected, setIsSystemConnected] = useState(false);
     const [isConfigured, setIsConfigured] = useState(true); // Default true to avoid flash
@@ -98,7 +104,8 @@ export const CTraderConnectionManager: React.FC<CTraderConnectionManagerProps> =
         else if (systemStatus?.systemAccountId) setSelectedAccountId(systemStatus.systemAccountId);
     };
 
-    const fetchAccounts = async (token?: string) => {
+    const fetchAccounts = async (token?: string, retried = false) => {
+        setAccountsLoading(true);
         try {
             const config = getManualConfig();
             const url = new URL('/api/ctrader/accounts', window.location.origin);
@@ -109,14 +116,45 @@ export const CTraderConnectionManager: React.FC<CTraderConnectionManagerProps> =
 
             const headers: any = {};
             if (token) headers['Authorization'] = `Bearer ${token}`;
-            
+            const refreshToken = localStorage.getItem('ctrader_refresh_token');
+            if (refreshToken) headers['X-cTrader-Refresh-Token'] = refreshToken;
+
             const res = await fetch(url.toString(), { headers });
-            if (res.ok) {
-                const data = await res.json();
-                setAccounts(data.accounts || []);
+            const data = await res.json().catch(() => ({}));
+
+            if (data?.refreshedTokens?.accessToken) {
+                persistRefreshedCTraderTokens(data.refreshedTokens);
             }
-        } catch (e) {
+
+            if (res.status === 401 && (data?.tokenExpired || data?.needsAuth)) {
+                if (!retried) {
+                    const renewed = await refreshCTraderAccessToken(true);
+                    if (renewed) {
+                        await fetchAccounts(renewed, true);
+                        return;
+                    }
+                }
+                if (token) {
+                    clearStoredCTraderTokens();
+                }
+                setIsConnected(false);
+                setAccounts([]);
+                setError(data?.error || 'Your cTrader session has expired. Please re-authorize below.');
+                return;
+            }
+
+            if (res.ok) {
+                setAccounts(data.accounts || []);
+                setError('');
+            } else {
+                setAccounts([]);
+                setError(data?.error || 'Unable to load cTrader accounts.');
+            }
+        } catch (e: any) {
             console.error('Failed to fetch accounts', e);
+            setError(e?.message || 'Failed to fetch accounts');
+        } finally {
+            setAccountsLoading(false);
         }
     };
 
@@ -358,8 +396,12 @@ export const CTraderConnectionManager: React.FC<CTraderConnectionManagerProps> =
                                 ))}
                             </select>
                         </div>
-                    ) : (
+                    ) : accountsLoading ? (
                         <div className="text-xs text-amber-600">Loading accounts...</div>
+                    ) : (
+                        <div className="text-xs text-red-500 bg-red-50 dark:bg-red-500/10 p-2 rounded-md">
+                            {error || 'No cTrader trading accounts available for this session.'}
+                        </div>
                     )}
                     <button
                         onClick={handleDisconnect}

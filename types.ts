@@ -451,6 +451,8 @@ export interface ChatMessage {
     model?: string;
 }
 
+export type AiCapLimitTier = 'locked' | 'free_trial' | 'unlimited';
+
 export interface UserMetadata {
     uid: string;
     email: string;
@@ -462,7 +464,9 @@ export interface UserMetadata {
         products: 'locked' | 'pending' | 'granted';
         sniperLiveTrade: 'locked' | 'pending' | 'granted';
         advancedStreaming: 'locked' | 'pending' | 'granted';
+        charting?: 'locked' | 'pending' | 'granted';
         premiumUse?: 'locked' | 'pending' | 'granted';
+        aiCapLimit?: AiCapLimitTier;
     };
     dailyAiUsage?: {
         date: string; // YYYY-MM-DD
@@ -513,6 +517,7 @@ export interface AdminSettings {
     sniperLocked: boolean;
     autoTradeLocked: boolean;
     chartLocked?: boolean;
+    ctraderLocked?: boolean;
     updatedAt: number;
 }
 

@@ -1,6 +1,6 @@
 import { doc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
-import type { UserMetadata } from '../types';
+import type { AiCapLimitTier, UserMetadata } from '../types';
 
 export type DailyAiServiceType = 'chart' | 'sniper' | 'setups' | 'chat' | 'general';
 
@@ -8,11 +8,33 @@ export interface DailyAiCheckResult {
   allowed: boolean;
   usedToday: number;
   maxDaily: number;
+  tier: AiCapLimitTier;
+  tierLabel: string;
   reason?: string;
   service: DailyAiServiceType;
 }
 
-const DAILY_LIMIT_PER_SERVICE = 1;
+const DEFAULT_LOCKED_LIMIT = 1;
+const FREE_TRIAL_LIMIT = 2;
+
+export function resolveAiCapLimit(userMetadata?: UserMetadata | null): {
+  tier: AiCapLimitTier;
+  maxDaily: number;
+  label: string;
+} {
+  if (userMetadata?.role === 'admin') {
+    return { tier: 'unlimited', maxDaily: Infinity, label: 'Admin (Unlimited)' };
+  }
+
+  const tier = userMetadata?.access?.aiCapLimit || 'locked';
+  if (tier === 'unlimited') {
+    return { tier: 'unlimited', maxDaily: Infinity, label: 'Access (Unlimited)' };
+  }
+  if (tier === 'free_trial') {
+    return { tier: 'free_trial', maxDaily: FREE_TRIAL_LIMIT, label: 'Free Trial (2/day)' };
+  }
+  return { tier: 'locked', maxDaily: DEFAULT_LOCKED_LIMIT, label: 'Locked (1/day)' };
+}
 
 /**
  * Returns user's local date string formatted as YYYY-MM-DD.
@@ -79,24 +101,17 @@ function saveLocalRecord(userId: string | undefined, record: LocalDayRecord): vo
 }
 
 /**
- * Checks whether user has exceeded the 1 request/day quota for the given AI service.
- * Admins are unconditionally granted unlimited usage.
+ * Checks whether user has exceeded their daily AI cap tier:
+ * - locked: 1 request/day per service
+ * - free_trial: 2 requests/day per service
+ * - unlimited (or admin): unlimited requests/day
  */
 export function checkCanUseAi(
   userId: string | undefined,
   service: DailyAiServiceType,
   userMetadata?: UserMetadata | null
 ): DailyAiCheckResult {
-  // Admins are exempt from daily AI caps
-  if (userMetadata?.role === 'admin') {
-    return {
-      allowed: true,
-      usedToday: 0,
-      maxDaily: Infinity,
-      service,
-    };
-  }
-
+  const { tier, maxDaily, label } = resolveAiCapLimit(userMetadata);
   const today = getTodayDateString();
   const local = readLocalRecord(userId, today);
 
@@ -112,7 +127,18 @@ export function checkCanUseAi(
 
   const used = Math.max(local[service] || 0, firestoreCount);
 
-  if (used >= DAILY_LIMIT_PER_SERVICE) {
+  if (maxDaily === Infinity) {
+    return {
+      allowed: true,
+      usedToday: used,
+      maxDaily: Infinity,
+      tier,
+      tierLabel: label,
+      service,
+    };
+  }
+
+  if (used >= maxDaily) {
     const serviceName =
       service === 'chart'
         ? 'Chart AI (Gemini 4 Live & Vision)'
@@ -127,16 +153,20 @@ export function checkCanUseAi(
     return {
       allowed: false,
       usedToday: used,
-      maxDaily: DAILY_LIMIT_PER_SERVICE,
+      maxDaily,
+      tier,
+      tierLabel: label,
       service,
-      reason: `Daily AI Limit Reached: ${serviceName} is capped at 1 request per day for your account. Quota automatically refreshes tomorrow at midnight. Contact administrator for unlimited access.`,
+      reason: `Daily AI Limit Reached (${label}): ${serviceName} is capped at ${maxDaily} request${maxDaily === 1 ? '' : 's'} per day for your account. Quota automatically refreshes tomorrow at midnight. Contact administrator for unlimited access.`,
     };
   }
 
   return {
     allowed: true,
     usedToday: used,
-    maxDaily: DAILY_LIMIT_PER_SERVICE,
+    maxDaily,
+    tier,
+    tierLabel: label,
     service,
   };
 }
@@ -149,6 +179,7 @@ export async function recordAiUsage(
   service: DailyAiServiceType,
   userMetadata?: UserMetadata | null
 ): Promise<DailyAiCheckResult> {
+  const { tier, maxDaily, label } = resolveAiCapLimit(userMetadata);
   const today = getTodayDateString();
   const local = readLocalRecord(userId, today);
 
@@ -172,11 +203,12 @@ export async function recordAiUsage(
     }
   }
 
-  const isUnlimited = userMetadata?.role === 'admin';
   return {
-    allowed: isUnlimited || local[service] <= DAILY_LIMIT_PER_SERVICE,
+    allowed: maxDaily === Infinity || local[service] <= maxDaily,
     usedToday: local[service],
-    maxDaily: isUnlimited ? Infinity : DAILY_LIMIT_PER_SERVICE,
+    maxDaily,
+    tier,
+    tierLabel: label,
     service,
   };
 }
@@ -196,11 +228,15 @@ export function getDailyAiUsageSummary(
   general: number;
   total: number;
   maxPerService: number;
+  tier: AiCapLimitTier;
+  tierLabel: string;
+  isUnlimited: boolean;
   isAdmin: boolean;
 } {
   const today = getTodayDateString();
   const local = readLocalRecord(userId, today);
   const isAdmin = userMetadata?.role === 'admin';
+  const { tier, maxDaily, label } = resolveAiCapLimit(userMetadata);
   const fs = userMetadata?.dailyAiUsage?.date === today ? userMetadata.dailyAiUsage : undefined;
 
   return {
@@ -211,7 +247,10 @@ export function getDailyAiUsageSummary(
     chat: Math.max(local.chat, fs?.chatRequests || 0),
     general: Math.max(local.general, fs?.generalRequests || 0),
     total: Math.max(local.total, fs?.totalRequests || 0),
-    maxPerService: DAILY_LIMIT_PER_SERVICE,
+    maxPerService: maxDaily,
+    tier,
+    tierLabel: label,
+    isUnlimited: maxDaily === Infinity,
     isAdmin,
   };
 }

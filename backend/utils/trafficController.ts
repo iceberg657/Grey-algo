@@ -186,12 +186,32 @@ const laneRoundRobinCursor = new Map<GeminiLane, number>();
 function isUsableKey(k: unknown): k is string {
   if (typeof k !== 'string') return false;
   const trimmed = k.trim();
-  return (
-    trimmed.length > 10 &&
-    trimmed !== 'undefined' &&
-    trimmed !== 'null' &&
-    !trimmed.includes('PlaceholderKey')
-  );
+  if (trimmed.length <= 12) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'undefined' ||
+    lower === 'null' ||
+    lower.includes('placeholder') ||
+    lower.includes('your_') ||
+    lower.includes('your-') ||
+    lower.includes('insert_') ||
+    lower.includes('replace_') ||
+    lower.includes('enter_') ||
+    lower.includes('changeme') ||
+    lower.includes('example') ||
+    lower.includes('dummy') ||
+    lower.includes('sample') ||
+    lower.includes('...') ||
+    trimmed.includes('${') ||
+    trimmed.includes('{{') ||
+    trimmed.includes('<') ||
+    trimmed.includes('>') ||
+    /\s/.test(trimmed) ||
+    /^[A-Z0-9_-]*_KEY$/i.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function keyHash(key: string): string {
@@ -500,11 +520,18 @@ export function isKeyLevelError(err: any): boolean {
     msg.includes('resource_exhausted') ||
     msg.includes('rate limit') ||
     msg.includes('api key') ||
+    msg.includes('api_key_invalid') ||
     msg.includes('permission_denied') ||
     msg.includes('unauthorized') ||
     msg.includes('leaked') ||
     msg.includes('expired')
   );
+}
+
+export function isTimeoutError(err: any): boolean {
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || '').toLowerCase();
+  return status === 504 || status === 408 || msg.includes('timeout') || msg.includes('timed out');
 }
 
 export function markModelResult(model: string, err?: any): void {
@@ -551,8 +578,14 @@ export function markKeyResult(key: string, err?: any): void {
   const status = Number(err?.status || err?.code || 0);
   const msg = String(err?.message || '').toLowerCase();
 
-  if (status === 401 || status === 403 || msg.includes('api key not valid') || msg.includes('leaked')) {
-    keyCooldowns.set(id, { until: Date.now() + 10 * 60 * 1000, reason: 'auth_rejected' });
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api key not valid') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('leaked')
+  ) {
+    keyCooldowns.set(id, { until: Date.now() + 60 * 60 * 1000, reason: 'auth_rejected' });
   } else if (
     status === 429 ||
     msg.includes('429') ||
@@ -603,7 +636,7 @@ export function isTransientCapacityError(err: any): boolean {
 // =========================================================================
 
 export const MAX_CONCURRENT_GEMINI_REQUESTS = 2;
-export const DEFAULT_PATIENCE_MS = 45_000;
+export const DEFAULT_PATIENCE_MS = 65_000;
 export const DEFAULT_PATIENCE_BACKOFF_MS = [2000, 4000, 8000, 15000];
 
 interface QueuedGeminiJob<T> {
@@ -815,11 +848,11 @@ export function runQueuedGeminiWithPatience<T>(
             }
 
             const elapsedMs = Date.now() - patienceStartAt;
-            if (wave > 0 && elapsedMs >= maxPatienceMs) {
+            const remainingPatienceMs = maxPatienceMs - elapsedMs;
+            if (attemptIndex > 0 && (elapsedMs >= maxPatienceMs || remainingPatienceMs < 8000)) {
               throw lastError || new Error('Gemini patience timeout exceeded');
             }
 
-            const remainingPatienceMs = Math.max(1000, maxPatienceMs - elapsedMs);
             attemptIndex++;
 
             try {
@@ -828,7 +861,7 @@ export function runQueuedGeminiWithPatience<T>(
                 apiKey,
                 wave,
                 elapsedMs,
-                remainingPatienceMs,
+                remainingPatienceMs: Math.max(8000, remainingPatienceMs),
                 attemptIndex,
               });
               markKeyResult(apiKey);
@@ -845,6 +878,7 @@ export function runQueuedGeminiWithPatience<T>(
 
               const keyErr = isKeyLevelError(err);
               const transientErr = isTransientCapacityError(err);
+              const timeoutErr = isTimeoutError(err);
               const modelErr = isModelLevelError(err);
               if (keyErr || transientErr || modelErr) {
                 sawRetryableErrorThisWave = true;
@@ -854,14 +888,26 @@ export function runQueuedGeminiWithPatience<T>(
                 `[GeminiQueue] Wave ${wave + 1} ${targetModel} (key: ${keySuffix(apiKey)}) failed: ${err?.message || err}`
               );
 
-              // If key-level failure (429/401/403) OR only a single model was requested,
-              // keep rotating through all remaining API keys on this model.
-              if (keyErr || waveModels.length === 1) {
+              // If key-level failure (429/401/403/invalid key), rotate through remaining healthy keys on this model.
+              if (keyErr) {
                 continue;
               }
 
-              // On 503/transient error with multiple models, try up to 2 distinct keys per model
-              // before rotating to the next model (which also advances the rotated key cursor).
+              // If single model requested, allow at most 1 backup key retry on timeout (if enough budget remains)
+              if (waveModels.length === 1) {
+                if (timeoutErr && keyIdx >= 1) {
+                  break;
+                }
+                continue;
+              }
+
+              // On timeout when multiple fallback models exist, advance straight to the next (faster) model
+              if (timeoutErr) {
+                break;
+              }
+
+              // On 503/other transient error with multiple models, try up to 2 distinct keys per model
+              // before rotating to the next model.
               if (transientErr && keyIdx === 0 && rotatedKeys.length > 1) {
                 continue;
               }
@@ -877,7 +923,7 @@ export function runQueuedGeminiWithPatience<T>(
 
         const elapsedMs = Date.now() - patienceStartAt;
         const remainingMs = maxPatienceMs - elapsedMs;
-        if (remainingMs <= 400) {
+        if (remainingMs < 8000) {
           throw lastError || new Error(`Gemini backend remained unavailable after ${Math.round(elapsedMs / 1000)}s`);
         }
 
