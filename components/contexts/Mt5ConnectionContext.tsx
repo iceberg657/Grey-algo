@@ -225,6 +225,18 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
           setConnectionPhase('waking_connector');
           setPhaseDetail(healthRes.value.message || 'Connector service is waking up.');
         }
+      } else {
+        const healthReason = healthRes.reason;
+        const cleanHealthErr = sanitizeMt5Message(
+          healthReason instanceof Error ? healthReason.message : 'Unable to reach MT5 connector.'
+        );
+        setConnectorHealth({
+          connector:
+            healthReason instanceof Mt5ApiError && healthReason.code === 'CONNECTOR_WAKING'
+              ? 'waking'
+              : 'error',
+          error: cleanHealthErr,
+        });
       }
 
       if (sessionsRes.status === 'fulfilled') {

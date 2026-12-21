@@ -3,7 +3,6 @@ import { calculateL2OrderbookMetrics } from '../utils/orderflowEngine';
 import { fetchMultipleLevel1Ticks, formatLevel1DataForGeminiLive } from './level1DataProcessor';
 import { flushLevel2Stream } from './sniperDataStreamService';
 import { derivStream } from './derivStreamService';
-import { getMarketFallbackPrice } from './marketDataConstants';
 import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
 import { fetchBiQuoteOhlc, fetchBiQuoteQuote } from './biquoteService';
 import { biquoteSignalR } from './biquoteSignalRManager';
@@ -425,23 +424,10 @@ export async function buildLiveMarketContextForChat(userPrompt: string): Promise
                 ? ((l2Data.bestBid + l2Data.bestAsk) / 2 || l2Data.bestBid)
                 : (liveDerivItem?.price && liveDerivItem.price > 0
                     ? liveDerivItem.price
-                    : (candles.length > 0 ? candles[candles.length - 1].close : (getMarketFallbackPrice(asset.displaySymbol) || 100)));
+                    : (candles.length > 0 ? candles[candles.length - 1].close : 0));
 
-        // Only synthesize micro-structure if ALL real candle providers failed completely
-        if (candles.length < 10) {
-            const base = currentPrice;
-            const variance = base * 0.0008;
-            for (let i = 20; i >= 0; i--) {
-                const shift = Math.sin(i * 0.5) * variance;
-                candles.push({
-                    epoch: Math.floor(Date.now() / 1000) - i * 900,
-                    open: base - shift,
-                    high: base - shift + variance * 0.5,
-                    low: base - shift - variance * 0.5,
-                    close: base - shift * 0.8
-                });
-            }
-            bqHistoryNote = 'Minimal emergency candle series (live OHLC unavailable).';
+        if (candles.length === 0) {
+            bqHistoryNote = 'Live OHLC history unavailable.';
         }
 
         const currentCandle = candles[candles.length - 1];
@@ -602,11 +588,10 @@ export async function getStreamingPriceForAsset(assetSymbol: string): Promise<{
         };
     }
 
-    const accurateFallback = getMarketFallbackPrice(assetSymbol) || 2895.40;
     return {
         symbol: assetSymbol,
-        price: accurateFallback,
+        price: 0,
         source: 'Deriv Stream',
-        timestamp: Date.now()
+        timestamp: 0
     };
 }

@@ -30,6 +30,7 @@ import {
   isActiveMt5Status,
   useMt5Connection,
 } from './contexts/Mt5ConnectionContext';
+import { Mt5BrokerMarketPanel } from './Mt5BrokerMarketPanel';
 
 interface AutoTradePageProps {
   onBack: () => void;
@@ -74,7 +75,8 @@ function formatOrderTypeLabel(orderType: string): string {
 
 function deriveStatusMeta(
   session: Mt5SessionInfo | null,
-  phase: Mt5ConnectionPhase
+  phase: Mt5ConnectionPhase,
+  isStale = false
 ): {
   label: string;
   toneClass: string;
@@ -96,7 +98,7 @@ function deriveStatusMeta(
   }
   if (phase === 'service_unavailable') {
     return {
-      label: 'Service Unavailable',
+      label: 'Error · Unavailable',
       toneClass: 'text-amber-600 dark:text-amber-400',
       dotClass: 'bg-amber-500',
     };
@@ -111,6 +113,13 @@ function deriveStatusMeta(
 
   switch (session?.status) {
     case 'connected':
+      if (isStale) {
+        return {
+          label: 'Connected (Stale)',
+          toneClass: 'text-amber-600 dark:text-amber-400',
+          dotClass: 'bg-amber-500',
+        };
+      }
       return {
         label: 'Connected',
         toneClass: 'text-emerald-600 dark:text-emerald-400',
@@ -224,9 +233,9 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
   const [ticketSymbol, setTicketSymbol] = useState('EURUSD');
   const [ticketSide, setTicketSide] = useState<'buy' | 'sell'>('buy');
   const [ticketVolume, setTicketVolume] = useState('0.10');
-  const [ticketEntry, setTicketEntry] = useState('1.0850');
-  const [ticketSL, setTicketSL] = useState('1.0820');
-  const [ticketTP, setTicketTP] = useState('1.0910');
+  const [ticketEntry, setTicketEntry] = useState('');
+  const [ticketSL, setTicketSL] = useState('');
+  const [ticketTP, setTicketTP] = useState('');
   const [showOrderPreview, setShowOrderPreview] = useState(false);
 
   const hasSyncedMountRef = useRef(false);
@@ -294,7 +303,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
     });
   };
 
-  const statusMeta = deriveStatusMeta(activeSession, connectionPhase);
+  const statusMeta = deriveStatusMeta(activeSession, connectionPhase, isTelemetryStale);
   const acct = activeSession?.account || null;
   const isSessionActive = Boolean(activeSession && isActiveMt5Status(activeSession.status));
 
@@ -991,6 +1000,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           type="number"
                           step="any"
                           value={ticketEntry}
+                          placeholder="Enter price"
                           onChange={(e) => setTicketEntry(e.target.value)}
                           className="w-full min-h-[40px] rounded-xl border border-slate-300/80 dark:border-white/15 bg-white dark:bg-slate-950/70 px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                         />
@@ -1008,6 +1018,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           type="number"
                           step="any"
                           value={ticketSL}
+                          placeholder="Enter price"
                           onChange={(e) => setTicketSL(e.target.value)}
                           className="w-full min-h-[40px] rounded-xl border border-slate-300/80 dark:border-white/15 bg-white dark:bg-slate-950/70 px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                         />
@@ -1025,6 +1036,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           type="number"
                           step="any"
                           value={ticketTP}
+                          placeholder="Enter price"
                           onChange={(e) => setTicketTP(e.target.value)}
                           className="w-full min-h-[40px] rounded-xl border border-slate-300/80 dark:border-white/15 bg-white dark:bg-slate-950/70 px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-900 dark:text-white"
                         />
@@ -1049,7 +1061,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                         </dt>
                         <dd className="text-sm font-mono font-bold tabular-nums text-rose-600 dark:text-rose-400 mt-0.5">
                           {tradePreview.estimatedRisk !== null
-                            ? `${formatMoney(tradePreview.estimatedRisk, acct?.currency || 'USD')}`
+                            ? formatMoney(tradePreview.estimatedRisk, acct?.currency || undefined)
                             : 'Unavailable'}
                         </dd>
                         {tradePreview.riskPercentOfEquity !== null && (
@@ -1064,7 +1076,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                         </dt>
                         <dd className="text-sm font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
                           {tradePreview.estimatedReward !== null
-                            ? `${formatMoney(tradePreview.estimatedReward, acct?.currency || 'USD')}`
+                            ? formatMoney(tradePreview.estimatedReward, acct?.currency || undefined)
                             : 'Unavailable'}
                         </dd>
                       </div>
@@ -1105,7 +1117,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           </span>
                           <span>Risk / R:R:</span>
                           <span className="text-right">
-                            {formatMoney(tradePreview.estimatedRisk, acct?.currency || 'USD')} (1 :{' '}
+                            {formatMoney(tradePreview.estimatedRisk, acct?.currency || undefined)} (1 :{' '}
                             {tradePreview.riskRewardRatio?.toFixed(2) ?? '—'})
                           </span>
                         </div>
@@ -1139,7 +1151,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                     </div>
                     {acct && (
                       <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {acct.currency || '—'} · 1:{acct.leverage || '—'}
+                        {acct.currency || 'Unavailable'} · {acct.leverage ? `1:${acct.leverage}` : 'Unavailable'}
                       </div>
                     )}
                   </div>
@@ -1444,6 +1456,15 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                 </section>
               </div>
             </div>
+
+            <Mt5BrokerMarketPanel
+              session={activeSession}
+              onSelectSymbol={(sym) => setTicketSymbol(sym)}
+              onApplyBrokerPrice={(sym, price) => {
+                setTicketSymbol(sym);
+                setTicketEntry(String(price));
+              }}
+            />
           </>
         )}
 

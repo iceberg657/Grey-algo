@@ -195,6 +195,118 @@ export interface Mt5ApiClientDeps {
   baseUrl?: string;
 }
 
+export type Mt5Timeframe = 'M1' | 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1' | 'W1' | 'MN1';
+
+export interface Mt5SymbolSpecSnapshot {
+  name: string;
+  id: number;
+  digits: number;
+  point?: number;
+  spread?: number;
+  tradeMode?: number;
+  contractSize?: number;
+  tickValue?: number;
+  tickSize?: number;
+  calcMode?: number;
+  minVolume?: number;
+  maxVolume?: number;
+  volumeStep?: number;
+  swapLong?: number;
+  swapShort?: number;
+  initialMargin?: number;
+  maintenanceMargin?: number;
+  specLoaded: boolean;
+  tradingSessionsAvailable: boolean;
+  tradingSessionsNote?: string;
+}
+
+export interface Mt5BrokerSymbolsResponse {
+  sessionId: string;
+  server: string;
+  source: 'mt5_broker' | string;
+  count: number;
+  symbols: Mt5SymbolSpecSnapshot[];
+  note?: string;
+  fetchedAt: string;
+}
+
+export interface Mt5BrokerQuoteSnapshot {
+  symbol: string;
+  server: string;
+  source: 'mt5_broker' | string;
+  bid: number;
+  ask: number;
+  spreadPrice: number;
+  spreadPoints?: number | null;
+  digits: number;
+  rawBid: number;
+  rawAsk: number;
+  time: string;
+}
+
+export interface Mt5BrokerQuotesResponse {
+  sessionId: string;
+  server: string;
+  source: 'mt5_broker' | string;
+  quotes: Mt5BrokerQuoteSnapshot[];
+  unavailableSymbols?: string[];
+  fetchedAt: string;
+}
+
+export interface Mt5BrokerTickSnapshot {
+  symbol: string;
+  bid: number;
+  ask: number;
+  spreadPrice: number;
+  digits: number;
+  time: string;
+}
+
+export interface Mt5BrokerTicksResponse {
+  sessionId: string;
+  server: string;
+  symbol: string;
+  source: 'mt5_broker' | string;
+  count: number;
+  latestQuote?: Mt5BrokerQuoteSnapshot | null;
+  ticks: Mt5BrokerTickSnapshot[];
+  fetchedAt: string;
+}
+
+export interface Mt5BrokerCandleSnapshot {
+  time: string;
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  tickVolume: number;
+  spread: number;
+}
+
+export interface Mt5BrokerCandlesResponse {
+  sessionId: string;
+  server: string;
+  symbol: string;
+  timeframe: Mt5Timeframe | string;
+  source: 'mt5_broker' | string;
+  count: number;
+  candles: Mt5BrokerCandleSnapshot[];
+  fetchedAt: string;
+}
+
+export interface Mt5BrokerSymbolSpecResponse {
+  sessionId: string;
+  server: string;
+  symbol: string;
+  source: 'mt5_broker' | string;
+  specLoaded: boolean;
+  spec?: Mt5SymbolSpecSnapshot | null;
+  tradingSessionsAvailable: boolean;
+  tradingSessionsNote: string;
+  fetchedAt: string;
+}
+
 export interface TradeTicketPreviewInput {
   symbol: string;
   side: 'buy' | 'sell';
@@ -782,3 +894,92 @@ export async function measureMt5ServerLatency(
     deps
   );
 }
+
+export async function fetchMt5BrokerSymbols(
+  sessionId: string,
+  deps?: Mt5ApiClientDeps
+): Promise<Mt5BrokerSymbolsResponse> {
+  const cleanId = sessionId.trim();
+  if (!cleanId) {
+    throw new Mt5ApiError('Session ID is required.', 400, 'INVALID_INPUT');
+  }
+  return authedMt5Fetch<Mt5BrokerSymbolsResponse>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/symbols`,
+    { method: 'GET' },
+    deps
+  );
+}
+
+export async function fetchMt5BrokerQuotes(
+  sessionId: string,
+  symbols: string[],
+  deps?: Mt5ApiClientDeps
+): Promise<Mt5BrokerQuotesResponse> {
+  const cleanId = sessionId.trim();
+  const cleanSymbols = symbols.map((s) => s.trim()).filter(Boolean).slice(0, 25);
+  if (!cleanId || cleanSymbols.length === 0) {
+    throw new Mt5ApiError('Session ID and at least one broker symbol are required.', 400, 'INVALID_INPUT');
+  }
+  return authedMt5Fetch<Mt5BrokerQuotesResponse>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/quotes?symbols=${encodeURIComponent(cleanSymbols.join(','))}`,
+    { method: 'GET' },
+    deps
+  );
+}
+
+export async function fetchMt5BrokerTicks(
+  sessionId: string,
+  symbol: string,
+  limit = 60,
+  deps?: Mt5ApiClientDeps
+): Promise<Mt5BrokerTicksResponse> {
+  const cleanId = sessionId.trim();
+  const cleanSymbol = symbol.trim();
+  if (!cleanId || !cleanSymbol) {
+    throw new Mt5ApiError('Session ID and broker symbol are required.', 400, 'INVALID_INPUT');
+  }
+  const safeLimit = Math.min(200, Math.max(1, Math.round(limit)));
+  return authedMt5Fetch<Mt5BrokerTicksResponse>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/ticks?symbol=${encodeURIComponent(cleanSymbol)}&limit=${safeLimit}`,
+    { method: 'GET' },
+    deps
+  );
+}
+
+export async function fetchMt5BrokerCandles(
+  sessionId: string,
+  symbol: string,
+  timeframe: Mt5Timeframe = 'M15',
+  count = 80,
+  deps?: Mt5ApiClientDeps
+): Promise<Mt5BrokerCandlesResponse> {
+  const cleanId = sessionId.trim();
+  const cleanSymbol = symbol.trim();
+  if (!cleanId || !cleanSymbol) {
+    throw new Mt5ApiError('Session ID and broker symbol are required.', 400, 'INVALID_INPUT');
+  }
+  const safeCount = Math.min(500, Math.max(1, Math.round(count)));
+  return authedMt5Fetch<Mt5BrokerCandlesResponse>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/candles?symbol=${encodeURIComponent(cleanSymbol)}&timeframe=${encodeURIComponent(timeframe)}&count=${safeCount}`,
+    { method: 'GET' },
+    deps
+  );
+}
+
+export async function fetchMt5BrokerSymbolSpec(
+  sessionId: string,
+  symbol: string,
+  deps?: Mt5ApiClientDeps
+): Promise<Mt5BrokerSymbolSpecResponse> {
+  const cleanId = sessionId.trim();
+  const cleanSymbol = symbol.trim();
+  if (!cleanId || !cleanSymbol) {
+    throw new Mt5ApiError('Session ID and broker symbol are required.', 400, 'INVALID_INPUT');
+  }
+  return authedMt5Fetch<Mt5BrokerSymbolSpecResponse>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/symbols/${encodeURIComponent(cleanSymbol)}/spec`,
+    { method: 'GET' },
+    deps
+  );
+}
+

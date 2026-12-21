@@ -233,7 +233,7 @@ const App: React.FC = () => {
             if (error.code === 'permission-denied') {
                 console.warn("System settings access denied (likely unauthenticated).");
             } else {
-                handleFirestoreError(error, OperationType.GET, path);
+                console.warn("System settings listener notice:", error?.message || error);
             }
         });
         return () => unsubscribe();
@@ -245,22 +245,23 @@ const App: React.FC = () => {
             setAppView(chartRequested && isLoggedIn ? 'chart' : isLoggedIn ? 'home' : chartRequested && !desktopCapability.isDesktopOrLaptop ? 'chart' : 'landing');
             
             if (isLoggedIn) {
-                // Register service worker for background notifications on its own scope to avoid conflicting with main PWA /sw.js
-                if ('serviceWorker' in navigator) {
+                let isEmbedded = false;
+                try {
+                    isEmbedded = window.self !== window.top;
+                } catch {
+                    isEmbedded = true;
+                }
+                // Register service worker for background notifications only outside embedded iframes
+                if (!isEmbedded && 'serviceWorker' in navigator && 'Notification' in window) {
                     navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/firebase-cloud-messaging-push-scope' })
                         .then((registration) => {
                             console.log('Service Worker registered with scope:', registration.scope);
-                            // Request notification permission and set up listener with registration
                             requestNotificationPermission(registration);
                         })
                         .catch((error) => {
-                            console.error('Service Worker registration failed:', error);
-                            // Fallback to request without registration
+                            console.warn('Messaging Service Worker registration skipped:', error);
                             requestNotificationPermission();
                         });
-                } else {
-                    // Fallback for browsers without service worker support
-                    requestNotificationPermission();
                 }
 
                 const unsubscribe = onMessageListener();
@@ -329,7 +330,11 @@ const App: React.FC = () => {
                 setChatMessages(messages);
             }
         }, (err) => {
-            handleFirestoreError(err, OperationType.GET, path);
+            try {
+                handleFirestoreError(err, OperationType.GET, path);
+            } catch (e) {
+                console.warn("Chat listener notice:", e);
+            }
         });
 
         return () => unsubscribe();
@@ -505,6 +510,11 @@ const App: React.FC = () => {
         );
     }
 
+    // 0a. Transition Loader
+    if (isTransitioning) {
+        return <TransitionLoader />;
+    }
+
     // 0b. Landing Page (Render instantly for unauthenticated visitors without waiting for API keys)
     if (appView === 'landing') {
         // If user is already logged in, show loader while routing to home
@@ -542,11 +552,6 @@ const App: React.FC = () => {
                 </div>
             </div>
         );
-    }
-
-    // 2. Transition Loader
-    if (isTransitioning) {
-        return <TransitionLoader />;
     }
 
     // 2.5 Maintenance Mode

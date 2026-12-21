@@ -33,26 +33,33 @@ export const getMarketData = async (force: boolean = false, token?: string): Pro
         const bqQuotes = Object.values(batch.quotesByDisplay);
         if (bqQuotes.length > 0) {
             const derivMap = new Map(derivStream.getLatestPrices().map(i => [i.symbol, i]));
-            const merged = Object.entries(ACCURATE_MARKET_FALLBACKS).map(([sym, fb]) => {
+            const merged: MarketDataItem[] = [];
+            for (const sym of Object.keys(ACCURATE_MARKET_FALLBACKS)) {
                 const mapping = resolveBiQuoteInstrument(sym);
                 const bq = mapping?.biquoteSymbol ? batch.quotesByBiQuoteSymbol[mapping.biquoteSymbol] : undefined;
                 if (bq) {
-                    const chg = bq.dayDiffPercent !== undefined ? (bq.mid * bq.dayDiffPercent) / 100 : fb.change;
-                    return {
+                    const chg = bq.dayDiffPercent !== undefined ? (bq.mid * bq.dayDiffPercent) / 100 : 0;
+                    merged.push({
                         symbol: sym,
                         price: bq.mid,
                         bid: bq.bid,
                         ask: bq.ask,
                         change: chg,
-                        changePercent: bq.dayDiffPercent ?? fb.changePercent,
+                        changePercent: bq.dayDiffPercent ?? 0,
                         timestamp: bq.timestampUtcMs,
-                    };
+                    });
+                } else {
+                    const realDeriv = derivMap.get(sym);
+                    if (realDeriv && realDeriv.price > 0) {
+                        merged.push(realDeriv);
+                    }
                 }
-                return derivMap.get(sym) || { symbol: sym, ...fb };
-            });
-            cachedData = merged;
-            lastFetchTimestamp = Date.now();
-            return merged;
+            }
+            if (merged.length > 0) {
+                cachedData = merged;
+                lastFetchTimestamp = Date.now();
+                return merged;
+            }
         }
     } catch (err) {
         console.warn('[MarketData] BiQuote batch fetch fallback:', err);
@@ -93,13 +100,7 @@ export const getMarketData = async (force: boolean = false, token?: string): Pro
         return cachedData;
     }
 
-    const fallbackList = Object.entries(ACCURATE_MARKET_FALLBACKS).map(([symbol, d]) => ({ 
-        symbol, 
-        ...d 
-    }));
-    cachedData = fallbackList;
-    lastFetchTimestamp = Date.now();
-    return fallbackList;
+    return [];
 };
 
 

@@ -1,6 +1,5 @@
-const CACHE_NAME = 'greyalpha-v5';
+const CACHE_NAME = 'greyalpha-v6';
 const ASSETS = [
-  '/',
   '/manifest.json',
   '/icon.svg',
   '/monochrome-icon.svg'
@@ -35,33 +34,29 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Never intercept API calls, non-GET requests, or cross-origin requests
+  // Never intercept API calls, AI Studio shim/auth URLs, Vite dev modules, non-GET, or cross-origin requests
   if (
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/health')
+    url.pathname.startsWith('/health') ||
+    url.pathname.startsWith('/_aistudio') ||
+    url.pathname.startsWith('/__aistudio') ||
+    url.pathname.startsWith('/@vite') ||
+    url.pathname.startsWith('/@react-refresh') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.searchParams.has('__aistudio_auth_token') ||
+    url.searchParams.has('__storage_access_granted')
   ) {
     return;
   }
 
-  // Network-first for navigation and HTML so deployments update instantly
-  if (event.request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html')) {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          if (response && response.status === 200) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-          }
-          return response;
-        })
-        .catch(() => caches.match(event.request))
-    );
+  // Let browser handle navigation directly unless completely offline so auth redirects and updates work reliably
+  if (event.request.mode === 'navigate') {
     return;
   }
 
-  // Network-first for JavaScript and CSS bundles to avoid stale chunk traps
+  // Network-first for static assets
   if (url.pathname.startsWith('/assets/')) {
     event.respondWith(
       fetch(event.request)
@@ -77,10 +72,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache-first for static icons/manifest
-  event.respondWith(
-    caches.match(event.request).then((response) => {
-      return response || fetch(event.request);
-    })
-  );
+  // Cache-first only for explicit static icons/manifest
+  if (ASSETS.includes(url.pathname)) {
+    event.respondWith(
+      caches.match(event.request).then((response) => {
+        return response || fetch(event.request);
+      })
+    );
+  }
 });

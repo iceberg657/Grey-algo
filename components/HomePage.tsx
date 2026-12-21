@@ -203,16 +203,16 @@ export const HomePage: React.FC<HomePageProps> = ({
         const path = 'broadcasts';
         const q = query(
             collection(db, 'broadcasts'),
-            where('active', '==', true),
             orderBy('timestamp', 'desc'),
-            limit(1)
+            limit(5)
         );
         const unsubscribe = onSnapshot(q, (snapshot) => {
             const now = Date.now();
             const validBroadcasts: Broadcast[] = [];
             
-            snapshot.docs.forEach(async (docSnap) => {
+            snapshot.docs.forEach((docSnap) => {
                 const data = docSnap.data() as Broadcast;
+                if (!data.active) return;
                 const age = now - data.timestamp;
                 
                 if (age <= 60000) {
@@ -220,12 +220,16 @@ export const HomePage: React.FC<HomePageProps> = ({
                 }
             });
             
-            setBroadcasts(validBroadcasts);
+            setBroadcasts(validBroadcasts.slice(0, 1));
         }, (err) => {
-            try {
-                handleFirestoreError(err, OperationType.LIST, path);
-            } catch (e) {
-                setCriticalError(e as Error);
+            if (err?.code === 'permission-denied') {
+                try {
+                    handleFirestoreError(err, OperationType.LIST, path);
+                } catch (e) {
+                    setCriticalError(e as Error);
+                }
+            } else {
+                console.warn('[HomePage] Broadcast listener notice:', err?.message || err);
             }
         });
         return () => unsubscribe();

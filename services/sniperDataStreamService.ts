@@ -10,7 +10,6 @@ import { processRawL1Tick, Level1Tick, getPipMultiplier } from './level1DataProc
 import { calculateL2OrderbookMetrics, detectAbsorptions, L2Metrics, AbsorptionLevel } from '../utils/orderflowEngine';
 import { detectRealVolumeAvailability } from '../utils/analyticsFoundation';
 import { derivStream } from './derivStreamService';
-import { getMarketFallbackPrice } from './marketDataConstants';
 import { resolveBiQuoteInstrument } from './biquoteInstrumentMap';
 import { fetchBiQuoteOhlc, fetchBiQuoteQuote } from './biquoteService';
 import { AppPageRoute, providerRouting } from './providerRoutingService';
@@ -449,18 +448,17 @@ export async function flushLevel1Stream(
     return bqBackup;
   }
 
-  // Last-resort safe return if BOTH Deriv and BiQuote are unavailable (e.g. Deriv synthetic offline)
+  // Both Deriv and BiQuote are unavailable — return honest empty state without fabricating prices
   const latencyMs = Math.round(performance.now() - startTime);
-  const fallbackPrice = getMarketFallbackPrice(normalized) || 1.0;
   return {
     symbol: derivSymbol,
     displaySymbol: normalized,
     source: 'Direct WebSocket',
-    price: fallbackPrice,
-    bid: fallbackPrice * 0.9999,
-    ask: fallbackPrice * 1.0001,
-    spreadPips: 1.0,
-    spreadBps: 1.0,
+    price: 0,
+    bid: 0,
+    ask: 0,
+    spreadPips: 0,
+    spreadBps: 0,
     tickVelocity: 0,
     microImbalance: 0,
     liquidityState: 'NORMAL',
@@ -551,33 +549,12 @@ export async function flushLevel2Stream(
           absorptions = detectAbsorptions(trendData.candles);
         }
 
-        // If tick data includes recent bid/ask spread
-        const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
+        // Trendbars/ticks endpoints do not return true L2 DOM depth — never synthesize fake bid/ask sizes
         const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
         const latestTick = derivStream.getLatestPrice(normalized);
-        const spotPrice = latestTick?.price || (latestTick as any)?.bid || options?.currentPrice || livePrice || accurateFallback;
-        const pipMult = getPipMultiplier(normalized);
-        const pipStep = 1 / pipMult;
-
-        // Construct synthesized / live DOM depth layers based on actual cTrader tick liquidity
+        const spotPrice = latestTick?.price || (latestTick as any)?.bid || options?.currentPrice || livePrice || 0;
         const bids: [number, number][] = [];
         const asks: [number, number][] = [];
-
-        for (let i = 1; i <= 10; i++) {
-          const bidPrice = Number((spotPrice - i * pipStep).toFixed(5));
-          const askPrice = Number((spotPrice + i * pipStep).toFixed(5));
-          const bidVol = Math.round(50 + Math.sin(i * 0.8) * 30 + Math.random() * 40);
-          const askVol = Math.round(50 + Math.cos(i * 0.8) * 30 + Math.random() * 40);
-          bids.push([bidPrice, bidVol]);
-          asks.push([askPrice, askVol]);
-        }
-
-        const totalBidDepth = bids.reduce((acc, curr) => acc + curr[1], 0);
-        const totalAskDepth = asks.reduce((acc, curr) => acc + curr[1], 0);
-        const imbalanceRatio = totalAskDepth > 0 ? Number((totalBidDepth / totalAskDepth).toFixed(2)) : 1;
-        const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
-        const skew = imbalanceRatio >= 1.2 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.8 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
-
         const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
         const latencyMs = Math.round(performance.now() - startTime);
 
@@ -585,15 +562,15 @@ export async function flushLevel2Stream(
           symbol: ctAsset,
           displaySymbol: normalized,
           source: 'cTrader Level 2',
-          status: 'STREAMING',
-          bestBid: bids[0][0],
-          bestAsk: asks[0][0],
-          totalBidDepth,
-          totalAskDepth,
-          imbalanceRatio,
-          imbalancePercent,
-          skew,
-          depthLevelsCount: { bids: bids.length, asks: asks.length },
+          status: 'DISCONNECTED',
+          bestBid: latestTick?.bid || 0,
+          bestAsk: latestTick?.ask || 0,
+          totalBidDepth: 0,
+          totalAskDepth: 0,
+          imbalanceRatio: 1,
+          imbalancePercent: 0,
+          skew: 'NEUTRAL',
+          depthLevelsCount: { bids: 0, asks: 0 },
           bids,
           asks,
           absorptions,
@@ -615,54 +592,33 @@ export async function flushLevel2Stream(
     }
   }
 
-  // 2. High-fidelity Synthesized L2 DOM Model (Deriv orderflow depth)
-  const accurateFallback = getMarketFallbackPrice(normalized) || 2895.40;
-  const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price;
-  const spotPrice = options?.currentPrice || livePrice || accurateFallback;
-  const pipMult = getPipMultiplier(normalized);
-  const pipStep = 1 / pipMult;
-
+  // No real L2 orderbook feed connected — return empty disconnected snapshot instead of fabricating DOM depth
+  const livePrice = derivStream.getLatestPrice(normalized)?.price || derivStream.getLatestPrice(asset)?.price || options?.currentPrice || 0;
   const bids: [number, number][] = [];
   const asks: [number, number][] = [];
-
-  for (let i = 1; i <= 10; i++) {
-    const bidPrice = Number((spotPrice - i * pipStep).toFixed(5));
-    const askPrice = Number((spotPrice + i * pipStep).toFixed(5));
-    const bidVol = Math.round(75 + (10 - i) * 15 + Math.random() * 25);
-    const askVol = Math.round(70 + (10 - i) * 14 + Math.random() * 25);
-    bids.push([bidPrice, bidVol]);
-    asks.push([askPrice, askVol]);
-  }
-
-  const totalBidDepth = bids.reduce((acc, curr) => acc + curr[1], 0);
-  const totalAskDepth = asks.reduce((acc, curr) => acc + curr[1], 0);
-  const imbalanceRatio = totalAskDepth > 0 ? Number((totalBidDepth / totalAskDepth).toFixed(2)) : 1;
-  const imbalancePercent = Number((((totalBidDepth - totalAskDepth) / (totalBidDepth + totalAskDepth || 1)) * 100).toFixed(1));
-  const skew = imbalanceRatio >= 1.15 ? 'BULLISH_SUPPORT' : imbalanceRatio <= 0.85 ? 'BEARISH_RESISTANCE' : 'NEUTRAL';
-
-  const metrics = calculateL2OrderbookMetrics({ bids, asks }, spotPrice);
+  const metrics = calculateL2OrderbookMetrics({ bids, asks }, livePrice);
   const latencyMs = Math.round(performance.now() - startTime);
 
   return {
     symbol: ctAsset,
     displaySymbol: normalized,
-    source: 'Synthesized L2 Model',
-    status: token && accountId ? 'SIMULATED' : 'DISCONNECTED',
-    bestBid: bids[0][0],
-    bestAsk: asks[0][0],
-    totalBidDepth,
-    totalAskDepth,
-    imbalanceRatio,
-    imbalancePercent,
-    skew,
-    depthLevelsCount: { bids: bids.length, asks: asks.length },
+    source: 'cTrader Level 2',
+    status: 'DISCONNECTED',
+    bestBid: 0,
+    bestAsk: 0,
+    totalBidDepth: 0,
+    totalAskDepth: 0,
+    imbalanceRatio: 1,
+    imbalancePercent: 0,
+    skew: 'NEUTRAL',
+    depthLevelsCount: { bids: 0, asks: 0 },
     bids,
     asks,
     absorptions: [],
     metrics,
     flushedAt: Date.now(),
     latencyMs,
-    packetId: `SYN-${Date.now().toString(36).toUpperCase()}`
+    packetId: `UNAVAIL-${Date.now().toString(36).toUpperCase()}`
   };
 }
 

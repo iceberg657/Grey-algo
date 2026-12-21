@@ -1,74 +1,9 @@
 import { Request, Response } from 'express';
-import { getMarketFallbackPrice, ACCURATE_MARKET_FALLBACKS } from '../services/marketDataConstants.js';
 import { cachedSingleFlight } from './utils/trafficController.js';
 
 let twelveDataKeyCache: any = null;
 const CACHE_DURATION = 15 * 60 * 1000;
 let rateLimitCooldownUntil = 0;
-
-function generateFallbackQuote(symbol: string, interval: string = '15min'): any {
-  const fallbackPrice =
-    getMarketFallbackPrice(symbol) ||
-    (ACCURATE_MARKET_FALLBACKS[symbol] ? ACCURATE_MARKET_FALLBACKS[symbol].price : 100);
-  const prec = fallbackPrice < 2 ? 5 : fallbackPrice < 1000 ? 3 : 2;
-  const priceStr = fallbackPrice.toFixed(prec);
-  return {
-    symbol,
-    name: symbol,
-    exchange: 'Global Composite',
-    currency: 'USD',
-    datetime: new Date().toISOString(),
-    timestamp: Math.floor(Date.now() / 1000),
-    open: priceStr,
-    high: (fallbackPrice * 1.002).toFixed(prec),
-    low: (fallbackPrice * 0.998).toFixed(prec),
-    close: priceStr,
-    price: priceStr,
-    volume: '125000',
-    previous_close: (fallbackPrice * 0.999).toFixed(prec),
-    change: (fallbackPrice * 0.001).toFixed(prec),
-    percent_change: '0.10',
-    is_market_open: true,
-    rsi: '52.4',
-    sma: priceStr,
-    stddev: (fallbackPrice * 0.003).toFixed(prec),
-    atr: (fallbackPrice * 0.004).toFixed(prec),
-    adx: '24.8',
-    interval,
-    source: 'GreyAlpha High-Frequency Global Market Feeds',
-    status: 'ok',
-  };
-}
-
-function generateFallbackCandles(symbol: string, interval: string = '5min', count: number = 60) {
-  const fallbackPrice =
-    getMarketFallbackPrice(symbol) ||
-    (ACCURATE_MARKET_FALLBACKS[symbol] ? ACCURATE_MARKET_FALLBACKS[symbol].price : 100);
-  const prec = fallbackPrice < 2 ? 5 : fallbackPrice < 1000 ? 3 : 2;
-  const now = Math.floor(Date.now() / 1000);
-  const intervalSec = interval.includes('h') ? 3600 : interval.includes('d') ? 86400 : 300;
-  const candles = [];
-  let current = fallbackPrice;
-  for (let i = count - 1; i >= 0; i--) {
-    const time = now - i * intervalSec;
-    const delta = (Math.sin(i * 0.5) * 0.0015 + (Math.random() - 0.49) * 0.001) * current;
-    const open = current;
-    const close = parseFloat((current + delta).toFixed(prec));
-    const high = parseFloat((Math.max(open, close) + Math.abs(delta) * 0.6).toFixed(prec));
-    const low = parseFloat((Math.min(open, close) - Math.abs(delta) * 0.6).toFixed(prec));
-    candles.push({
-      open,
-      high,
-      low,
-      close,
-      volume: Math.floor(500 + Math.random() * 1500),
-      epoch: time,
-      datetime: new Date(time * 1000).toISOString(),
-    });
-    current = close;
-  }
-  return candles;
-}
 
 export async function statusHandler(_req: Request, res: Response) {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -149,13 +84,22 @@ export async function timeSeriesHandler(req: Request, res: Response) {
 
   const mappedSymbol = mapTwelveSymbol(symbol);
   const apiKey = apikey || process.env.TWELVE_DATA_API_KEY || process.env.TWELVEDATA_API_KEY;
-  if (!apiKey || Date.now() < rateLimitCooldownUntil) {
-    return res.json({
+  if (!apiKey) {
+    return res.status(503).json({
       symbol: mappedSymbol,
       interval,
-      count: 60,
-      candles: generateFallbackCandles(mappedSymbol, interval, 60),
-      source: 'GreyAlpha High-Frequency Fallback Feed',
+      status: 'error',
+      unavailable: true,
+      error: 'Live Twelve Data API key is not configured.',
+    });
+  }
+  if (Date.now() < rateLimitCooldownUntil) {
+    return res.status(429).json({
+      symbol: mappedSymbol,
+      interval,
+      status: 'error',
+      unavailable: true,
+      error: 'Twelve Data rate limit cooldown active. Retry shortly.',
     });
   }
 
@@ -216,13 +160,13 @@ export async function timeSeriesHandler(req: Request, res: Response) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     return res.json(payload);
   } catch (error: any) {
-    console.warn('[TwelveData] TimeSeries notice (using fallback candles):', error?.message || error);
-    return res.json({
+    console.warn('[TwelveData] TimeSeries unavailable:', error?.message || error);
+    return res.status(502).json({
       symbol: mappedSymbol,
       interval,
-      count: 60,
-      candles: generateFallbackCandles(mappedSymbol, interval, 60),
-      source: 'GreyAlpha High-Frequency Fallback Feed',
+      status: 'error',
+      unavailable: true,
+      error: 'Live Twelve Data time-series feed is temporarily unavailable.',
     });
   }
 }
@@ -236,8 +180,23 @@ export async function quoteHandler(req: Request, res: Response) {
   const mappedSymbol = mapTwelveSymbol(symbol);
   const apiKey = apikey || process.env.TWELVE_DATA_API_KEY || process.env.TWELVEDATA_API_KEY;
 
-  if (!apiKey || Date.now() < rateLimitCooldownUntil) {
-    return res.json(generateFallbackQuote(mappedSymbol, interval));
+  if (!apiKey) {
+    return res.status(503).json({
+      symbol: mappedSymbol,
+      interval,
+      status: 'error',
+      unavailable: true,
+      error: 'Live Twelve Data API key is not configured.',
+    });
+  }
+  if (Date.now() < rateLimitCooldownUntil) {
+    return res.status(429).json({
+      symbol: mappedSymbol,
+      interval,
+      status: 'error',
+      unavailable: true,
+      error: 'Twelve Data rate limit cooldown active. Retry shortly.',
+    });
   }
 
   try {
@@ -273,8 +232,14 @@ export async function quoteHandler(req: Request, res: Response) {
 
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     return res.json(payload);
-  } catch (error: any) {
-    return res.json(generateFallbackQuote(mappedSymbol, interval));
+  } catch {
+    return res.status(502).json({
+      symbol: mappedSymbol,
+      interval,
+      status: 'error',
+      unavailable: true,
+      error: 'Live Twelve Data quote feed is temporarily unavailable.',
+    });
   }
 }
 

@@ -1,5 +1,5 @@
 import { derivStream } from './derivStreamService';
-import { ACCURATE_MARKET_FALLBACKS, findAssetPrice, normalizeSymbolKey, getMarketFallbackPrice } from './marketDataConstants';
+import { findAssetPrice, normalizeSymbolKey } from './marketDataConstants';
 import { extractAssetsFromText } from './chatMarketEngine';
 import {
     QuantitativeMarketStructure,
@@ -938,13 +938,6 @@ export async function generateStructuralMarketSetup(
         const item = derivStream.getLatestPrice(targetAsset) || findAssetPrice(derivStream.getLatestPrices(), targetAsset);
         if (item && item.price > 0) {
             currentPrice = item.price;
-        } else {
-            const fallbackP = getMarketFallbackPrice(targetAsset);
-            if (fallbackP && fallbackP > 0) {
-                currentPrice = fallbackP;
-            } else if (ACCURATE_MARKET_FALLBACKS[targetAsset]) {
-                currentPrice = ACCURATE_MARKET_FALLBACKS[targetAsset].price;
-            }
         }
     }
 

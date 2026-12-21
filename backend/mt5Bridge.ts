@@ -26,40 +26,109 @@ let ephemeralDevStateKey: string | null = null;
 let connectorProcess: ChildProcess | null = null;
 let isSpawning = false;
 
+const BARE_PUBLIC_HOSTNAME_RE =
+  /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+function isIpLiteral(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, '');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return true;
+  if (clean.includes(':')) return true;
+  return false;
+}
+
 /**
- * Resolves the Go connector base URL, supporting external deployment (Cloud Run / Cloudflare Containers)
- * via MT5_CONNECTOR_URL or local loopback daemon in non-serverless environments.
+ * Pure parser/validator for MT5_CONNECTOR_URL.
+ * - Accepts canonical http(s) origins (requiring https:// on Vercel and for non-loopback production hosts).
+ * - Safely upgrades bare public DNS hostnames (e.g., Railway service domains entered without scheme) to strict https://.
+ * - Rejects embedded credentials, query strings, fragments, non-root paths, and malformed inputs.
  */
-function resolveConnectorBaseUrl(): { url: string | null; isExternal: boolean; error?: string } {
-  const configuredUrl = (process.env.MT5_CONNECTOR_URL || '').trim().replace(/\/+$/, '');
-  if (configuredUrl) {
-    try {
-      const parsed = new URL(configuredUrl);
-      const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
-      if (IS_VERCEL && parsed.protocol !== 'https:') {
-        return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use https:// on Vercel' };
-      }
-      if (IS_PRODUCTION && parsed.protocol !== 'https:' && !isLoopback) {
-        return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use https:// in production' };
-      }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use http(s) scheme' };
-      }
-      return { url: configuredUrl, isExternal: true };
-    } catch {
-      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL is not a valid URL' };
+export function parseConnectorBaseUrl(
+  rawUrl: string | undefined,
+  opts: { isVercel?: boolean; isProduction?: boolean } = {}
+): { url: string | null; isExternal: boolean; normalizedFromBareHost?: boolean; error?: string } {
+  const isVercel = opts.isVercel ?? IS_VERCEL;
+  const isProduction = opts.isProduction ?? IS_PRODUCTION;
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+
+  if (!trimmed) {
+    if (isVercel) {
+      return {
+        url: null,
+        isExternal: true,
+        error: 'MT5_CONNECTOR_URL is required in serverless/Vercel deployments (Go connector cannot run as a Vercel child process)',
+      };
+    }
+    return { url: LOCAL_BASE_URL, isExternal: false };
+  }
+
+  let candidate = trimmed;
+  let normalizedFromBareHost = false;
+
+  if (!candidate.includes('://')) {
+    if (
+      BARE_PUBLIC_HOSTNAME_RE.test(candidate) &&
+      !isLoopbackHost(candidate) &&
+      !isIpLiteral(candidate)
+    ) {
+      candidate = `https://${candidate}`;
+      normalizedFromBareHost = true;
+    } else {
+      return {
+        url: null,
+        isExternal: true,
+        error: 'MT5_CONNECTOR_URL must be a valid https:// origin (for example https://<service>.up.railway.app)',
+      };
     }
   }
 
-  if (IS_VERCEL) {
-    return {
-      url: null,
-      isExternal: true,
-      error: 'MT5_CONNECTOR_URL is required in serverless/Vercel deployments (Go connector cannot run as a Vercel child process)',
-    };
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use https:// (or http:// for local dev only)' };
+    }
+    if (parsed.username || parsed.password) {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must not contain embedded credentials' };
+    }
+    if (parsed.search || parsed.hash) {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must not contain query parameters or fragments' };
+    }
+    if (parsed.pathname && parsed.pathname !== '/') {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must be a base origin without a path suffix' };
+    }
+    const loopback = isLoopbackHost(parsed.hostname);
+    if (isVercel && parsed.protocol !== 'https:') {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use https:// on Vercel' };
+    }
+    if (isProduction && parsed.protocol !== 'https:' && !loopback) {
+      return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL must use https:// in production' };
+    }
+    return { url: parsed.origin, isExternal: true, normalizedFromBareHost };
+  } catch {
+    return { url: null, isExternal: true, error: 'MT5_CONNECTOR_URL is not a valid URL' };
   }
+}
 
-  return { url: LOCAL_BASE_URL, isExternal: false };
+/**
+ * Resolves the Go connector base URL, supporting external deployment (Railway / Cloud Run / Cloudflare Containers)
+ * via MT5_CONNECTOR_URL or local loopback daemon in non-serverless environments.
+ */
+function resolveConnectorBaseUrl(): { url: string | null; isExternal: boolean; normalizedFromBareHost?: boolean; error?: string } {
+  return parseConnectorBaseUrl(process.env.MT5_CONNECTOR_URL, {
+    isVercel: IS_VERCEL,
+    isProduction: IS_PRODUCTION,
+  });
+}
+
+function getEffectiveTradingEnabled(): false {
+  if ((process.env.MT5_TRADING_ENABLED || '').trim().toLowerCase() === 'true') {
+    console.warn('[MT5 Bridge] MT5_TRADING_ENABLED=true is ignored: order execution is strictly locked off in this stage.');
+  }
+  return false;
 }
 
 /**
@@ -308,11 +377,10 @@ export async function mt5BrokerSearchHandler(req: AuthenticatedRequest, res: Res
 
     const body = await upstream.json();
     return res.status(upstream.status).json(body);
-  } catch (err: any) {
-    console.warn('[MT5 Bridge] Broker search error:', err?.message || err);
+  } catch {
+    console.warn('[MT5 Bridge] Broker search error: upstream unreachable');
     return res.status(502).json({
       error: 'MT5 connector discovery service unreachable.',
-      details: err?.message || String(err),
     });
   }
 }
@@ -345,11 +413,10 @@ export async function mt5ServersHandler(req: AuthenticatedRequest, res: Response
 
     const body = await upstream.json();
     return res.status(upstream.status).json(body);
-  } catch (err: any) {
-    console.warn('[MT5 Bridge] Server lookup error:', err?.message || err);
+  } catch {
+    console.warn('[MT5 Bridge] Server lookup error: upstream unreachable');
     return res.status(502).json({
       error: 'MT5 connector server lookup unreachable.',
-      details: err?.message || String(err),
     });
   }
 }
@@ -391,11 +458,10 @@ export async function mt5LatencyHandler(req: AuthenticatedRequest, res: Response
 
     const body = await upstream.json();
     return res.status(upstream.status).json(body);
-  } catch (err: any) {
-    console.warn('[MT5 Bridge] Latency measurement error:', err?.message || err);
+  } catch {
+    console.warn('[MT5 Bridge] Latency measurement error: upstream unreachable');
     return res.status(502).json({
       error: 'MT5 connector latency benchmark unreachable.',
-      details: err?.message || String(err),
     });
   }
 }
@@ -404,10 +470,12 @@ export async function mt5LatencyHandler(req: AuthenticatedRequest, res: Response
  * Health check handler for GET /api/mt5/health
  */
 export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response) {
+  const tradingEnabled = getEffectiveTradingEnabled();
   const target = resolveConnectorBaseUrl();
   if (!target.url) {
     return res.status(503).json({
       connector: 'unconfigured',
+      tradingEnabled,
       error: target.error,
     });
   }
@@ -416,6 +484,7 @@ export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response
   if (!secret) {
     return res.status(503).json({
       connector: 'misconfigured',
+      tradingEnabled,
       error: 'MT5_CONNECTOR_SECRET is not configured on backend',
     });
   }
@@ -429,12 +498,25 @@ export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response
     });
     if (upstream.ok) {
       const data = await upstream.json();
-      return res.status(200).json({ connector: 'online', mode: target.isExternal ? 'external' : 'local', details: data });
+      return res.status(200).json({
+        connector: 'online',
+        mode: target.isExternal ? 'external' : 'local',
+        tradingEnabled,
+        details: {
+          service: data?.service,
+          version: data?.version,
+          status: data?.status,
+          uptimeSec: data?.uptimeSec,
+          tradingEnabled: Boolean(data?.tradingEnabled),
+          activeSessions: data?.activeSessions,
+        },
+      });
     }
     if (target.isExternal && (upstream.status === 502 || upstream.status === 503 || upstream.status === 504)) {
       return res.status(200).json({
         connector: 'waking',
         mode: 'external',
+        tradingEnabled,
         retryable: true,
         status: upstream.status,
         message: 'MT5 connector container is waking up. Retrying health check shortly.',
@@ -442,7 +524,11 @@ export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response
     }
     return res.status(upstream.status).json({
       connector: 'error',
+      tradingEnabled,
       status: upstream.status,
+      error: upstream.status === 401
+        ? 'Connector rejected internal authentication secret. Verify MT5_CONNECTOR_SECRET matches Railway.'
+        : `Connector health check returned HTTP ${upstream.status}.`,
     });
   } catch {
     // Connector not reachable (may be cold-starting on external host)
@@ -450,6 +536,7 @@ export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response
   return res.status(200).json({
     connector: target.isExternal ? 'waking' : 'offline',
     mode: target.isExternal ? 'external' : 'local',
+    tradingEnabled,
     retryable: target.isExternal,
     message: target.isExternal
       ? 'MT5 connector service is waking up or starting. Try connecting in a few seconds.'
@@ -520,8 +607,8 @@ export async function mt5SessionConnectHandler(req: AuthenticatedRequest, res: R
       body.error = body.error.split(rawPassword).join('[REDACTED]');
     }
     return res.status(upstream.status).json(body);
-  } catch (err: any) {
-    console.warn('[MT5 Bridge] Session connect error:', err?.message || 'upstream unreachable');
+  } catch {
+    console.warn('[MT5 Bridge] Session connect error: upstream unreachable');
     return res.status(503).json({
       error: 'MT5 connector service is waking up or temporarily unreachable. Please retry shortly.',
       code: 'CONNECTOR_WAKING',
@@ -734,4 +821,136 @@ export async function mt5SessionHeartbeatHandler(req: AuthenticatedRequest, res:
     });
   }
 }
+
+const MT5_SYMBOL_RE = /^[A-Za-z0-9._-]{1,32}$/;
+const MT5_ALLOWED_TIMEFRAMES = new Set(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1', 'MN1']);
+
+async function proxySessionMarketGet(
+  req: AuthenticatedRequest,
+  res: Response,
+  buildPath: (sessionId: string) => { path: string; error?: string }
+) {
+  const ownerUid = getAuthenticatedUid(req);
+  if (!ownerUid) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const sessionId = parseSessionIdParam(req);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'Invalid sessionId format' });
+  }
+  const built = buildPath(sessionId);
+  if (built.error) {
+    return res.status(400).json({ error: built.error });
+  }
+  const ready = await ensureMT5ConnectorRunning();
+  if (!ready.ok || !ready.baseUrl || !ready.secret) {
+    return res.status(503).json({ error: ready.error || 'MT5 connector unavailable' });
+  }
+
+  try {
+    const upstream = await fetch(`${ready.baseUrl}${built.path}`, {
+      headers: {
+        Accept: 'application/json',
+        [INTERNAL_SECRET_HEADER]: ready.secret,
+        [OWNER_UID_HEADER]: ownerUid,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const contentType = upstream.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return res.status(upstream.status === 404 ? 404 : 502).json({
+        error:
+          upstream.status === 404
+            ? 'Connected MT5 connector does not expose this broker market-data endpoint yet. Redeploy the updated Go connector to Railway.'
+            : 'MT5 connector returned a non-JSON response.',
+      });
+    }
+
+    const body = await upstream.json();
+    return res.status(upstream.status).json(body);
+  } catch {
+    return res.status(502).json({ error: 'MT5 connector broker market-data service unreachable.' });
+  }
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/symbols
+ * Authoritative broker symbol directory (no external provider fallback).
+ */
+export async function mt5SessionSymbolsHandler(req: AuthenticatedRequest, res: Response) {
+  return proxySessionMarketGet(req, res, (sessionId) => ({
+    path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/symbols`,
+  }));
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/symbols/:symbol/spec
+ * Broker-reported symbol specification; trading session schedule availability is explicitly flagged.
+ */
+export async function mt5SessionSymbolSpecHandler(req: AuthenticatedRequest, res: Response) {
+  const symbol = typeof req.params?.symbol === 'string' ? req.params.symbol.trim() : '';
+  if (!MT5_SYMBOL_RE.test(symbol)) {
+    return res.status(400).json({ error: 'Invalid broker symbol format' });
+  }
+  return proxySessionMarketGet(req, res, (sessionId) => ({
+    path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/symbols/${encodeURIComponent(symbol)}/spec`,
+  }));
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/quotes?symbols=EURUSD,GBPUSD
+ * Live Bid/Ask/Spread snapshots strictly from the connected MT5 broker session.
+ */
+export async function mt5SessionQuotesHandler(req: AuthenticatedRequest, res: Response) {
+  const raw = typeof req.query?.symbols === 'string' ? req.query.symbols.trim() : '';
+  const symbols = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 25);
+  if (symbols.length === 0 || symbols.some((s) => !MT5_SYMBOL_RE.test(s))) {
+    return res.status(400).json({ error: "Query parameter 'symbols' must contain 1-25 valid broker symbol names." });
+  }
+  return proxySessionMarketGet(req, res, (sessionId) => ({
+    path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/quotes?symbols=${encodeURIComponent(symbols.join(','))}`,
+  }));
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/ticks?symbol=EURUSD&limit=60
+ * Recent real ticks captured from the connected MT5 broker session.
+ */
+export async function mt5SessionTicksHandler(req: AuthenticatedRequest, res: Response) {
+  const symbol = typeof req.query?.symbol === 'string' ? req.query.symbol.trim() : '';
+  if (!MT5_SYMBOL_RE.test(symbol)) {
+    return res.status(400).json({ error: "Valid 'symbol' query parameter is required." });
+  }
+  const rawLimit = typeof req.query?.limit === 'string' ? parseInt(req.query.limit, 10) : 60;
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 60;
+  return proxySessionMarketGet(req, res, (sessionId) => ({
+    path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/ticks?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
+  }));
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/candles?symbol=EURUSD&timeframe=M15&count=100
+ * Historical & live OHLC candles strictly from the connected MT5 broker session.
+ */
+export async function mt5SessionCandlesHandler(req: AuthenticatedRequest, res: Response) {
+  const symbol = typeof req.query?.symbol === 'string' ? req.query.symbol.trim() : '';
+  if (!MT5_SYMBOL_RE.test(symbol)) {
+    return res.status(400).json({ error: "Valid 'symbol' query parameter is required." });
+  }
+  const tfRaw = typeof req.query?.timeframe === 'string' ? req.query.timeframe.trim().toUpperCase() : 'M15';
+  if (!MT5_ALLOWED_TIMEFRAMES.has(tfRaw)) {
+    return res.status(400).json({ error: 'Unsupported timeframe. Allowed: M1, M5, M15, M30, H1, H4, D1, W1, MN1.' });
+  }
+  const rawCount = typeof req.query?.count === 'string' ? parseInt(req.query.count, 10) : 100;
+  const count = Number.isFinite(rawCount) ? Math.min(500, Math.max(1, rawCount)) : 100;
+  return proxySessionMarketGet(req, res, (sessionId) => ({
+    path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tfRaw)}&count=${count}`,
+  }));
+}
+
 

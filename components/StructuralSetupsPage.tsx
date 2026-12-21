@@ -51,7 +51,7 @@ import {
     refreshCTraderAccessToken,
 } from '../services/chartInstrumentCatalog';
 import { derivStream, DerivConnectionStatus } from '../services/derivStreamService';
-import { ACCURATE_MARKET_FALLBACKS, findAssetPrice, normalizeSymbolKey, getMarketFallbackPrice } from '../services/marketDataConstants';
+import { findAssetPrice, normalizeSymbolKey } from '../services/marketDataConstants';
 import { 
     StructuralSetup, 
     SetupScenarioPlan,
@@ -507,7 +507,12 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         setIsScanningStructure(true);
         setShowPreScanPanel(true);
         try {
-            const currentPrice = livePriceItem?.price || getMarketFallbackPrice(selectedAsset) || ACCURATE_MARKET_FALLBACKS[selectedAsset]?.price || 100;
+            const currentPrice = livePriceItem?.price || 0;
+            if (!(currentPrice > 0)) {
+                setSearchNotification(`Live price unavailable for ${selectedAsset}. Waiting for verified market feed.`);
+                setTimeout(() => setSearchNotification(null), 3500);
+                return;
+            }
             const scan = await scanMarketStructureBeforeSetup(selectedAsset, currentPrice, selectedTimeframe);
             setPreScanResult(scan);
         } catch (err) {
@@ -672,14 +677,8 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
             console.warn('[cTrader L2] Fallback fetch notice:', e);
         }
 
-        // Baseline fallback if API is not yet authorized
-        const baseline = ACCURATE_MARKET_FALLBACKS[selectedAsset] || { price: 1.13000 };
-        setLivePriceItem({
-            symbol: selectedAsset,
-            price: baseline.price,
-            source: 'cTrader L2'
-        } as any);
-        setCtraderStatus('connected');
+        // cTrader API not authorized or unavailable — never seed fake baseline prices or spoof connected status
+        setCtraderStatus('disconnected');
     }, [selectedAsset]);
 
     const connectCTraderStream = useCallback((attemptedRefresh = false) => {
@@ -806,13 +805,10 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
                 setDerivStatus(status);
             });
 
-            // Initial price
+            // Initial live price only (never seed static fallbacks)
             const initial = derivStream.getLatestPrice(selectedAsset) || 
                 findAssetPrice(derivStream.getLatestPrices(), selectedAsset) ||
-                (ACCURATE_MARKET_FALLBACKS[selectedAsset] ? {
-                    symbol: selectedAsset,
-                    ...ACCURATE_MARKET_FALLBACKS[selectedAsset]
-                } : null);
+                null;
 
             if (initial) {
                 setLivePriceItem(initial);
@@ -969,7 +965,7 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
         try {
             await recordAiUsage(userMetadata?.uid, 'setups', userMetadata);
             setSetupsQuota(getDailyAiUsageSummary(userMetadata?.uid, userMetadata));
-            const currentPrice = livePriceItem?.price || getMarketFallbackPrice(selectedAsset) || ACCURATE_MARKET_FALLBACKS[selectedAsset]?.price || 100;
+            const currentPrice = livePriceItem?.price || 0;
             const result = await generateStructuralMarketSetup(
                 effectivePrompt, 
                 selectedAsset, 
@@ -1006,7 +1002,18 @@ export const StructuralSetupsPage: React.FC<StructuralSetupsPageProps> = ({ onBa
             }
         } catch (err) {
             console.error('[StructuralSetupsPage] Error generating setup:', err);
-            const fallbackPrice = livePriceItem?.price || getMarketFallbackPrice(selectedAsset) || 100;
+            const fallbackPrice = livePriceItem?.price || 0;
+            if (!(fallbackPrice > 0)) {
+                const errorMsg: SetupChatMessage = {
+                    id: `asst_${Date.now()}`,
+                    sender: 'assistant',
+                    text: `Unable to generate a setup for ${selectedAsset} because a live market price is currently unavailable.`,
+                    timestamp: Date.now(),
+                    activeAsset: selectedAsset
+                };
+                setMessages(prev => [...prev, errorMsg]);
+                return;
+            }
             const fallbackSetup = generateStructuralFallbackSetup(
                 selectedAsset,
                 fallbackPrice,
@@ -1238,7 +1245,7 @@ Generated: ${new Date().toUTCString()}`;
                                     ? 'Re-syncing Feed...' 
                                     : dataProvider === 'deriv'
                                     ? `Deriv WS: ${derivStatus === 'STREAMING' ? 'Live' : 'Standby'}`
-                                    : `cTrader L2: ${ctraderStatus === 'connected' ? 'Live' : ctraderStatus === 'connecting' ? 'Connecting' : 'Active'}`}
+                                    : `cTrader L2: ${ctraderStatus === 'connected' ? 'Live' : ctraderStatus === 'connecting' ? 'Connecting' : 'Disconnected'}`}
                             </span>
                             <span className="font-mono text-[11px] font-bold text-slate-700 dark:text-slate-300 md:hidden">
                                 {isSyncingDeriv ? 'Sync...' : 'Sync'}

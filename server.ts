@@ -45,6 +45,11 @@ import {
   mt5SessionStatusHandler,
   mt5SessionDisconnectHandler,
   mt5SessionReconnectHandler,
+  mt5SessionSymbolsHandler,
+  mt5SessionSymbolSpecHandler,
+  mt5SessionQuotesHandler,
+  mt5SessionTicksHandler,
+  mt5SessionCandlesHandler,
   mt5DiscoveryRateLimit,
   mt5LatencyRateLimit,
   shutdownMT5Connector,
@@ -746,6 +751,13 @@ export async function createViteApp() {
   app.get('/api/mt5/sessions/:sessionId/status', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionStatusHandler);
   app.post('/api/mt5/sessions/:sessionId/disconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionDisconnectHandler);
   app.post('/api/mt5/sessions/:sessionId/reconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionReconnectHandler);
+
+  // MT5 Direct Connector: Broker-Sourced Read-Only Market Data (no external API fallback; TradingEnabled=false)
+  app.get('/api/mt5/sessions/:sessionId/symbols', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionSymbolsHandler);
+  app.get('/api/mt5/sessions/:sessionId/symbols/:symbol/spec', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionSymbolSpecHandler);
+  app.get('/api/mt5/sessions/:sessionId/quotes', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionQuotesHandler);
+  app.get('/api/mt5/sessions/:sessionId/ticks', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionTicksHandler);
+  app.get('/api/mt5/sessions/:sessionId/candles', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionCandlesHandler);
 
   // Gemini AI Proxy Routes (VPN-free server execution)
   app.post('/api/gemini/analyze', analyzeHandler);

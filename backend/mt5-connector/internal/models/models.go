@@ -208,3 +208,123 @@ type SessionReconnectRequest struct {
 	Password string `json:"password,omitempty"`
 }
 
+// SymbolSpecSnapshot describes a broker-reported MT5 symbol specification (command 34 + command 17).
+type SymbolSpecSnapshot struct {
+	Name                     string  `json:"name"`
+	ID                       int64   `json:"id"`
+	Digits                   int     `json:"digits"`
+	Point                    float64 `json:"point,omitempty"`
+	Spread                   int     `json:"spread,omitempty"`
+	TradeMode                int     `json:"tradeMode,omitempty"`
+	ContractSize             float64 `json:"contractSize,omitempty"`
+	TickValue                float64 `json:"tickValue,omitempty"`
+	TickSize                 float64 `json:"tickSize,omitempty"`
+	CalcMode                 int     `json:"calcMode,omitempty"`
+	MinVolume                int64   `json:"minVolume,omitempty"`
+	MaxVolume                int64   `json:"maxVolume,omitempty"`
+	VolumeStep               int64   `json:"volumeStep,omitempty"`
+	SwapLong                 float64 `json:"swapLong,omitempty"`
+	SwapShort                float64 `json:"swapShort,omitempty"`
+	InitialMargin            float64 `json:"initialMargin,omitempty"`
+	MaintenanceMargin        float64 `json:"maintenanceMargin,omitempty"`
+	SpecLoaded               bool    `json:"specLoaded"`
+	TradingSessionsAvailable bool    `json:"tradingSessionsAvailable"`
+	TradingSessionsNote      string  `json:"tradingSessionsNote,omitempty"`
+}
+
+// BrokerSymbolsResponse lists symbols exposed directly by the connected MT5 broker session.
+type BrokerSymbolsResponse struct {
+	SessionID string               `json:"sessionId"`
+	Server    string               `json:"server"`
+	Source    string               `json:"source"` // Always "mt5_broker"
+	Count     int                  `json:"count"`
+	Symbols   []SymbolSpecSnapshot `json:"symbols"`
+	Note      string               `json:"note,omitempty"`
+	FetchedAt time.Time            `json:"fetchedAt"`
+}
+
+// BrokerQuoteSnapshot holds a real bid/ask quote received directly from the connected MT5 broker.
+type BrokerQuoteSnapshot struct {
+	Symbol       string    `json:"symbol"`
+	Server       string    `json:"server"`
+	Source       string    `json:"source"` // Always "mt5_broker"
+	Bid          float64   `json:"bid"`
+	Ask          float64   `json:"ask"`
+	SpreadPrice  float64   `json:"spreadPrice"`
+	SpreadPoints *float64  `json:"spreadPoints,omitempty"`
+	Digits       int       `json:"digits"`
+	RawBid       int64     `json:"rawBid"`
+	RawAsk       int64     `json:"rawAsk"`
+	Time         time.Time `json:"time"`
+}
+
+// BrokerQuotesResponse wraps real bid/ask snapshots for requested broker symbols.
+type BrokerQuotesResponse struct {
+	SessionID          string                `json:"sessionId"`
+	Server             string                `json:"server"`
+	Source             string                `json:"source"` // Always "mt5_broker"
+	Quotes             []BrokerQuoteSnapshot `json:"quotes"`
+	UnavailableSymbols []string              `json:"unavailableSymbols,omitempty"`
+	FetchedAt          time.Time             `json:"fetchedAt"`
+}
+
+// BrokerTickSnapshot records a real tick received via MT5 OnQuote callback.
+type BrokerTickSnapshot struct {
+	Symbol      string    `json:"symbol"`
+	Bid         float64   `json:"bid"`
+	Ask         float64   `json:"ask"`
+	SpreadPrice float64   `json:"spreadPrice"`
+	Digits      int       `json:"digits"`
+	Time        time.Time `json:"time"`
+}
+
+// BrokerTicksResponse returns recent live ticks captured from the connected MT5 broker session.
+type BrokerTicksResponse struct {
+	SessionID   string               `json:"sessionId"`
+	Server      string               `json:"server"`
+	Symbol      string               `json:"symbol"`
+	Source      string               `json:"source"` // Always "mt5_broker"
+	Count       int                  `json:"count"`
+	LatestQuote *BrokerQuoteSnapshot `json:"latestQuote,omitempty"`
+	Ticks       []BrokerTickSnapshot `json:"ticks"`
+	FetchedAt   time.Time            `json:"fetchedAt"`
+}
+
+// BrokerCandleSnapshot holds a single OHLC bar from the connected MT5 broker session.
+type BrokerCandleSnapshot struct {
+	Time       time.Time `json:"time"`
+	Timestamp  int64     `json:"timestamp"`
+	Open       float64   `json:"open"`
+	High       float64   `json:"high"`
+	Low        float64   `json:"low"`
+	Close      float64   `json:"close"`
+	TickVolume int64     `json:"tickVolume"`
+	Spread     int       `json:"spread"`
+}
+
+// BrokerCandlesResponse returns historical/live OHLC bars sourced strictly from the connected MT5 broker.
+type BrokerCandlesResponse struct {
+	SessionID string                 `json:"sessionId"`
+	Server    string                 `json:"server"`
+	Symbol    string                 `json:"symbol"`
+	Timeframe string                 `json:"timeframe"`
+	Source    string                 `json:"source"` // Always "mt5_broker"
+	Count     int                    `json:"count"`
+	Candles   []BrokerCandleSnapshot `json:"candles"`
+	FetchedAt time.Time              `json:"fetchedAt"`
+}
+
+// BrokerSymbolSpecResponse wraps a single symbol's specification and session-schedule availability flag.
+type BrokerSymbolSpecResponse struct {
+	SessionID                string              `json:"sessionId"`
+	Server                   string              `json:"server"`
+	Symbol                   string              `json:"symbol"`
+	Source                   string              `json:"source"` // Always "mt5_broker"
+	SpecLoaded               bool                `json:"specLoaded"`
+	Spec                     *SymbolSpecSnapshot `json:"spec,omitempty"`
+	TradingSessionsAvailable bool                `json:"tradingSessionsAvailable"`
+	TradingSessionsNote      string              `json:"tradingSessionsNote"`
+	FetchedAt                time.Time           `json:"fetchedAt"`
+}
+
+

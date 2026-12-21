@@ -77,6 +77,11 @@ type managedSession struct {
 
 	client AccountClient
 
+	symbolsLoaded bool
+	specLoaded    map[string]bool
+	symbolDigits  map[string]int
+	tickHistory   map[string][]models.BrokerTickSnapshot
+
 	reconnMu     sync.Mutex
 	supCancel    context.CancelFunc
 	kickReconn   chan struct{}
@@ -954,6 +959,12 @@ func (m *SessionManager) stopAndDeleteLocked(sess *managedSession) {
 }
 
 func (m *SessionManager) attachClientHooks(sess *managedSession, client AccountClient) {
+	client.OnQuote(func(q mtapi.Quote) {
+		sess.recordQuoteTick(client, q)
+	})
+	client.OnSpec(func(spec mtapi.SymbolSpec) {
+		sess.recordSymbolSpec(client, spec)
+	})
 	client.OnReconnect(func() {
 		now := time.Now().UTC()
 		sess.mu.Lock()

@@ -164,21 +164,8 @@ async function generateFallbackItem(symbol: string) {
     };
   }
 
-  const fallback = ACCURATE_BASELINES[symbol] || { price: 100.0, changePercent: 0.0 };
-  const timeFactor = Date.now() / 2500;
-  const seed = symbol.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0);
-  const microDrift = Math.sin(timeFactor + seed) * 0.0006;
-  const currentPrice = parseFloat((fallback.price * (1 + microDrift)).toFixed(prec));
-  const effectiveChangePercent = parseFloat((fallback.changePercent + microDrift * 100).toFixed(2));
-  const change = parseFloat(((currentPrice * effectiveChangePercent) / 100).toFixed(prec));
-
-  return {
-    symbol,
-    price: currentPrice,
-    change,
-    changePercent: effectiveChangePercent,
-    timestamp: Date.now(),
-  };
+  // Real-data-only policy: never fabricate sine-wave prices around hardcoded baselines
+  return null;
 }
 
 async function fetchSnapshotUncoalesced(token?: string): Promise<any[]> {
@@ -186,11 +173,11 @@ async function fetchSnapshotUncoalesced(token?: string): Promise<any[]> {
   const symbols = Object.keys(SYMBOLS_MAP);
 
   if (isCircuitBroken) {
-    const results = await withConcurrencyLimit(symbols, 5, (s) => generateFallbackItem(s));
+    const results = (await withConcurrencyLimit(symbols, 5, (s) => generateFallbackItem(s))).filter(Boolean);
     if (results.length > 0) {
       marketDataCache = { timestamp: Date.now(), data: results };
     }
-    return marketDataCache.data;
+    return results.length > 0 ? results : marketDataCache.data;
   }
 
   console.log('[MarketData] Fetching live ticker snapshot from Deriv...');
@@ -229,7 +216,7 @@ async function fetchSnapshotUncoalesced(token?: string): Promise<any[]> {
         missingSymbols.forEach((s, idx) => fallbackMap.set(s, resolvedFallbacks[idx]));
       }
 
-      const mergedResults = symbols.map((s) => resultsMap.get(s) || fallbackMap.get(s));
+      const mergedResults = symbols.map((s) => resultsMap.get(s) || fallbackMap.get(s)).filter(Boolean);
       if (mergedResults.length > 0) {
         marketDataCache = { timestamp: Date.now(), data: mergedResults };
       }

@@ -20,13 +20,21 @@ var (
 	ErrLiveAccountProhibited = errors.New("mt5-dial: live accounts are strictly prohibited (demo-only enforcement)")
 )
 
-// AccountClient abstracts the read-only session lifecycle surface of *mtapi.Client.
+// AccountClient abstracts the read-only session lifecycle and broker market-data surface of *mtapi.Client.
 // Trading operations are intentionally excluded from this interface (TradingEnabled: false).
 type AccountClient interface {
 	Account(ctx context.Context) (mtapi.Account, error)
 	CachedAccount() (mtapi.Account, bool)
 	Positions(ctx context.Context) ([]mtapi.Position, error)
 	Orders(ctx context.Context) ([]mtapi.Order, error)
+	Symbols(ctx context.Context) (map[string]mtapi.Symbol, error)
+	Symbol(name string) (mtapi.Symbol, bool)
+	Subscribe(ctx context.Context, symbols ...string) error
+	SubscribeQuote(ctx context.Context, symbol string) (mtapi.Quote, error)
+	Quote(symbol string) (mtapi.Quote, bool)
+	Candles(ctx context.Context, symbol string, tf mtapi.Timeframe, count int) ([]mtapi.Candle, error)
+	OnQuote(fn func(mtapi.Quote))
+	OnSpec(fn func(mtapi.SymbolSpec))
 	OnReconnect(fn func())
 	Close() error
 	Server() string

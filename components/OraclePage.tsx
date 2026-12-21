@@ -6,7 +6,7 @@ import { fetchMultipleLevel1Ticks, formatLevel1DataForGeminiLive, streamLevel1To
 import { HighlightedTradeText } from './StructuralSetupsPage';
 import { generateStructuralFallbackSetup, generateStructuralMarketSetup, buildSetupSummaryMarkdown, getPipMetrics } from '../services/structuralSetupService';
 import { derivStream } from '../services/derivStreamService';
-import { ACCURATE_MARKET_FALLBACKS, findAssetPrice } from '../services/marketDataConstants';
+import { findAssetPrice } from '../services/marketDataConstants';
 import { useAuthContext } from './contexts/AuthContext';
 import { checkCanUseAi, recordAiUsage } from '../services/dailyAiUsageService';
 
@@ -553,12 +553,21 @@ export const OraclePage: React.FC<OraclePageProps> = ({ onBack, isHidden = false
                     const item = derivStream.getLatestPrice(reqSymbol) || findAssetPrice(derivStream.getLatestPrices(), reqSymbol);
                     if (item && item.price > 0) {
                       liveP = item.price;
-                    } else if (ACCURATE_MARKET_FALLBACKS[reqSymbol]) {
-                      liveP = ACCURATE_MARKET_FALLBACKS[reqSymbol].price;
                     } else if (typeof args?.currentPrice === 'number' && args.currentPrice > 0) {
                       liveP = args.currentPrice;
-                    } else {
-                      liveP = 1.12660;
+                    }
+
+                    if (!(liveP > 0)) {
+                      sessionPromise.then(s => {
+                        s.sendToolResponse({
+                          functionResponses: [{
+                            id: call.id,
+                            name: call.name,
+                            response: { error: `Live price unavailable for ${reqSymbol}. Cannot generate setup without verified market data.` }
+                          }]
+                        });
+                      }).catch(() => {});
+                      return;
                     }
 
                     const setup = generateStructuralFallbackSetup(reqSymbol, liveP, reqBias, reqConcept, selectedTimeframeRef.current);

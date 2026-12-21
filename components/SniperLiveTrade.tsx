@@ -1215,28 +1215,11 @@ export const SniperLiveTrade: React.FC<SniperLiveTradeProps> = ({ onBack, userMe
                   console.warn("[SniperLiveTrade] BiQuote backup failed:", bqErr);
               }
           }
-          
           if (!entryData || !entryData.candles || entryData.candles.length === 0) {
-              // Synthetic baseline market generator for offline/interrupted scenarios
-              const basePrice = symbol.includes('BTC') ? 92500 : symbol.includes('ETH') ? 2750 : symbol.includes('JPY') ? 154.50 : symbol.includes('US30') ? 43850 : symbol.includes('XAU') || symbol.includes('GOLD') ? 2890 : 1.0850;
-              const genCandles = (count: number, stepSecs: number) => {
-                  const arr = [];
-                  let curr = basePrice;
-                  const nowSec = Math.floor(Date.now() / 1000);
-                  for (let i = count; i >= 0; i--) {
-                      const delta = (Math.random() - 0.49) * (curr * 0.001);
-                      const open = curr;
-                      const close = curr + delta;
-                      const high = Math.max(open, close) + Math.random() * (curr * 0.0005);
-                      const low = Math.min(open, close) - Math.random() * (curr * 0.0005);
-                      curr = close;
-                      arr.push({ open, high, low, close, epoch: nowSec - (i * stepSecs), volume: Math.floor(Math.random() * 50 + 10) });
-                  }
-                  return arr;
-              };
-              entryData = { symbol, candles: genCandles(counts.entryCount, timeframes.entry) };
-              confirmData = { symbol, candles: genCandles(counts.confirmCount, timeframes.confirm) };
-              htfData = { symbol, candles: genCandles(counts.htfCount, timeframes.htf) };
+              console.warn(`[SniperLiveTrade] No live candle data available for ${asset}; skipping synthetic candle generation.`);
+              entryData = { symbol, candles: [] };
+              confirmData = { symbol, candles: [] };
+              htfData = { symbol, candles: [] };
           }
       }
 

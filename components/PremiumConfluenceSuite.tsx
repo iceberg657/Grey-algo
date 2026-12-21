@@ -96,36 +96,6 @@ const DEFAULT_CHECKLISTS: Record<string, boolean[]> = {
   'XPDUSD_Day Trading': [false, false, false, false]
 };
 
-// Mock base prices for live ticker effect (calibrated with live MT5 quotes)
-const BASE_PRICES: Record<string, number> = {
-  EURUSD: 1.08540,
-  GBPUSD: 1.26420,
-  USDJPY: 156.450,
-  GBPJPY: 197.820,
-  AUDUSD: 0.66510,
-  USDCAD: 1.36240,
-  NZDCHF: 0.47545,
-  NZDCAD: 0.82080,
-  NZDJPY: 94.311,
-  GBPNZD: 2.28684,
-  GBPCAD: 1.87730,
-  GBPCHF: 1.08739,
-  EURAUD: 1.64097,
-  EURCAD: 1.61140,
-  EURCHF: 0.93336,
-  EURGBP: 0.85830,
-  EURJPY: 185.134,
-  EURNZD: 1.96295,
-  US30: 39120.50,
-  NAS100: 18640.20,
-  US500: 5310.80,
-  GER40: 18450.10,
-  UK100: 8240.30,
-  XAUUSD: 2345.80,
-  XAGUSD: 29.42,
-  XPTUSD: 985.30,
-  XPDUSD: 920.40
-};
 
 const getDetectedSetup = (
   asset: string,
@@ -235,20 +205,14 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
   const [scanMessage, setScanMessage] = useState<string>('');
   const [quotaError, setQuotaError] = useState<string | null>(null);
   
-  // Real-time fluctuating price state
-  const [livePrices, setLivePrices] = useState<Record<string, { price: number, direction: 'up' | 'down' | 'flat' }>>(() => {
-    const initial: Record<string, { price: number, direction: 'up' | 'down' | 'flat' }> = {};
-    Object.keys(BASE_PRICES).forEach(k => {
-      initial[k] = { price: BASE_PRICES[k], direction: 'flat' };
-    });
-    return initial;
-  });
+  // Real-time live price state (populated strictly by authenticated cTrader stream)
+  const [livePrices, setLivePrices] = useState<Record<string, { price: number, direction: 'up' | 'down' | 'flat' }>>({});
 
-  // Level 2 / DOM and Orderflow Ticks States
+  // Level 2 / DOM and Orderflow Ticks States (empty until real L2 feed is connected)
   const [l2Bids, setL2Bids] = useState<{ price: number; size: number; total: number }[]>([]);
   const [l2Asks, setL2Asks] = useState<{ price: number; size: number; total: number }[]>([]);
   const [recentTicks, setRecentTicks] = useState<{ id: string; time: string; type: 'BUY' | 'SELL'; price: number; size: number }[]>([]);
-  const [tickVelocity, setTickVelocity] = useState<number>(14);
+  const [tickVelocity, setTickVelocity] = useState<number>(0);
 
   // Checklist state
   const [checklistStates, setChecklistStates] = useState<Record<string, boolean[]>>(() => {
@@ -411,126 +375,12 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
     };
   }, [premiumAssetClass, isAdvancedStreamingGranted]);
 
-  // Level 2 Depth of Market and Tick Simulator Loop
+  // Reset L2 DOM buffers when switching asset/style/class — never simulate orderbook depth or ticks
   useEffect(() => {
-    const getTickSize = (assetName: string) => {
-      if (assetName.includes('JPY')) return 0.01;
-      if (premiumAssetClass === 'Indices') return 1.0;
-      if (assetName === 'XAUUSD') return 0.1;
-      if (assetName === 'XAGUSD') return 0.01;
-      return 0.0001;
-    };
-
-    const tickSize = getTickSize(selectedAsset);
-    
-    const generateL2Book = (price: number) => {
-      const spread = tickSize * (1 + Math.floor(Math.random() * 2)); // 1-2 ticks spread
-      const bestBid = price - spread / 2;
-      const bestAsk = price + spread / 2;
-
-      // Deterministic factor to make setup look realistic per asset
-      const profile = generateTechnicalProfile(selectedAsset, premiumStyle);
-      const isBullish = profile.htfTrend === 'BULLISH' || (profile.htfTrend === 'CONSOLIDATING' && profile.seed % 2 === 0);
-
-      const bids: { price: number; size: number; total: number }[] = [];
-      const asks: { price: number; size: number; total: number }[] = [];
-
-      let runningBidTotal = 0;
-      let runningAskTotal = 0;
-
-      for (let i = 0; i < 5; i++) {
-        const bidPrice = Number((bestBid - i * tickSize).toFixed(selectedAsset.includes('JPY') ? 3 : (premiumAssetClass === 'Indices' ? 2 : 5)));
-        // Bullish setup has larger buy orderbook size/buy walls
-        const baseBidSize = isBullish ? 750000 + (5 - i) * 150000 : 350000 + (5 - i) * 80000;
-        const bidSize = Math.floor(baseBidSize * (0.8 + Math.random() * 0.4));
-        runningBidTotal += bidSize;
-        bids.push({ price: bidPrice, size: bidSize, total: runningBidTotal });
-
-        const askPrice = Number((bestAsk + i * tickSize).toFixed(selectedAsset.includes('JPY') ? 3 : (premiumAssetClass === 'Indices' ? 2 : 5)));
-        // Bearish setup has larger sell orderbook size/sell walls
-        const baseAskSize = !isBullish ? 750000 + (5 - i) * 150000 : 350000 + (5 - i) * 80000;
-        const askSize = Math.floor(baseAskSize * (0.8 + Math.random() * 0.4));
-        runningAskTotal += askSize;
-        asks.push({ price: askPrice, size: askSize, total: runningAskTotal });
-      }
-
-      return { bids, asks };
-    };
-
-    const formatTime = () => {
-      const now = new Date();
-      return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}.${Math.floor(now.getMilliseconds() / 10).toString().padStart(2, '0')}`;
-    };
-
-    // Get current price
-    const liveData = livePrices[selectedAsset] || { price: BASE_PRICES[selectedAsset] || 1.0, direction: 'flat' as const };
-    const currentPrice = liveData.price;
-
-    // Seed initial values
-    const book = generateL2Book(currentPrice);
-    setL2Bids(book.bids);
-    setL2Asks(book.asks);
-
-    const initialTicks = Array.from({ length: 6 }).map((_, idx) => {
-      const p = generateTechnicalProfile(selectedAsset, premiumStyle);
-      const isBull = p.htfTrend === 'BULLISH' || (p.htfTrend === 'CONSOLIDATING' && p.seed % 2 === 0);
-      const isBuy = isBull ? Math.random() > 0.35 : Math.random() > 0.65;
-      return {
-        id: Math.random().toString(36).substring(2, 9),
-        time: formatTime(),
-        type: isBuy ? 'BUY' as const : 'SELL' as const,
-        price: Number((currentPrice + (Math.random() - 0.5) * tickSize * 3).toFixed(selectedAsset.includes('JPY') ? 3 : (premiumAssetClass === 'Indices' ? 2 : 5))),
-        size: Math.floor((100000 + Math.random() * 1400000) / 10000) * 10000
-      };
-    });
-    setRecentTicks(initialTicks);
-
-    // Dynamic Interval Loop
-    const intervalId = setInterval(() => {
-      let latestPrice = currentPrice;
-
-      // 1. Slightly drift live price for the selected asset to keep UI active
-      setLivePrices(prev => {
-        const pData = prev[selectedAsset] || { price: BASE_PRICES[selectedAsset] || 1.0, direction: 'flat' };
-        const priceChange = (Math.random() - 0.5) * tickSize * 1.5;
-        const newPrice = Number((pData.price + priceChange).toFixed(selectedAsset.includes('JPY') ? 3 : (premiumAssetClass === 'Indices' ? 2 : 5)));
-        latestPrice = newPrice;
-        return {
-          ...prev,
-          [selectedAsset]: {
-            price: newPrice,
-            direction: priceChange > 0 ? 'up' as const : priceChange < 0 ? 'down' as const : 'flat' as const
-          }
-        };
-      });
-
-      // 2. Refresh Orderbook DOM
-      const bookData = generateL2Book(latestPrice);
-      setL2Bids(bookData.bids);
-      setL2Asks(bookData.asks);
-
-      // 3. Append new aggressive market order tick (Time & Sales Tape)
-      const p = generateTechnicalProfile(selectedAsset, premiumStyle);
-      const isBull = p.htfTrend === 'BULLISH' || (p.htfTrend === 'CONSOLIDATING' && p.seed % 2 === 0);
-      const isBuyTick = isBull ? Math.random() > 0.35 : Math.random() > 0.65;
-      const tPrice = Number((latestPrice + (Math.random() - 0.5) * tickSize * 1.2).toFixed(selectedAsset.includes('JPY') ? 3 : (premiumAssetClass === 'Indices' ? 2 : 5)));
-      const sizeValue = Math.floor((100000 + Math.random() * 2100000) / 10000) * 10000;
-
-      setRecentTicks(prev => {
-        const item = {
-          id: Math.random().toString(36).substring(2, 9),
-          time: formatTime(),
-          type: isBuyTick ? 'BUY' as const : 'SELL' as const,
-          price: tPrice,
-          size: sizeValue
-        };
-        return [item, ...prev].slice(0, 8);
-      });
-
-      setTickVelocity(Math.floor(10 + Math.random() * 16));
-    }, 1000);
-
-    return () => clearInterval(intervalId);
+    setL2Bids([]);
+    setL2Asks([]);
+    setRecentTicks([]);
+    setTickVelocity(0);
   }, [selectedAsset, premiumStyle, premiumAssetClass]);
 
   // Save checklists to localstorage on change
@@ -635,7 +485,13 @@ export const PremiumConfluenceSuite: React.FC<PremiumConfluenceSuiteProps> = ({
       setScanMessage('Connecting to cTrader L2 Gateway...');
     }
 
-    const liveData = livePrices[selectedAsset] || { price: BASE_PRICES[selectedAsset] || 1.0, direction: 'flat' };
+    const liveData = livePrices[selectedAsset];
+    if (!liveData || !(liveData.price > 0)) {
+      setIsScanningL2(false);
+      setScanMessage('');
+      setQuotaError(`Live price unavailable for ${selectedAsset}. Connect a live cTrader stream before scanning.`);
+      return;
+    }
     const livePrice = liveData.price;
     const l2Imbalance = activeImbalance;
 
@@ -999,7 +855,7 @@ JSON Schema:
             {activeAssets.map(asset => {
               const score = getConfluenceScore(asset);
               const isSelected = selectedAsset === asset;
-              const liveData = livePrices[asset] || { price: BASE_PRICES[asset] || 1.0, direction: 'flat' };
+              const liveData = livePrices[asset] || null;
               
               return (
                 <button
@@ -1022,21 +878,21 @@ JSON Schema:
                   </div>
 
                   <div className="w-full">
-                    {/* Simulated flashing ticker price */}
+                    {/* Real live ticker price (shows --- when stream unavailable) */}
                     <div className="flex items-center gap-1">
                       <span className={`text-xs font-mono font-bold transition-colors ${
-                        liveData.direction === 'up' 
+                        liveData?.direction === 'up' 
                           ? 'text-emerald-500' 
-                          : liveData.direction === 'down' 
+                          : liveData?.direction === 'down' 
                           ? 'text-rose-500' 
                           : 'text-slate-500 dark:text-slate-400'
                       }`}>
-                        {typeof liveData?.price === 'number' ? liveData.price.toLocaleString(undefined, { 
+                        {liveData && typeof liveData.price === 'number' && liveData.price > 0 ? liveData.price.toLocaleString(undefined, { 
                           minimumFractionDigits: premiumAssetClass === 'Indices' ? 2 : (asset.includes('JPY') ? 3 : 5),
                           maximumFractionDigits: premiumAssetClass === 'Indices' ? 2 : (asset.includes('JPY') ? 3 : 5)
                         }) : '---'}
                       </span>
-                      {liveData.direction !== 'flat' && (
+                      {liveData && liveData.direction !== 'flat' && (
                         <span className={`text-[10px] ${liveData.direction === 'up' ? 'text-emerald-500' : 'text-rose-500'}`}>
                           {liveData.direction === 'up' ? '▲' : '▼'}
                         </span>

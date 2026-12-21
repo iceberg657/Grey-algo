@@ -9,7 +9,6 @@
 
 import type { MarketDataItem } from '../types';
 import {
-  ACCURATE_MARKET_FALLBACKS,
   findAssetPrice,
   normalizeSymbolKey,
 } from './marketDataConstants';
@@ -97,16 +96,9 @@ class BiQuoteLiveFeedOrchestrator {
   private initializedFallbackSeed = false;
 
   private seedDefaultsIfNeeded(): void {
-    if (this.initializedFallbackSeed) return;
+    // Real-data-only policy: do NOT seed hardcoded fallback prices.
+    // Quotes are populated strictly from live BiQuote SignalR/REST or real Deriv ticks.
     this.initializedFallbackSeed = true;
-    for (const sym of LIVE_PAGE_SYMBOLS) {
-      if (!this.quotesByDisplay.has(sym)) {
-        const fb = ACCURATE_MARKET_FALLBACKS[sym];
-        if (fb) {
-          this.quotesByDisplay.set(sym, { symbol: sym, ...fb });
-        }
-      }
-    }
   }
 
   private quoteToMarketDataItem(displaySymbol: string, q: NormalizedQuote): MarketDataItem {

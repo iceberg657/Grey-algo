@@ -31,9 +31,14 @@ type stubAccountClient struct {
 	account    mtapi.Account
 	positions  []mtapi.Position
 	orders     []mtapi.Order
+	symbols    map[string]mtapi.Symbol
+	quotes     map[string]mtapi.Quote
+	candles    map[string][]mtapi.Candle
 	acctErr    error
 	closed     bool
 	onReconn   func()
+	onQuote    func(mtapi.Quote)
+	onSpec     func(mtapi.SymbolSpec)
 	serverName string
 }
 
@@ -84,6 +89,86 @@ func (c *stubAccountClient) Orders(_ context.Context) ([]mtapi.Order, error) {
 	out := make([]mtapi.Order, len(c.orders))
 	copy(out, c.orders)
 	return out, nil
+}
+
+func (c *stubAccountClient) Symbols(_ context.Context) (map[string]mtapi.Symbol, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, mtapi.ErrClosed
+	}
+	out := make(map[string]mtapi.Symbol, len(c.symbols))
+	for k, v := range c.symbols {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (c *stubAccountClient) Symbol(name string) (mtapi.Symbol, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.symbols[name]
+	return s, ok
+}
+
+func (c *stubAccountClient) Subscribe(_ context.Context, _ ...string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return mtapi.ErrClosed
+	}
+	return nil
+}
+
+func (c *stubAccountClient) SubscribeQuote(_ context.Context, symbol string) (mtapi.Quote, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return mtapi.Quote{}, mtapi.ErrClosed
+	}
+	q, ok := c.quotes[symbol]
+	if !ok {
+		return mtapi.Quote{}, mtapi.ErrTimeout
+	}
+	return q, nil
+}
+
+func (c *stubAccountClient) Quote(symbol string) (mtapi.Quote, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, ok := c.quotes[symbol]
+	return q, ok
+}
+
+func (c *stubAccountClient) Candles(_ context.Context, symbol string, tf mtapi.Timeframe, count int) ([]mtapi.Candle, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, mtapi.ErrClosed
+	}
+	key := fmt.Sprintf("%s_%s", symbol, tf.String())
+	src := c.candles[key]
+	if len(src) == 0 {
+		src = c.candles[symbol]
+	}
+	if count > 0 && len(src) > count {
+		src = src[len(src)-count:]
+	}
+	out := make([]mtapi.Candle, len(src))
+	copy(out, src)
+	return out, nil
+}
+
+func (c *stubAccountClient) OnQuote(fn func(mtapi.Quote)) {
+	c.mu.Lock()
+	c.onQuote = fn
+	c.mu.Unlock()
+}
+
+func (c *stubAccountClient) OnSpec(fn func(mtapi.SymbolSpec)) {
+	c.mu.Lock()
+	c.onSpec = fn
+	c.mu.Unlock()
 }
 
 func (c *stubAccountClient) OnReconnect(fn func()) {

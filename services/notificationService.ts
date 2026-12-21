@@ -1,13 +1,13 @@
 
-import { messaging, db, auth, handleFirestoreError, OperationType } from '../firebase';
+import { getMessagingSafe, db, auth } from '../firebase';
 import { getToken, onMessage } from 'firebase/messaging';
 import { doc, updateDoc } from 'firebase/firestore';
 
 const VAPID_KEY = import.meta.env.VITE_FIREBASE_VAPID_KEY || 'BNqHZGcnPS3pGkPVQOgk5l3H2aI-SWAtsxV4fDysT0L2zGfjlUvfZtHQ60EfXLQr23dDYRujbcwMpv5JwE9QP7c';
 
 export const requestNotificationPermission = async (registration?: ServiceWorkerRegistration) => {
+    const messaging = await getMessagingSafe();
     if (!messaging) {
-        console.warn('Messaging not initialized');
         return null;
     }
 
@@ -44,30 +44,39 @@ export const requestNotificationPermission = async (registration?: ServiceWorker
 };
 
 export const onMessageListener = () => {
-    if (!messaging) return;
-    
-    return onMessage(messaging, (payload) => {
-        console.log('Message received in foreground:', payload);
-        if (payload.notification) {
-            const title = payload.notification.title || 'GreyAlpha Update';
-            const options = {
-                body: payload.notification.body,
-                // Using a reliable remote PNG icon to avoid SVG issues
-                icon: 'https://cdn-icons-png.flaticon.com/512/1828/1828884.png',
-                badge: 'https://cdn-icons-png.flaticon.com/512/1828/1828884.png',
-                data: payload.data
-            };
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
 
-            if ('serviceWorker' in navigator) {
-                navigator.serviceWorker.ready.then(registration => {
-                    registration.showNotification(title, options);
-                }).catch(err => {
-                    console.error('Service worker showNotification failed:', err);
+    void getMessagingSafe().then((messaging) => {
+        if (cancelled || !messaging) return;
+        unsubscribe = onMessage(messaging, (payload) => {
+            console.log('Message received in foreground:', payload);
+            if (payload.notification) {
+                const title = payload.notification.title || 'GreyAlpha Update';
+                const options = {
+                    body: payload.notification.body,
+                    // Using a reliable remote PNG icon to avoid SVG issues
+                    icon: 'https://cdn-icons-png.flaticon.com/512/1828/1828884.png',
+                    badge: 'https://cdn-icons-png.flaticon.com/512/1828/1828884.png',
+                    data: payload.data
+                };
+
+                if ('serviceWorker' in navigator) {
+                    navigator.serviceWorker.ready.then(registration => {
+                        registration.showNotification(title, options);
+                    }).catch(err => {
+                        console.error('Service worker showNotification failed:', err);
+                        new Notification(title, options);
+                    });
+                } else {
                     new Notification(title, options);
-                });
-            } else {
-                new Notification(title, options);
+                }
             }
-        }
+        });
     });
+
+    return () => {
+        cancelled = true;
+        if (unsubscribe) unsubscribe();
+    };
 };

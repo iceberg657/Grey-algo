@@ -2,7 +2,6 @@
 import React, { useState, useEffect, useRef, memo } from 'react';
 import type { MarketDataItem } from '../types';
 import { biquoteLiveFeed } from '../services/biquoteLiveStream';
-import { ACCURATE_MARKET_FALLBACKS } from '../services/marketDataConstants';
 
 interface TickerItemProps {
     item: MarketDataItem;
@@ -44,17 +43,10 @@ const TickerItem = memo<TickerItemProps>(({ item, onClick }) => {
 TickerItem.displayName = 'TickerItem';
 
 export const MarketTicker: React.FC<{ onAssetClick?: (s: string) => void }> = ({ onAssetClick }) => {
-    // Initialize immediately with live BiQuote+Deriv feed list so all instruments appear on frame 1
+    // Real-data-only policy: never seed ticker with hardcoded fallback prices
     const [data, setData] = useState<MarketDataItem[]>(() => {
         const current = biquoteLiveFeed.getLatestPrices();
-        if (current && current.length >= 10) return current;
-        return Object.entries(ACCURATE_MARKET_FALLBACKS).map(([symbol, fallback]) => ({
-            symbol,
-            price: fallback.price,
-            change: fallback.change,
-            changePercent: fallback.changePercent,
-            timestamp: fallback.timestamp
-        }));
+        return Array.isArray(current) ? current.filter((item) => item && item.price > 0) : [];
     });
 
     const lastUpdateRef = useRef<number>(Date.now());
@@ -89,7 +81,11 @@ export const MarketTicker: React.FC<{ onAssetClick?: (s: string) => void }> = ({
 
     return (
         <div className="w-full bg-slate-200/50 dark:bg-slate-900/40 backdrop-blur-md p-2.5 rounded-xl border border-slate-300/50 dark:border-emerald-500/10 shadow-sm overflow-hidden select-none group">
-            {/* Seamless 2-track marquee that loops continuously without resetting */}
+            {data.length === 0 ? (
+                <div className="text-center text-xs font-mono text-slate-500 dark:text-slate-400 py-0.5">
+                    Waiting for live market quotes…
+                </div>
+            ) : (
             <div 
                 className="flex w-max animate-marquee will-change-transform group-hover:[animation-play-state:paused]"
                 style={{ animationDuration: '95s' }}
@@ -113,6 +109,7 @@ export const MarketTicker: React.FC<{ onAssetClick?: (s: string) => void }> = ({
                     ))}
                 </div>
             </div>
+            )}
         </div>
     );
 };

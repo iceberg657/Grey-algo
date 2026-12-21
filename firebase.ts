@@ -1,7 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
-import { getMessaging } from 'firebase/messaging';
+import { getMessaging, isSupported, type Messaging } from 'firebase/messaging';
 import firebaseConfig from './firebase-applet-config.json';
 
 const { firestoreDatabaseId, ...config } = firebaseConfig;
@@ -11,15 +11,34 @@ const app = initializeApp(config);
 export const db = getFirestore(app, firestoreDatabaseId && firestoreDatabaseId !== '(default)' ? firestoreDatabaseId : undefined);
 export const auth = getAuth(app);
 
-let messagingInstance: any = null;
-if (typeof window !== 'undefined') {
-  try {
-    messagingInstance = getMessaging(app);
-  } catch (error) {
-    console.warn('Firebase Messaging is not supported or permitted in this environment:', error);
+export let messaging: Messaging | null = null;
+let messagingInitPromise: Promise<Messaging | null> | null = null;
+
+export async function getMessagingSafe(): Promise<Messaging | null> {
+  if (messaging) return messaging;
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return null;
   }
+  if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+    return null;
+  }
+  if (!messagingInitPromise) {
+    messagingInitPromise = (async () => {
+      try {
+        const supported = await isSupported();
+        if (!supported) {
+          return null;
+        }
+        messaging = getMessaging(app);
+        return messaging;
+      } catch (error) {
+        console.warn('Firebase Messaging is not supported or permitted in this environment:', error);
+        return null;
+      }
+    })();
+  }
+  return messagingInitPromise;
 }
-export const messaging = messagingInstance;
 
 // Test connection to Firestore
 async function testConnection() {

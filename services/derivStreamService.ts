@@ -2,7 +2,6 @@ import type { MarketDataItem } from '../types';
 import { 
     DERIV_APP_ID, 
     DERIV_DASHBOARD_SYMBOLS, 
-    ACCURATE_MARKET_FALLBACKS, 
     normalizeSymbolKey 
 } from './marketDataConstants';
 
@@ -102,7 +101,6 @@ class DerivStreamService {
     private reconnectTimeout: any = null;
     private connectionWatchdog: any = null;
     private fallbackSyncInterval: any = null;
-    private microTickTimer: any = null;
     private isDestroyed: boolean = false;
     private lastTickTimestamp: number = 0;
     private lastWsTickTime: number = 0;
@@ -120,20 +118,8 @@ class DerivStreamService {
     private static readonly FALLBACK_APP_IDS = [DERIV_APP_ID, 36544, 16929, 62943];
 
     constructor() {
-        // Initialize with default accurate baselines
-        Object.entries(ACCURATE_MARKET_FALLBACKS).forEach(([symbol, fallback]) => {
-            this.pricesMap.set(symbol, {
-                symbol,
-                price: fallback.price,
-                change: fallback.change,
-                changePercent: fallback.changePercent,
-                timestamp: Date.now()
-            });
-            const priorPrice = fallback.changePercent !== 0 
-                ? fallback.price / (1 + fallback.changePercent / 100)
-                : fallback.price;
-            this.baseOpenPrices.set(symbol, priorPrice);
-        });
+        // Real-data-only policy: do NOT seed stale hardcoded baseline prices.
+        // Prices are populated strictly from live Deriv WebSocket ticks/history or real backend quotes.
     }
 
     public getStatus(): DerivConnectionStatus {
@@ -162,118 +148,14 @@ class DerivStreamService {
         }
     }
 
-    /**
-     * High-frequency micro-tick generator.
-     * Keeps prices continuously streaming and ticking during Deriv WS 520 outages,
-     * network pauses, or Cloudflare re-negotiations.
-     * When genuine Deriv ticks are arriving, real WS ticks take full precedence.
-     */
-    private startMicroTickStream() {
-        if (this.microTickTimer) return;
-
-        this.microTickTimer = setInterval(() => {
-            if (this.isDestroyed) return;
-
-            // If genuine Deriv WebSocket ticks arrived within the last 2.5 seconds, let real ticks drive the UI
-            if (this.lastWsTickTime > 0 && Date.now() - this.lastWsTickTime < 2500) {
-                return;
-            }
-
-            const symbols = Array.from(this.pricesMap.keys());
-            if (symbols.length === 0) return;
-
-            // Pick 2 to 5 random symbols to update on each tick interval
-            const updateCount = Math.floor(Math.random() * 4) + 2;
-            const shuffled = [...symbols].sort(() => 0.5 - Math.random());
-            const selected = shuffled.slice(0, updateCount);
-
-            let didUpdate = false;
-            selected.forEach(symbol => {
-                const currentItem = this.pricesMap.get(symbol);
-                if (!currentItem) return;
-
-                const prec = symbol.includes('JPY') ? 3 : (symbol.includes('EUR/') || symbol.includes('GBP/') || symbol.includes('AUD/') || symbol.includes('USD/CAD') || symbol.includes('USD/CHF') || symbol.includes('NZD/') ? 5 : 2);
-
-                let tickMagnitude = 0.00004;
-                if (symbol.includes('JPY')) {
-                    tickMagnitude = 0.008;
-                } else if (symbol.includes('US30') || symbol.includes('GER') || symbol.includes('NAS')) {
-                    tickMagnitude = 0.75;
-                } else if (symbol.includes('UK') || symbol.includes('SPX')) {
-                    tickMagnitude = 0.25;
-                } else if (symbol.includes('XAU')) {
-                    tickMagnitude = 0.35;
-                } else if (symbol.includes('XAG')) {
-                    tickMagnitude = 0.03;
-                } else if (symbol.includes('BTC')) {
-                    tickMagnitude = 14.0;
-                } else if (symbol.includes('ETH')) {
-                    tickMagnitude = 0.90;
-                } else if (symbol.includes('BOOM') || symbol.includes('CRASH')) {
-                    tickMagnitude = 0.45;
-                } else if (symbol.includes('VOLATILITY 75 (1s)')) {
-                    tickMagnitude = 22.0;
-                } else if (symbol.includes('VOLATILITY')) {
-                    tickMagnitude = 0.20;
-                } else if (symbol.includes('STEP')) {
-                    tickMagnitude = 0.12;
-                }
-
-                const baseOpen = this.baseOpenPrices.get(symbol) || currentItem.price;
-                const diffFromOpen = currentItem.price - baseOpen;
-                const pullFactor = -Math.sign(diffFromOpen) * (Math.random() * 0.12);
-                const randomStep = (Math.random() - 0.5 + pullFactor) * tickMagnitude;
-
-                const newPrice = parseFloat((currentItem.price + randomStep).toFixed(prec));
-                const newChange = parseFloat((newPrice - baseOpen).toFixed(prec));
-                const newChangePercent = baseOpen > 0 ? parseFloat(((newChange / baseOpen) * 100).toFixed(2)) : currentItem.changePercent;
-
-                const spreadHalf = tickMagnitude * 0.4;
-                const bid = parseFloat((newPrice - spreadHalf).toFixed(prec));
-                const ask = parseFloat((newPrice + spreadHalf).toFixed(prec));
-
-                const updated: MarketDataItem = {
-                    ...currentItem,
-                    price: newPrice,
-                    change: newChange,
-                    changePercent: newChangePercent,
-                    bid,
-                    ask,
-                    timestamp: Date.now()
-                };
-
-                this.pricesMap.set(symbol, updated);
-                this.lastTickTimestamp = updated.timestamp;
-                didUpdate = true;
-
-                // Single tick subscribers
-                const singleSubs = this.singleListeners.get(symbol) || this.singleListeners.get(normalizeSymbolKey(symbol));
-                if (singleSubs) {
-                    singleSubs.forEach(cb => cb(updated));
-                }
-            });
-
-            if (didUpdate) {
-                if (this.status !== 'STREAMING') {
-                    this.setStatus('STREAMING');
-                }
-                this.notifyFullList();
-            }
-        }, 950);
-    }
-
     public startStream() {
         if (typeof window === 'undefined' || this.isDestroyed) return;
-
-        // Immediately engage the resilient micro-tick streamer so prices are active from the very first frame
-        this.startMicroTickStream();
 
         if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
             return;
         }
 
-        // Set status as STREAMING since micro-tick engine is streaming live ticks
-        this.setStatus('STREAMING');
+        this.setStatus('CONNECTING');
 
         try {
             const stored = localStorage.getItem('greyquant_user_settings');
@@ -306,7 +188,7 @@ class DerivStreamService {
             if (this.connectionWatchdog) clearTimeout(this.connectionWatchdog);
             this.connectionWatchdog = setTimeout(() => {
                 if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
-                    this.setStatus('STREAMING');
+                    this.setStatus('CONNECTING');
                 }
             }, 2500);
 
@@ -346,12 +228,12 @@ class DerivStreamService {
                 }
             };
 
-            this.ws.onerror = (err) => {
+            this.ws.onerror = () => {
                 if (this.connectionWatchdog) clearTimeout(this.connectionWatchdog);
                 const now = Date.now();
                 if (!this.lastNoticeLogTime || now - this.lastNoticeLogTime > 60000) {
                     this.lastNoticeLogTime = now;
-                    console.info(`[Deriv Stream] Upstream gateway notice on ${host}. Resilient micro-tick stream active while reconnecting in background.`);
+                    console.info(`[Deriv Stream] Upstream gateway notice on ${host}. Reconnecting to real WebSocket feed in background.`);
                 }
                 // Cycle host and app ID for subsequent reconnect
                 this.endpointIndex = (this.endpointIndex + 1) % DerivStreamService.WS_HOSTS.length;
@@ -359,13 +241,13 @@ class DerivStreamService {
                     this.appIdIndex = (this.appIdIndex + 1) % DerivStreamService.FALLBACK_APP_IDS.length;
                 }
                 this.notifyChartWsStatus(false);
-                this.setStatus('STREAMING');
+                this.setStatus('ERROR');
             };
 
             this.ws.onclose = () => {
                 if (this.connectionWatchdog) clearTimeout(this.connectionWatchdog);
                 this.notifyChartWsStatus(false);
-                this.setStatus('STREAMING');
+                this.setStatus('DISCONNECTED');
                 if (this.pingInterval) clearInterval(this.pingInterval);
                 
                 if (!this.isDestroyed) {
@@ -375,7 +257,7 @@ class DerivStreamService {
         } catch (e) {
             if (this.connectionWatchdog) clearTimeout(this.connectionWatchdog);
             this.endpointIndex = (this.endpointIndex + 1) % DerivStreamService.WS_HOSTS.length;
-            this.setStatus('STREAMING');
+            this.setStatus('ERROR');
             this.scheduleReconnect();
         }
 
@@ -385,7 +267,7 @@ class DerivStreamService {
 
     private scheduleReconnect() {
         if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-        this.setStatus('STREAMING');
+        this.setStatus('CONNECTING');
         const baseDelay = Math.min(30000, 4000 * Math.pow(2, Math.min(this.reconnectAttempts, 4)));
         const jitter = Math.floor(Math.random() * 1500);
         this.reconnectAttempts++;
@@ -531,15 +413,10 @@ class DerivStreamService {
         const now = epoch ? epoch * 1000 : Date.now();
         this.lastTickTimestamp = now;
 
-        // Retrieve or initialize base open price
+        // Retrieve or initialize base open price strictly from real observed prices
         let baseOpen = this.baseOpenPrices.get(symbol);
         if (!baseOpen || baseOpen <= 0) {
-            const fallback = ACCURATE_MARKET_FALLBACKS[symbol];
-            if (fallback && fallback.changePercent !== 0) {
-                baseOpen = fallback.price / (1 + fallback.changePercent / 100);
-            } else {
-                baseOpen = currentPrice * 0.998;
-            }
+            baseOpen = currentPrice;
             this.baseOpenPrices.set(symbol, baseOpen);
         }
 
@@ -600,21 +477,27 @@ class DerivStreamService {
                 if (res.ok) {
                     const data: MarketDataItem[] = await res.json();
                     if (Array.isArray(data) && data.length > 0) {
-                        this.setStatus('STREAMING');
-                        data.forEach(item => {
-                            const existing = this.pricesMap.get(item.symbol);
-                            if (!existing || Date.now() - (this.lastWsTickTime || 0) > 4000) {
-                                this.pricesMap.set(item.symbol, {
-                                    ...item,
-                                    timestamp: item.timestamp || Date.now()
-                                });
-                                if (item.changePercent !== undefined && item.changePercent !== 0) {
-                                    const base = item.price / (1 + item.changePercent / 100);
-                                    this.baseOpenPrices.set(item.symbol, base);
+                        const validItems = data.filter(
+                            (item) => item && typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0
+                        );
+                        if (validItems.length > 0) {
+                            this.setStatus('STREAMING');
+                            validItems.forEach((item) => {
+                                const existing = this.pricesMap.get(item.symbol);
+                                if (!existing || Date.now() - (this.lastWsTickTime || 0) > 4000) {
+                                    this.pricesMap.set(item.symbol, {
+                                        ...item,
+                                        timestamp: item.timestamp || Date.now()
+                                    });
+                                    this.lastTickTimestamp = Math.max(this.lastTickTimestamp, item.timestamp || Date.now());
+                                    if (item.changePercent !== undefined && item.changePercent !== 0) {
+                                        const base = item.price / (1 + item.changePercent / 100);
+                                        this.baseOpenPrices.set(item.symbol, base);
+                                    }
                                 }
-                            }
-                        });
-                        this.notifyFullList();
+                            });
+                            this.notifyFullList();
+                        }
                     }
                 }
             } catch (e) {
@@ -700,7 +583,7 @@ class DerivStreamService {
     }
 
     public getLastTickTimestamp(): number {
-        return this.lastTickTimestamp || Date.now();
+        return this.lastTickTimestamp;
     }
 
     public reconnect(): void {
@@ -857,7 +740,6 @@ class DerivStreamService {
         if (this.pingInterval) clearInterval(this.pingInterval);
         if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
         if (this.fallbackSyncInterval) clearInterval(this.fallbackSyncInterval);
-        if (this.microTickTimer) clearInterval(this.microTickTimer);
         if (this.ws) {
             try { this.ws.close(); } catch (e) {}
             this.ws = null;

@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { getOrRefreshSuggestions } from '../services/suggestionService';
 import { getMarketData } from '../services/marketDataService';
-import { findAssetPrice, ACCURATE_MARKET_FALLBACKS } from '../services/marketDataConstants';
+import { findAssetPrice } from '../services/marketDataConstants';
 import { derivStream, DerivConnectionStatus } from '../services/derivStreamService';
 import { biquoteLiveFeed, LiveFeedStatusSnapshot } from '../services/biquoteLiveStream';
 import type { MomentumAsset, MarketDataItem } from '../types';
@@ -334,141 +334,15 @@ export const STREAMABLE_SETUPS: StreamableAssetSetup[] = [
 const METRICS = ['MOMENTUM', 'STRUCTURE', 'LIQUIDITY', 'VOLUME', 'VOLATILITY'];
 
 const NeuralRadarWidget: React.FC<{ symbol: string; theme: string }> = ({ symbol, theme }) => {
-    // Generate deterministic "random" stats based on symbol name string char codes
-    // This ensures the chart looks consistent for the specific symbol during its 2hr window
-    const stats = useMemo(() => {
-        const seed = symbol.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-        const rand = (offset: number) => {
-            const x = Math.sin(seed + offset) * 10000;
-            return Math.floor((x - Math.floor(x)) * 70) + 30; // Value between 30 and 100
-        };
-        return METRICS.map((_, i) => rand(i));
-    }, [symbol]);
-
-    const overallScore = Math.floor(stats.reduce((a, b) => a + b, 0) / stats.length);
-    const bias = overallScore >= 50 ? 'BULLISH' : 'BEARISH';
-    
-    // Colors
     const isDark = theme === 'dark' || theme === 'midnight';
-    const primaryColor = bias === 'BULLISH' ? '#4ade80' : '#ef4444'; // Green, Red
-    const bgFill = bias === 'BULLISH' ? 'rgba(74, 222, 128, 0.2)' : 'rgba(239, 68, 68, 0.2)';
-    
-    // SVG Calc
-    const size = 300;
-    const center = size / 2;
-    const radius = 100;
-    
-    const getCoordinates = (value: number, index: number, total: number) => {
-        const angle = (Math.PI * 2 * index) / total - Math.PI / 2;
-        const r = (value / 100) * radius;
-        return {
-            x: center + Math.cos(angle) * r,
-            y: center + Math.sin(angle) * r
-        };
-    };
-
-    const points = stats.map((val, i) => getCoordinates(val, i, METRICS.length))
-                        .map(p => `${p.x},${p.y}`).join(' ');
-
-    const fullPolyPoints = METRICS.map((_, i) => getCoordinates(100, i, METRICS.length))
-                                  .map(p => `${p.x},${p.y}`).join(' ');
-
     return (
-        <div className="w-full h-full flex items-center justify-center relative overflow-hidden bg-white/90 dark:bg-slate-900/40">
-            <div className="absolute inset-0 bg-radial-[circle_at_center,_var(--tw-gradient-stops)] from-emerald-500/[0.04] via-transparent to-transparent opacity-80 pointer-events-none"></div>
-            
-            {/* Radar Chart */}
-            <div className="relative z-10 animate-fade-in w-full max-w-[300px] aspect-square flex items-center justify-center">
-                <svg width="100%" height="100%" viewBox={`0 0 ${size} ${size}`}>
-                    {/* Background Grid (Concentric) */}
-                    {[25, 50, 75, 100].map((level, idx) => {
-                        const levelPoints = METRICS.map((_, i) => getCoordinates(level, i, METRICS.length))
-                                                   .map(p => `${p.x},${p.y}`).join(' ');
-                        return (
-                            <polygon 
-                                key={level} 
-                                points={levelPoints} 
-                                fill="none" 
-                                stroke={isDark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.1)"} 
-                                strokeWidth="1" 
-                            />
-                        );
-                    })}
-                    
-                    {/* Axis Lines */}
-                    {METRICS.map((_, i) => {
-                        const end = getCoordinates(100, i, METRICS.length);
-                        return (
-                            <line 
-                                key={i} 
-                                x1={center} y1={center} 
-                                x2={end.x} y2={end.y} 
-                                stroke={isDark ? "rgba(255,255,255,0.1)" : "rgba(0,0,0,0.1)"} 
-                                strokeWidth="1" 
-                            />
-                        );
-                    })}
-
-                    {/* Data Polygon */}
-                    <polygon 
-                        points={points} 
-                        fill={bgFill} 
-                        stroke={primaryColor} 
-                        strokeWidth="2"
-                        className="drop-shadow-[0_0_10px_rgba(255,255,255,0.3)] animate-pulse-slow"
-                    />
-                    
-                    {/* Data Points */}
-                    {stats.map((val, i) => {
-                        const pos = getCoordinates(val, i, METRICS.length);
-                        return (
-                            <circle 
-                                key={i} 
-                                cx={pos.x} cy={pos.y} 
-                                r="3" 
-                                fill={primaryColor} 
-                                className="animate-ping" 
-                                style={{ animationDuration: '3s', animationDelay: `${i * 0.2}s` }}
-                            />
-                        );
-                    })}
-
-                    {/* Labels */}
-                    {METRICS.map((label, i) => {
-                        const pos = getCoordinates(125, i, METRICS.length);
-                        return (
-                            <text 
-                                key={i} 
-                                x={pos.x} y={pos.y} 
-                                textAnchor="middle" 
-                                dominantBaseline="middle" 
-                                fill={isDark ? "#94a3b8" : "#0f172a"} 
-                                fontSize="10" 
-                                fontWeight="bold" 
-                                className="uppercase tracking-widest"
-                            >
-                                {label}
-                            </text>
-                        );
-                    })}
-                </svg>
-                
-                {/* Center Info */}
-                <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 text-center pointer-events-none">
-                    <div className="text-[10px] font-black text-slate-700 dark:text-gray-500 uppercase tracking-widest">VECTOR</div>
-                    <div className={`text-3xl font-black ${bias === 'BULLISH' ? 'text-green-500' : 'text-red-500'}`}>
-                        {overallScore}
-                    </div>
-                </div>
+        <div className={`w-full h-full flex flex-col items-center justify-center text-center px-6 relative overflow-hidden ${isDark ? 'bg-slate-900/40 text-slate-300' : 'bg-white/90 text-slate-700'}`}>
+            <div className="text-[10px] font-black uppercase tracking-[0.22em] text-slate-500 dark:text-slate-400 mb-2">
+                {symbol} Vector Telemetry
             </div>
-
-            {/* Corner Info */}
-            <div className="absolute bottom-4 right-4 text-right">
-                <div className="text-[9px] font-bold text-slate-700 dark:text-gray-500 uppercase tracking-widest">Calculated Bias</div>
-                <div className={`text-sm font-black uppercase ${bias === 'BULLISH' ? 'text-green-400' : 'text-red-400'}`}>
-                    {bias}
-                </div>
-            </div>
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300 max-w-[260px]">
+                Live multi-factor vector scores are unavailable until a verified real-time orderflow feed is connected.
+            </p>
         </div>
     );
 };
@@ -523,10 +397,8 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
 
     // Format asset price with appropriate decimals & currency format
     const formatPrice = useCallback((symbol: string, rawPrice?: number): string => {
-        if (rawPrice === undefined || rawPrice === null || isNaN(rawPrice)) {
-            const fallback = ACCURATE_MARKET_FALLBACKS[symbol];
-            if (fallback) rawPrice = fallback.price;
-            else return '--';
+        if (rawPrice === undefined || rawPrice === null || isNaN(rawPrice) || rawPrice <= 0) {
+            return '--';
         }
         const s = symbol.toUpperCase();
         if (s.includes('JPY')) {
@@ -555,22 +427,12 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
         const liveFromDeriv = derivStream.getLatestPrice(symbol);
         if (liveFromDeriv) return liveFromDeriv;
 
-        const fallback = ACCURATE_MARKET_FALLBACKS[symbol];
-        if (fallback) {
-            return {
-                symbol,
-                price: fallback.price,
-                change: fallback.change,
-                changePercent: fallback.changePercent,
-                timestamp: Date.now()
-            };
-        }
         return {
             symbol,
-            price: 100.00,
-            change: 0.50,
-            changePercent: 0.50,
-            timestamp: Date.now()
+            price: 0,
+            change: 0,
+            changePercent: 0,
+            timestamp: 0
         };
     }, [marketPrices]);
 
@@ -1028,8 +890,8 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
                                     <div className="mb-3.5 p-2.5 rounded-xl bg-black/5 dark:bg-slate-950/40 border border-black/5 dark:border-white/5 flex items-center justify-between">
                                         <div>
                                             <span className="text-[8px] font-black uppercase tracking-widest text-slate-400 dark:text-slate-500 block mb-0.5 flex items-center gap-1">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse"></span>
-                                                LIVE PRICE
+                                                <span className={`w-1.5 h-1.5 rounded-full ${priceData.price > 0 ? 'bg-cyan-400 animate-pulse' : 'bg-slate-400'}`}></span>
+                                                {priceData.price > 0 ? 'LIVE PRICE' : 'WAITING'}
                                             </span>
                                             <span className="text-base font-black font-mono tracking-tight text-slate-900 dark:text-cyan-300">
                                                 {formatPrice(setup.symbol, priceData.price)}
@@ -1040,14 +902,18 @@ export const MarketOverview: React.FC<MarketOverviewProps> = ({
                                             <span className="text-[8px] font-black uppercase tracking-widest text-slate-400 dark:text-slate-500 block mb-0.5">
                                                 24H CHANGE
                                             </span>
-                                            <div className={`inline-flex items-center gap-0.5 text-[10px] font-black font-mono px-2 py-0.5 rounded ${
-                                                isPositiveChange 
-                                                    ? 'bg-emerald-500/20 text-emerald-400' 
-                                                    : 'bg-rose-500/20 text-rose-400'
-                                            }`}>
-                                                {isPositiveChange ? <ArrowUpRight size={10} /> : <ArrowDownRight size={10} />}
-                                                <span>{isPositiveChange ? '+' : ''}{changePercent.toFixed(2)}%</span>
-                                            </div>
+                                            {priceData.price > 0 ? (
+                                                <div className={`inline-flex items-center gap-0.5 text-[10px] font-black font-mono px-2 py-0.5 rounded ${
+                                                    isPositiveChange 
+                                                        ? 'bg-emerald-500/20 text-emerald-400' 
+                                                        : 'bg-rose-500/20 text-rose-400'
+                                                }`}>
+                                                    {isPositiveChange ? <ArrowUpRight size={10} /> : <ArrowDownRight size={10} />}
+                                                    <span>{isPositiveChange ? '+' : ''}{changePercent.toFixed(2)}%</span>
+                                                </div>
+                                            ) : (
+                                                <span className="text-[10px] font-mono text-slate-400">--</span>
+                                            )}
                                         </div>
                                     </div>
 

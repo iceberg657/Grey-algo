@@ -86,7 +86,10 @@ export async function initializeApiKey() {
 
         // 2. Verify backend server proxy readiness without expecting secret keys over HTTP
         try {
-            const response = await fetch('/api/config');
+            const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+                ? AbortSignal.timeout(4000)
+                : undefined;
+            const response = await fetch('/api/config', signal ? { signal } : undefined);
             if (response.ok) {
                 const config = await response.json();
                 if (isValid(config.apiKey)) {

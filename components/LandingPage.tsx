@@ -562,34 +562,38 @@ export const LandingPage: React.FC<{ onEnterApp: () => void }> = ({ onEnterApp }
                 if (response.ok) tickerData = await response.json();
             } catch (e) { console.error(e); }
 
-            if (tickerData.length === 0) {
-                 tickerData = [
-                    { symbol: "EUR/USD", price: 1.0850, change: 0.0015, changePercent: 0.14 },
-                    { symbol: "GBP/USD", price: 1.2640, change: -0.0020, changePercent: -0.16 },
-                    { symbol: "USD/JPY", price: 148.20, change: 0.45, changePercent: 0.30 },
-                    { symbol: "BTC/USD", price: 64500.00, change: 1200.50, changePercent: 1.90 },
-                    { symbol: "ETH/USD", price: 3450.50, change: 85.20, changePercent: 2.53 },
-                    { symbol: "XAU/USD", price: 2150.40, change: 12.10, changePercent: 0.56 }
-                ];
+            const validTickerData = Array.isArray(tickerData)
+                ? tickerData.filter((item: any) => item && typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0)
+                : [];
+
+            ticker.innerHTML = '';
+            if (validTickerData.length === 0) {
+                const emptyItem = document.createElement('div');
+                emptyItem.className = 'ticker-item';
+                emptyItem.style.color = theme === 'light' ? '#475569' : '#94a3b8';
+                emptyItem.textContent = 'Live market quotes unavailable';
+                ticker.appendChild(emptyItem);
+                return;
             }
-            
-            ticker.innerHTML = ''; 
+
             // Duplicate for smooth loop
-            const displayData = [...tickerData, ...tickerData, ...tickerData];
+            const displayData = [...validTickerData, ...validTickerData, ...validTickerData];
 
             displayData.forEach((item: any) => {
-                const isPositive = item.change >= 0;
+                const change = typeof item.change === 'number' && Number.isFinite(item.change) ? item.change : 0;
+                const changePercent = typeof item.changePercent === 'number' && Number.isFinite(item.changePercent) ? item.changePercent : 0;
+                const isPositive = change >= 0;
                 const tickerItem = document.createElement('div');
                 tickerItem.className = 'ticker-item';
                 
                 let pricePrecision = 4;
-                if (item.symbol.includes('JPY') || item.symbol.includes('BTC') || item.symbol.includes('ETH') || item.symbol.includes('XAU')) pricePrecision = 2;
+                if (item.symbol.includes('JPY') || item.symbol.includes('BTC') || item.symbol.includes('ETH') || item.symbol.includes('XAU') || item.symbol.includes('US30') || item.symbol.includes('NAS') || item.symbol.includes('GER') || item.symbol.includes('UK') || item.symbol.includes('SPX')) pricePrecision = 2;
                 
                 tickerItem.innerHTML = `
                     <span style="font-weight:700; margin-right:8px; color:${theme === 'light'?'#0f172a':'#fff'}">${item.symbol}</span>
                     <span style="margin-right:8px; color:${theme === 'light'?'#334155':'#ccc'}">${item.price.toFixed(pricePrecision)}</span>
                     <span class="${isPositive ? 'up' : 'down'}" style="display:flex; align-items:center">
-                        ${isPositive ? '▲' : '▼'} ${Math.abs(item.change).toFixed(pricePrecision)} (${Math.abs(item.changePercent).toFixed(2)}%)
+                        ${isPositive ? '▲' : '▼'} ${Math.abs(change).toFixed(pricePrecision)} (${Math.abs(changePercent).toFixed(2)}%)
                     </span>
                 `;
                 ticker.appendChild(tickerItem);
@@ -597,7 +601,7 @@ export const LandingPage: React.FC<{ onEnterApp: () => void }> = ({ onEnterApp }
         }
 
         let marketChartInstance: any = null;
-        function createMarketChart() {
+        async function createMarketChart() {
             if (marketChartInstance) {
                 marketChartInstance.destroy();
                 marketChartInstance = null;
@@ -615,33 +619,38 @@ export const LandingPage: React.FC<{ onEnterApp: () => void }> = ({ onEnterApp }
             const ctx = canvas.getContext('2d');
             if (!ctx) return;
 
-            const assets = [
-                { name: 'S&P 500', color: '#3498db', data: [] as number[] },
-                { name: 'NASDAQ', color: '#9b59b6', data: [] as number[] },
-                { name: 'DOW JONES', color: '#2ecc71', data: [] as number[] }
-            ];
-            
-            assets.forEach(asset => {
-                let value = 100;
-                for (let i = 0; i < 50; i++) {
-                    value += (Math.random() - 0.3) * 5;
-                    asset.data.push(value);
+            let liveQuotes: any[] = [];
+            try {
+                const res = await fetch('/api/marketData');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (Array.isArray(data)) {
+                        liveQuotes = data.filter((q: any) => q && typeof q.price === 'number' && Number.isFinite(q.price) && q.price > 0 && typeof q.changePercent === 'number' && Number.isFinite(q.changePercent));
+                    }
                 }
-            });
-            
+            } catch {}
+
+            if (liveQuotes.length === 0) {
+                if (canvas.parentElement) {
+                    canvas.style.display = 'none';
+                }
+                return;
+            }
+            canvas.style.display = '';
+            const chartItems = liveQuotes.slice(0, 6);
+
             marketChartInstance = new Chart(ctx, {
-                type: 'line',
+                type: 'bar',
                 data: {
-                    labels: Array(50).fill(''),
-                    datasets: assets.map(asset => ({
-                        label: asset.name,
-                        data: asset.data,
-                        borderColor: asset.color,
-                        backgroundColor: asset.color + '20',
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        tension: 0.4
-                    }))
+                    labels: chartItems.map((item: any) => item.symbol),
+                    datasets: [{
+                        label: 'Live Session Change (%)',
+                        data: chartItems.map((item: any) => Number(item.changePercent.toFixed(2))),
+                        backgroundColor: chartItems.map((item: any) => item.changePercent >= 0 ? 'rgba(46, 204, 113, 0.5)' : 'rgba(231, 76, 60, 0.5)'),
+                        borderColor: chartItems.map((item: any) => item.changePercent >= 0 ? '#2ecc71' : '#e74c3c'),
+                        borderWidth: 1.5,
+                        borderRadius: 6
+                    }]
                 },
                 options: {
                     responsive: true,
@@ -651,10 +660,9 @@ export const LandingPage: React.FC<{ onEnterApp: () => void }> = ({ onEnterApp }
                         tooltip: { mode: 'index', intersect: false }
                     },
                     scales: {
-                        x: { display: false },
-                        y: { display: false }
-                    },
-                    interaction: { mode: 'nearest', axis: 'x', intersect: false }
+                        x: { ticks: { color: theme === 'dark' ? '#cbd5e1' : '#334155' } },
+                        y: { ticks: { color: theme === 'dark' ? '#cbd5e1' : '#334155', callback: (v: any) => `${v}%` } }
+                    }
                 }
             });
         }

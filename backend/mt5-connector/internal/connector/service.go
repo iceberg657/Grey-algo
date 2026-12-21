@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -150,6 +151,13 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("POST /api/mt5/sessions/{id}/disconnect", s.handleSessionDisconnect)
 	mux.HandleFunc("POST /api/mt5/sessions/{id}/reconnect", s.handleSessionReconnect)
 
+	// Broker-Sourced Read-Only Market Data Endpoints (authoritative connected broker only; TradingEnabled strictly false)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/symbols", s.handleSessionSymbols)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/symbols/{symbol}/spec", s.handleSessionSymbolSpec)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/quotes", s.handleSessionQuotes)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/ticks", s.handleSessionTicks)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/candles", s.handleSessionCandles)
+
 	return s.requireInternalSecret(mux)
 }
 
@@ -182,7 +190,7 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 	health := models.ConnectorHealth{
 		Service:         "greyalpha-mt5-connector",
-		Version:         "1.1.0-stage3",
+		Version:         "1.2.0-broker-market-data",
 		Status:          "operational",
 		UptimeSec:       int64(time.Since(s.startTime).Seconds()),
 		TradingEnabled:  s.cfg.TradingEnabled,
@@ -501,6 +509,141 @@ func (s *Service) handleSessionReconnect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Service) handleSessionSymbols(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if ownerUID == "" || sessionID == "" {
+		writeError(w, http.StatusBadRequest, "owner UID and session ID are required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	resp, err := s.sessions.GetBrokerSymbols(ctx, ownerUID, sessionID)
+	if err != nil {
+		writeMarketDataErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleSessionSymbolSpec(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	symbol := strings.TrimSpace(r.PathValue("symbol"))
+	if ownerUID == "" || sessionID == "" || symbol == "" {
+		writeError(w, http.StatusBadRequest, "owner UID, session ID, and symbol are required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	resp, err := s.sessions.GetBrokerSymbolSpec(ctx, ownerUID, sessionID, symbol)
+	if err != nil {
+		writeMarketDataErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleSessionQuotes(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	rawSymbols := strings.TrimSpace(r.URL.Query().Get("symbols"))
+	if ownerUID == "" || sessionID == "" || rawSymbols == "" {
+		writeError(w, http.StatusBadRequest, "owner UID, session ID, and comma-separated 'symbols' query are required")
+		return
+	}
+	parts := strings.Split(rawSymbols, ",")
+	symbols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			symbols = append(symbols, t)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	resp, err := s.sessions.GetBrokerQuotes(ctx, ownerUID, sessionID, symbols)
+	if err != nil {
+		writeMarketDataErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleSessionTicks(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
+	if ownerUID == "" || sessionID == "" || symbol == "" {
+		writeError(w, http.StatusBadRequest, "owner UID, session ID, and 'symbol' query are required")
+		return
+	}
+	limit := 60
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil {
+			limit = n
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	resp, err := s.sessions.GetBrokerTicks(ctx, ownerUID, sessionID, symbol, limit)
+	if err != nil {
+		writeMarketDataErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleSessionCandles(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	symbol := strings.TrimSpace(r.URL.Query().Get("symbol"))
+	tf := strings.TrimSpace(r.URL.Query().Get("timeframe"))
+	if tf == "" {
+		tf = "M15"
+	}
+	if ownerUID == "" || sessionID == "" || symbol == "" {
+		writeError(w, http.StatusBadRequest, "owner UID, session ID, and 'symbol' query are required")
+		return
+	}
+	count := 100
+	if rawCount := strings.TrimSpace(r.URL.Query().Get("count")); rawCount != "" {
+		if n, err := strconv.Atoi(rawCount); err == nil {
+			count = n
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	resp, err := s.sessions.GetBrokerCandles(ctx, ownerUID, sessionID, symbol, tf, count)
+	if err != nil {
+		writeMarketDataErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func writeMarketDataErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrSessionNotFound), errors.Is(err, ErrBrokerSymbolNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrSessionForbidden):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrInvalidSessionRequest), errors.Is(err, ErrInvalidMarketQuery):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrSessionDisconnected):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusBadGateway, err.Error())
+	}
 }
 
 func writeSessionLookupErr(w http.ResponseWriter, err error) {

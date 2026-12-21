@@ -37,6 +37,12 @@ import {
   mt5SessionReconnectHandler,
   mt5SessionsListHandler,
   mt5SessionStatusHandler,
+  mt5SessionSymbolsHandler,
+  mt5SessionSymbolSpecHandler,
+  mt5SessionQuotesHandler,
+  mt5SessionTicksHandler,
+  mt5SessionCandlesHandler,
+  parseConnectorBaseUrl,
 } from '../backend/mt5Bridge';
 
 function makeSampleSession(overrides: Partial<Mt5SessionInfo> = {}): Mt5SessionInfo {
@@ -146,6 +152,8 @@ test('AutoTradePage renders On-Demand MT5 Connections & Preview-Only Trade Ticke
   assert.match(html, /Preview Order Confirmation/);
   assert.match(html, /Account Overview \(Read-Only\)/);
   assert.match(html, /Connection Activity/);
+  assert.match(html, /Broker Market Data \(Authoritative MT5 Source\)/);
+  assert.match(html, /Broker market feed unavailable while disconnected/);
   assert.match(html, /FTMO-Demo/);
   assert.match(html, /MetaQuotes-Demo/);
   assert.match(html, /Order execution is disabled/);
@@ -582,6 +590,46 @@ test('Express mt5Bridge end-to-end integration enforces auth, secret forwarding,
         return;
       }
 
+      if (req.method === 'GET' && req.url?.startsWith('/api/mt5/sessions/sess_ftmo_demo_01/symbols/EURUSD/spec')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          source: 'mt5_broker',
+          server: 'FTMO-Demo',
+          sessionId: 'sess_ftmo_demo_01',
+          symbol: 'EURUSD',
+          specLoaded: true,
+          tradingSessionsAvailable: false,
+          tradingSessionsNote: 'Unavailable',
+          spec: { name: 'EURUSD', digits: 5, point: 0.00001, contractSize: 100000, tickSize: 0.00001, tickValue: 1, spread: 0, swapLong: 0, swapShort: 0 },
+          fetchedAt: '2026-12-20T12:06:00Z',
+        }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/api/mt5/sessions/sess_ftmo_demo_01/symbols') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ source: 'mt5_broker', server: 'FTMO-Demo', sessionId: 'sess_ftmo_demo_01', symbolsLoaded: true, count: 1, symbols: [{ name: 'EURUSD', digits: 5 }], fetchedAt: '2026-12-20T12:06:00Z' }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url?.startsWith('/api/mt5/sessions/sess_ftmo_demo_01/quotes')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ source: 'mt5_broker', server: 'FTMO-Demo', sessionId: 'sess_ftmo_demo_01', quotes: [{ symbol: 'EURUSD', bid: 1.0842, ask: 1.0843, spreadPrice: 0.0001, spreadPoints: 1.0, digits: 5, time: '2026-12-20T12:06:00Z' }], unavailableSymbols: [], fetchedAt: '2026-12-20T12:06:00Z' }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url?.startsWith('/api/mt5/sessions/sess_ftmo_demo_01/ticks')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ source: 'mt5_broker', server: 'FTMO-Demo', sessionId: 'sess_ftmo_demo_01', symbol: 'EURUSD', ticks: [], fetchedAt: '2026-12-20T12:06:00Z' }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url?.startsWith('/api/mt5/sessions/sess_ftmo_demo_01/candles')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ source: 'mt5_broker', server: 'FTMO-Demo', sessionId: 'sess_ftmo_demo_01', symbol: 'EURUSD', timeframe: 'M15', count: 0, candles: [], fetchedAt: '2026-12-20T12:06:00Z' }));
+        return;
+      }
+
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'not found' }));
     });
@@ -606,13 +654,18 @@ test('Express mt5Bridge end-to-end integration enforces auth, secret forwarding,
     }
     return res.status(401).json({ error: 'Invalid or expired authentication token' });
   };
-  const tightRateLimit = createMT5RateLimiter(15, 60_000);
+  const tightRateLimit = createMT5RateLimiter(25, 60_000);
 
   app.get('/api/mt5/health', mockVerifyAuth, mt5HealthHandler);
   app.post('/api/mt5/sessions/connect', mockVerifyAuth, tightRateLimit, mt5SessionConnectHandler);
   app.get('/api/mt5/sessions', mockVerifyAuth, tightRateLimit, mt5SessionsListHandler);
   app.post('/api/mt5/sessions/heartbeat', mockVerifyAuth, tightRateLimit, mt5SessionHeartbeatHandler);
   app.get('/api/mt5/sessions/:sessionId/status', mockVerifyAuth, tightRateLimit, mt5SessionStatusHandler);
+  app.get('/api/mt5/sessions/:sessionId/symbols', mockVerifyAuth, tightRateLimit, mt5SessionSymbolsHandler);
+  app.get('/api/mt5/sessions/:sessionId/symbols/:symbol/spec', mockVerifyAuth, tightRateLimit, mt5SessionSymbolSpecHandler);
+  app.get('/api/mt5/sessions/:sessionId/quotes', mockVerifyAuth, tightRateLimit, mt5SessionQuotesHandler);
+  app.get('/api/mt5/sessions/:sessionId/ticks', mockVerifyAuth, tightRateLimit, mt5SessionTicksHandler);
+  app.get('/api/mt5/sessions/:sessionId/candles', mockVerifyAuth, tightRateLimit, mt5SessionCandlesHandler);
   app.post('/api/mt5/sessions/:sessionId/disconnect', mockVerifyAuth, tightRateLimit, mt5SessionDisconnectHandler);
   app.post('/api/mt5/sessions/:sessionId/reconnect', mockVerifyAuth, tightRateLimit, mt5SessionReconnectHandler);
 
@@ -725,9 +778,41 @@ test('Express mt5Bridge end-to-end integration enforces auth, secret forwarding,
     assert.equal(wakeHealthJson.connector, 'waking');
     assert.equal(wakeHealthJson.retryable, true);
 
+    // 9b. Broker-sourced market-data routes forward auth/owner and validate query params
+    const unauthQuotes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/quotes?symbols=EURUSD`);
+    assert.equal(unauthQuotes.status, 401);
+
+    const badTfRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/candles?symbol=EURUSD&timeframe=M2`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(badTfRes.status, 400);
+
+    const badSymRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/quotes?symbols=BAD$SYM`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(badSymRes.status, 400);
+
+    const symsRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/symbols`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(symsRes.status, 200);
+    assert.equal((await symsRes.json()).source, 'mt5_broker');
+
+    const quotesRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/quotes?symbols=EURUSD`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(quotesRes.status, 200);
+    assert.equal((await quotesRes.json()).quotes[0].bid, 1.0842);
+
+    const specRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/symbols/EURUSD/spec`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(specRes.status, 200);
+    assert.equal((await specRes.json()).tradingSessionsAvailable, false);
+
     // 10. Exhaust per-user rate limit -> 429 RATE_LIMITED
     let got429 = false;
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 20; i++) {
       const r = await fetch(`${baseUrl}/api/mt5/sessions`, {
         headers: { Authorization: 'Bearer valid_uid_a' },
       });
@@ -765,4 +850,35 @@ test('Express mt5Bridge end-to-end integration enforces auth, secret forwarding,
     await new Promise<void>((resolve) => expressServer.close(() => resolve()));
     await new Promise<void>((resolve) => mockGoServer.close(() => resolve()));
   }
+});
+
+test('parseConnectorBaseUrl enforces strict HTTPS origins and safely normalizes bare public hostnames', () => {
+  // Valid https origin & trailing slash canonicalization
+  assert.deepEqual(
+    parseConnectorBaseUrl('https://greyalpha-mt5.up.railway.app/', { isProduction: true }),
+    { url: 'https://greyalpha-mt5.up.railway.app', isExternal: true, normalizedFromBareHost: false }
+  );
+
+  // Bare public Railway hostname upgrades strictly to https://
+  assert.deepEqual(
+    parseConnectorBaseUrl('greyalpha-mt5.up.railway.app', { isProduction: true, isVercel: true }),
+    { url: 'https://greyalpha-mt5.up.railway.app', isExternal: true, normalizedFromBareHost: true }
+  );
+
+  // Insecure http:// rejected on Vercel and production non-loopback
+  assert.equal(parseConnectorBaseUrl('http://greyalpha-mt5.up.railway.app', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('http://greyalpha-mt5.up.railway.app', { isVercel: true }).url, null);
+
+  // Unsafe components rejected fail-closed
+  assert.equal(parseConnectorBaseUrl('https://user:pass@greyalpha-mt5.up.railway.app', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('https://greyalpha-mt5.up.railway.app/api/mt5', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('https://greyalpha-mt5.up.railway.app?foo=bar', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('https://greyalpha-mt5.up.railway.app#frag', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('ftp://greyalpha-mt5.up.railway.app', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('not a valid url', { isProduction: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('127.0.0.1', { isProduction: true }).url, null);
+
+  // Empty fails closed on Vercel, uses local loopback in non-Vercel dev
+  assert.equal(parseConnectorBaseUrl('', { isVercel: true }).url, null);
+  assert.equal(parseConnectorBaseUrl('', { isVercel: false }).isExternal, false);
 });
