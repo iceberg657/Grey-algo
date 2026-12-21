@@ -370,14 +370,18 @@ func (m *SessionManager) ConnectSession(ctx context.Context, req models.SessionC
 		return nil, classified
 	}
 
-	// 3. Verify authenticated account telemetry and enforce demo-only restriction
-	acct, ok := client.CachedAccount()
-	if !ok {
-		acct, err = client.Account(dialCtx)
-		if err != nil {
+	// 3. Verify authenticated account telemetry and enforce demo-only restriction.
+	// Prefer a fresh broker Account() RPC over CachedAccount() and flag cache fallback explicitly.
+	acctFromCache := false
+	acct, err := client.Account(dialCtx)
+	if err != nil {
+		cachedAcct, ok := client.CachedAccount()
+		if !ok {
 			_ = client.Close()
 			return nil, classifyDialError(err, m.dialTimeout, password)
 		}
+		acct = cachedAcct
+		acctFromCache = true
 	}
 	if demoErr := VerifyDemoAccount(acct, profile.Server); demoErr != nil {
 		_ = client.Close()
@@ -391,7 +395,7 @@ func (m *SessionManager) ConnectSession(ctx context.Context, req models.SessionC
 	}
 
 	now := time.Now().UTC()
-	acctSnap := fetchAccountSnapshot(dialCtx, client, acct, true)
+	acctSnap := fetchAccountSnapshot(dialCtx, client, acct, true, acctFromCache, now)
 	var latCopy *float64
 	if plan.FastestLatencyMs > 0 {
 		v := plan.FastestLatencyMs
@@ -712,7 +716,7 @@ func (m *SessionManager) GetSessionStatus(ctx context.Context, ownerUID, session
 				return &snap, nil
 			}
 			checkedAt := time.Now().UTC()
-			acctSnap := fetchAccountSnapshot(ctx, client, acct, true)
+			acctSnap := fetchAccountSnapshot(ctx, client, acct, true, false, checkedAt)
 			sess.mu.Lock()
 			sess.account = acctSnap
 			sess.lastError = ""
@@ -968,19 +972,19 @@ func (m *SessionManager) attachClientHooks(sess *managedSession, client AccountC
 	client.OnReconnect(func() {
 		now := time.Now().UTC()
 		sess.mu.Lock()
-		defer sess.mu.Unlock()
 		if sess.disconnected || !sess.wantConnected || sess.client != client {
+			sess.mu.Unlock()
 			return
 		}
 		sess.reconnectCount++
 		sess.status = "connected"
 		sess.lastError = ""
 		sess.connectedSince = &now
-		sess.lastCheckedAt = &now
 		sess.updatedAt = now
-		if acct, ok := client.CachedAccount(); ok {
-			sess.account = toAccountSnapshot(acct, true)
-		}
+		sess.mu.Unlock()
+		// Trigger an immediate fresh Account()/Positions()/Orders() fetch on the supervisor
+		// instead of overwriting telemetry with a bare CachedAccount() snapshot or bumping lastCheckedAt.
+		sess.triggerReconnect()
 	})
 }
 
@@ -1062,7 +1066,7 @@ func (m *SessionManager) superviseLoop(ctx context.Context, sess *managedSession
 				}
 				backoff = m.reconnectBaseDelay
 				checkedAt := time.Now().UTC()
-				acctSnap := fetchAccountSnapshot(ctx, client, acct, true)
+				acctSnap := fetchAccountSnapshot(ctx, client, acct, true, false, checkedAt)
 				sess.mu.Lock()
 				sess.account = acctSnap
 				sess.status = "connected"
@@ -1206,13 +1210,16 @@ func (m *SessionManager) performReconnect(ctx context.Context, sess *managedSess
 		return classified
 	}
 
-	acct, ok := client.CachedAccount()
-	if !ok {
-		acct, err = client.Account(dialCtx)
-		if err != nil {
+	acctFromCache := false
+	acct, err := client.Account(dialCtx)
+	if err != nil {
+		cachedAcct, ok := client.CachedAccount()
+		if !ok {
 			_ = client.Close()
 			return classifyDialError(err, m.dialTimeout, password)
 		}
+		acct = cachedAcct
+		acctFromCache = true
 	}
 	if demoErr := VerifyDemoAccount(acct, server); demoErr != nil {
 		_ = client.Close()
@@ -1233,7 +1240,7 @@ func (m *SessionManager) performReconnect(ctx context.Context, sess *managedSess
 	}
 
 	reconnNow := time.Now().UTC()
-	acctSnap := fetchAccountSnapshot(dialCtx, client, acct, true)
+	acctSnap := fetchAccountSnapshot(dialCtx, client, acct, true, acctFromCache, reconnNow)
 	var latCopy *float64
 	if plan.FastestLatencyMs > 0 {
 		v := plan.FastestLatencyMs
@@ -1300,6 +1307,18 @@ func (s *managedSession) snapshotLocked(now time.Time) models.SessionInfo {
 		if s.account.MarginLevel != nil {
 			ml := *s.account.MarginLevel
 			cp.MarginLevel = &ml
+		}
+		if s.account.AccountFetchedAt != nil {
+			t := *s.account.AccountFetchedAt
+			cp.AccountFetchedAt = &t
+		}
+		if s.account.PositionsFetchedAt != nil {
+			t := *s.account.PositionsFetchedAt
+			cp.PositionsFetchedAt = &t
+		}
+		if s.account.OrdersFetchedAt != nil {
+			t := *s.account.OrdersFetchedAt
+			cp.OrdersFetchedAt = &t
 		}
 		if len(s.account.Positions) > 0 {
 			cp.Positions = append([]models.PositionSnapshot(nil), s.account.Positions...)
@@ -1387,8 +1406,8 @@ func newSessionID() (string, error) {
 	return "mt5s_" + hex.EncodeToString(b[:]), nil
 }
 
-func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.Account, isDemo bool) *models.AccountSnapshot {
-	snap := toAccountSnapshot(acct, isDemo)
+func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.Account, isDemo bool, fromCache bool, fetchedAt time.Time) *models.AccountSnapshot {
+	snap := toAccountSnapshot(acct, isDemo, fromCache, fetchedAt)
 	if client == nil {
 		return snap
 	}
@@ -1397,11 +1416,12 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 	defer cancel()
 
 	if positions, err := client.Positions(readCtx); err == nil {
+		posAt := time.Now().UTC()
 		snap.PositionsLoaded = true
+		snap.PositionsFetchedAt = &posAt
 		snap.OpenPositionsCount = len(positions)
 		if len(positions) > 0 {
 			posList := make([]models.PositionSnapshot, 0, len(positions))
-			floatingSum := 0.0
 			for _, p := range positions {
 				side := "unknown"
 				switch p.Type {
@@ -1414,7 +1434,6 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 				if !p.Time.IsZero() {
 					openedAt = p.Time.UTC().Format(time.RFC3339)
 				}
-				floatingSum += p.Profit + p.Swap + p.Commission
 				posList = append(posList, models.PositionSnapshot{
 					Ticket:     p.Ticket,
 					Symbol:     p.Symbol,
@@ -1430,14 +1449,13 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 				})
 			}
 			snap.Positions = posList
-			if snap.FloatingProfit == 0 && floatingSum != 0 {
-				snap.FloatingProfit = floatingSum
-			}
 		}
 	}
 
 	if orders, err := client.Orders(readCtx); err == nil {
+		ordAt := time.Now().UTC()
 		snap.OrdersLoaded = true
+		snap.OrdersFetchedAt = &ordAt
 		snap.PendingOrdersCount = len(orders)
 		if len(orders) > 0 {
 			ordList := make([]models.OrderSnapshot, 0, len(orders))
@@ -1483,35 +1501,29 @@ func formatOrderType(t int) string {
 	}
 }
 
-func toAccountSnapshot(acct mtapi.Account, isDemo bool) *models.AccountSnapshot {
-	var marginLevel *float64
-	if acct.Margin > 0 && acct.Equity > 0 {
-		ml := (acct.Equity / acct.Margin) * 100.0
-		marginLevel = &ml
-	}
-	floating := acct.Profit
-	if floating == 0 && acct.Balance != 0 && acct.Equity != 0 {
-		diff := acct.Equity - acct.Balance - acct.Credit
-		if diff != 0 {
-			floating = diff
-		}
-	}
+func toAccountSnapshot(acct mtapi.Account, isDemo bool, fromCache bool, fetchedAt time.Time) *models.AccountSnapshot {
+	ts := fetchedAt.UTC()
 	return &models.AccountSnapshot{
-		Login:               acct.Login,
-		Balance:             acct.Balance,
-		Credit:              acct.Credit,
-		Equity:              acct.Equity,
-		Margin:              acct.Margin,
-		FreeMargin:          acct.FreeMargin,
-		FreeMarginAvailable: acct.FreeMargin != 0,
-		MarginLevel:         marginLevel,
-		Currency:            acct.Currency,
-		Group:               acct.Group,
-		Leverage:            acct.Leverage,
-		Server:              acct.Server,
-		Profit:              acct.Profit,
-		FloatingProfit:      floating,
-		IsDemo:              isDemo,
+		Login:                   acct.Login,
+		Balance:                 acct.Balance,
+		Credit:                  acct.Credit,
+		Equity:                  acct.Equity,
+		Margin:                  acct.Margin,
+		FreeMargin:              acct.FreeMargin,
+		FreeMarginAvailable:     acct.FreeMargin != 0,
+		MarginLevel:             nil,
+		MarginLevelAvailable:    false,
+		Currency:                acct.Currency,
+		Group:                   acct.Group,
+		Leverage:                acct.Leverage,
+		Server:                  acct.Server,
+		Profit:                  acct.Profit,
+		FloatingProfit:          acct.Profit,
+		FloatingProfitAvailable: true,
+		AccountFromCache:        fromCache,
+		AccountFetchedAt:        &ts,
+		TelemetryNote:           "Verbatim mtapi.Account values. MarginLevel and FreeMargin are marked unavailable because mtapi.Account does not decode them from the MT5 WebTerminal account record.",
+		IsDemo:                  isDemo,
 	}
 }
 

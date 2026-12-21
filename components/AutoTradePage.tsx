@@ -585,7 +585,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                     Last Updated
                   </dt>
                   <dd className="text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 mt-1">
-                    {formatUtcTimestamp(lastUpdatedAt || activeSession?.lastCheckedAt || activeSession?.connectedSince)}
+                    {formatUtcTimestamp(lastUpdatedAt || activeSession?.account?.accountFetchedAt || activeSession?.lastCheckedAt)}
                   </dd>
                 </div>
 
@@ -1198,17 +1198,23 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                             Floating P/L
                           </div>
-                          <div
-                            className={`text-sm sm:text-base font-mono font-bold tabular-nums mt-1 ${
-                              acct.floatingProfit > 0
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : acct.floatingProfit < 0
-                                  ? 'text-rose-600 dark:text-rose-400'
-                                  : 'text-slate-900 dark:text-white'
-                            }`}
-                          >
-                            {formatSignedMoney(acct.floatingProfit, acct.currency)}
-                          </div>
+                          {acct.floatingProfitAvailable === false ? (
+                            <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">
+                              Unavailable
+                            </div>
+                          ) : (
+                            <div
+                              className={`text-sm sm:text-base font-mono font-bold tabular-nums mt-1 ${
+                                acct.profit > 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : acct.profit < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-900 dark:text-white'
+                              }`}
+                            >
+                              {formatSignedMoney(acct.profit, acct.currency)}
+                            </div>
+                          )}
                         </div>
 
                         <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
@@ -1244,13 +1250,20 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                             Margin Level
                           </div>
-                          {typeof acct.marginLevel === 'number' && Number.isFinite(acct.marginLevel) ? (
+                          {acct.marginLevelAvailable === true &&
+                          typeof acct.marginLevel === 'number' &&
+                          Number.isFinite(acct.marginLevel) ? (
                             <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
                               {acct.marginLevel.toFixed(2)}%
                             </div>
                           ) : (
-                            <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">
-                              Unavailable
+                            <div className="mt-1">
+                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                Unavailable
+                              </div>
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                Not exposed by protocol
+                              </div>
                             </div>
                           )}
                         </div>
@@ -1273,6 +1286,16 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                             {acct.ordersLoaded ? acct.pendingOrdersCount : 'Unavailable'}
                           </div>
                         </div>
+                      </div>
+
+                      {/* Telemetry Fetch Timestamps (distinguish live broker reads from cached/stale data) */}
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 border-t border-slate-200/60 dark:border-white/[0.06] pt-2.5">
+                        <span>
+                          Account: {formatUtcTimestamp(acct.accountFetchedAt || activeSession.lastCheckedAt)}
+                          {acct.accountFromCache ? ' (cached)' : ''}
+                        </span>
+                        <span>Positions: {formatUtcTimestamp(acct.positionsFetchedAt)}</span>
+                        <span>Orders: {formatUtcTimestamp(acct.ordersFetchedAt)}</span>
                       </div>
 
                       {/* Open Positions (Read-Only) */}
@@ -1300,6 +1323,8 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                                   <th className="py-2 pr-3 font-semibold">Side</th>
                                   <th className="py-2 pr-3 font-semibold text-right">Lots</th>
                                   <th className="py-2 pr-3 font-semibold text-right">Open</th>
+                                  <th className="py-2 pr-3 font-semibold text-right">Swap</th>
+                                  <th className="py-2 pr-3 font-semibold text-right">Comm.</th>
                                   <th className="py-2 font-semibold text-right">Profit</th>
                                 </tr>
                               </thead>
@@ -1323,6 +1348,12 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                                     </td>
                                     <td className="py-2 pr-3 font-mono tabular-nums text-right">
                                       {pos.openPrice}
+                                    </td>
+                                    <td className="py-2 pr-3 font-mono tabular-nums text-right text-slate-600 dark:text-slate-300">
+                                      {formatSignedMoney(pos.swap, acct.currency)}
+                                    </td>
+                                    <td className="py-2 pr-3 font-mono tabular-nums text-right text-slate-600 dark:text-slate-300">
+                                      {formatSignedMoney(pos.commission, acct.currency)}
                                     </td>
                                     <td
                                       className={`py-2 font-mono tabular-nums font-semibold text-right ${

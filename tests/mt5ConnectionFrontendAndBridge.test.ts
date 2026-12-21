@@ -70,13 +70,19 @@ function makeSampleSession(overrides: Partial<Mt5SessionInfo> = {}): Mt5SessionI
       margin: 500,
       freeMargin: 0,
       freeMarginAvailable: false,
-      marginLevel: 20050.1,
+      marginLevel: null,
+      marginLevelAvailable: false,
       currency: 'USD',
       group: 'demo\\FTMO-USD',
       leverage: 100,
       server: 'FTMO-Demo',
       profit: 250.5,
       floatingProfit: 250.5,
+      floatingProfitAvailable: true,
+      accountFromCache: false,
+      accountFetchedAt: '2026-12-20T12:05:00Z',
+      positionsFetchedAt: '2026-12-20T12:05:00Z',
+      ordersFetchedAt: '2026-12-20T12:05:00Z',
       isDemo: true,
       openPositionsCount: 1,
       pendingOrdersCount: 1,
@@ -274,6 +280,9 @@ test('mt5ConnectionService handles 200 lifecycle, 401 refresh vs broker error, 4
   assert.equal(capturedBody.login, 151123456);
   assert.equal(connected.sessionId, 'sess_ftmo_demo_01');
   assert.equal(connected.account?.freeMarginAvailable, false);
+  assert.equal(connected.account?.marginLevelAvailable, false);
+  assert.equal(connected.account?.marginLevel, null);
+  assert.equal(connected.account?.floatingProfit, connected.account?.profit);
 
   // 2. Expired Firebase 401 retries ONCE with forceRefresh=true and succeeds
   let tokenCalls: boolean[] = [];
@@ -728,6 +737,7 @@ test('Express mt5Bridge end-to-end integration enforces auth, secret forwarding,
       headers: { Authorization: 'Bearer valid_uid_b' },
     });
     assert.equal(ownerAllowed.status, 200);
+    assert.equal(ownerAllowed.headers.get('cache-control'), 'no-store');
 
     // 7. Reconnect & disconnect flow
     const reconnRes = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/reconnect`, {

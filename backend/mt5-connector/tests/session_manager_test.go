@@ -498,8 +498,10 @@ func TestSessionManagerIsolationDuplicateProtectionAndDisconnect(t *testing.T) {
 		t.Fatalf("unexpected sanitized session info: %+v", sessA)
 	}
 	if sessA.Account == nil || sessA.Account.OpenPositionsCount != 1 || sessA.Account.PendingOrdersCount != 1 ||
-		sessA.Account.FreeMarginAvailable || sessA.Account.MarginLevel == nil || *sessA.Account.MarginLevel <= 0 ||
-		sessA.LastCheckedAt == nil {
+		sessA.Account.FreeMarginAvailable || sessA.Account.MarginLevelAvailable || sessA.Account.MarginLevel != nil ||
+		sessA.Account.FloatingProfit != sessA.Account.Profit || !sessA.Account.FloatingProfitAvailable ||
+		sessA.Account.AccountFetchedAt == nil || sessA.Account.PositionsFetchedAt == nil || sessA.Account.OrdersFetchedAt == nil ||
+		sessA.Account.AccountFromCache || sessA.LastCheckedAt == nil {
 		t.Fatalf("unexpected read-only account telemetry on sessA: %+v", sessA.Account)
 	}
 

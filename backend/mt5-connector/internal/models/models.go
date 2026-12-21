@@ -119,29 +119,37 @@ type OrderSnapshot struct {
 	PlacedAt  string  `json:"placedAt,omitempty"`
 }
 
-// AccountSnapshot contains sanitized read-only demo account telemetry.
+// AccountSnapshot contains sanitized read-only demo account telemetry sourced verbatim from mtapi.
+// Unavailable broker fields are never fabricated or calculated from other fields.
 type AccountSnapshot struct {
-	Login               int64              `json:"login"`
-	Balance             float64            `json:"balance"`
-	Credit              float64            `json:"credit"`
-	Equity              float64            `json:"equity"`
-	Margin              float64            `json:"margin"`
-	FreeMargin          float64            `json:"freeMargin"`
-	FreeMarginAvailable bool               `json:"freeMarginAvailable"`
-	MarginLevel         *float64           `json:"marginLevel,omitempty"`
-	Currency            string             `json:"currency"`
-	Group               string             `json:"group"`
-	Leverage            int                `json:"leverage"`
-	Server              string             `json:"server"`
-	Profit              float64            `json:"profit"`
-	FloatingProfit      float64            `json:"floatingProfit"`
-	IsDemo              bool               `json:"isDemo"`
-	OpenPositionsCount  int                `json:"openPositionsCount"`
-	PendingOrdersCount  int                `json:"pendingOrdersCount"`
-	PositionsLoaded     bool               `json:"positionsLoaded"`
-	OrdersLoaded        bool               `json:"ordersLoaded"`
-	Positions           []PositionSnapshot `json:"positions,omitempty"`
-	Orders              []OrderSnapshot    `json:"orders,omitempty"`
+	Login                   int64              `json:"login"`
+	Balance                 float64            `json:"balance"`
+	Credit                  float64            `json:"credit"`
+	Equity                  float64            `json:"equity"`
+	Margin                  float64            `json:"margin"`
+	FreeMargin              float64            `json:"freeMargin"`
+	FreeMarginAvailable     bool               `json:"freeMarginAvailable"`
+	MarginLevel             *float64           `json:"marginLevel,omitempty"`
+	MarginLevelAvailable    bool               `json:"marginLevelAvailable"`
+	Currency                string             `json:"currency"`
+	Group                   string             `json:"group"`
+	Leverage                int                `json:"leverage"`
+	Server                  string             `json:"server"`
+	Profit                  float64            `json:"profit"`
+	FloatingProfit          float64            `json:"floatingProfit"`
+	FloatingProfitAvailable bool               `json:"floatingProfitAvailable"`
+	AccountFromCache        bool               `json:"accountFromCache"`
+	AccountFetchedAt        *time.Time         `json:"accountFetchedAt,omitempty"`
+	PositionsFetchedAt      *time.Time         `json:"positionsFetchedAt,omitempty"`
+	OrdersFetchedAt         *time.Time         `json:"ordersFetchedAt,omitempty"`
+	TelemetryNote           string             `json:"telemetryNote,omitempty"`
+	IsDemo                  bool               `json:"isDemo"`
+	OpenPositionsCount      int                `json:"openPositionsCount"`
+	PendingOrdersCount      int                `json:"pendingOrdersCount"`
+	PositionsLoaded         bool               `json:"positionsLoaded"`
+	OrdersLoaded            bool               `json:"ordersLoaded"`
+	Positions               []PositionSnapshot `json:"positions,omitempty"`
+	Orders                  []OrderSnapshot    `json:"orders,omitempty"`
 }
 
 // SessionInfo exposes isolated session status and read-only telemetry without ever exposing passwords or internal secrets.

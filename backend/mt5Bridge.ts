@@ -643,6 +643,7 @@ export async function mt5SessionsListHandler(req: AuthenticatedRequest, res: Res
     });
 
     const body = await upstream.json();
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(upstream.status).json(body);
   } catch {
     return res.status(502).json({ error: 'MT5 connector session service unreachable.' });
@@ -678,6 +679,7 @@ export async function mt5SessionStatusHandler(req: AuthenticatedRequest, res: Re
     });
 
     const body = await upstream.json();
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(upstream.status).json(body);
   } catch {
     return res.status(502).json({ error: 'MT5 connector session service unreachable.' });
@@ -812,6 +814,7 @@ export async function mt5SessionHeartbeatHandler(req: AuthenticatedRequest, res:
     });
 
     const body = await upstream.json();
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(upstream.status).json(body);
   } catch {
     return res.status(503).json({

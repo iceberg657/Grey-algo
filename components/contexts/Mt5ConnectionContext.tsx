@@ -92,12 +92,13 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
   const [isMeasuringLatency, setIsMeasuringLatency] = useState(false);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [lastHeartbeatClientAt, setLastHeartbeatClientAt] = useState<string | null>(null);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
   const lastResumeHeartbeatMsRef = useRef(0);
   const prevStatusMapRef = useRef<Map<string, string>>(new Map());
+  const latestAccountFetchedMsRef = useRef<Map<string, number>>(new Map());
+  const activeSessionIdRef = useRef<string | null>(null);
 
   const appendActivity = useCallback(
     (kind: Mt5ActivityKind, title: string, detail?: string, timestamp?: string) => {
@@ -134,8 +135,9 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
       setActivityLog([]);
       setBannerError(null);
       setLastHeartbeatClientAt(null);
-      setLastUpdatedAt(null);
       prevStatusMapRef.current.clear();
+      latestAccountFetchedMsRef.current.clear();
+      activeSessionIdRef.current = null;
     }
   }, [isLoggedIn, ownerUid]);
 
@@ -149,10 +151,26 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
     return live || sessions[0];
   }, [sessions, selectedSessionId]);
 
+  useEffect(() => {
+    activeSessionIdRef.current = activeSession?.sessionId || null;
+  }, [activeSession?.sessionId]);
+
+  const lastUpdatedAt = useMemo(() => {
+    if (!activeSession) return null;
+    return activeSession.account?.accountFetchedAt || activeSession.lastCheckedAt || null;
+  }, [activeSession]);
+
   const hasAnyActiveSession = useMemo(
     () => sessions.some((s) => isActiveMt5Status(s.status)),
     [sessions]
   );
+
+  const getTelemetryTimestampMs = useCallback((s: Mt5SessionInfo): number | null => {
+    const iso = s.account?.accountFetchedAt || s.lastCheckedAt;
+    if (!iso) return null;
+    const ms = new Date(iso).getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }, []);
 
   const syncSessionListTransitions = useCallback(
     (nextList: Mt5SessionInfo[]) => {
@@ -181,29 +199,69 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
         }
         prevStatusMapRef.current.set(s.sessionId, s.status);
       }
-      setSessions(nextList);
+      setSessions((prev) =>
+        nextList.map((incoming) => {
+          const existing = prev.find((p) => p.sessionId === incoming.sessionId);
+          if (!existing || !isActiveMt5Status(incoming.status)) {
+            const ms = getTelemetryTimestampMs(incoming);
+            if (ms !== null) latestAccountFetchedMsRef.current.set(incoming.sessionId, ms);
+            return incoming;
+          }
+          const incomingMs = getTelemetryTimestampMs(incoming);
+          const knownMs = latestAccountFetchedMsRef.current.get(incoming.sessionId) ?? null;
+          if (incomingMs !== null && knownMs !== null && incomingMs < knownMs) {
+            return {
+              ...incoming,
+              account: existing.account,
+              lastCheckedAt: existing.lastCheckedAt,
+            };
+          }
+          if (incomingMs !== null) {
+            latestAccountFetchedMsRef.current.set(incoming.sessionId, incomingMs);
+          }
+          return incoming;
+        })
+      );
     },
-    [appendActivity]
+    [appendActivity, getTelemetryTimestampMs]
   );
 
   const upsertSingleSession = useCallback(
-    (updated: Mt5SessionInfo) => {
+    (updated: Mt5SessionInfo, opts: { selectIfActive?: boolean } = {}) => {
+      const selectIfActive = opts.selectIfActive !== false;
       prevStatusMapRef.current.set(updated.sessionId, updated.status);
+      const incomingMs = getTelemetryTimestampMs(updated);
+      const knownMs = latestAccountFetchedMsRef.current.get(updated.sessionId) ?? null;
+      const isOutOfOrder =
+        isActiveMt5Status(updated.status) &&
+        incomingMs !== null &&
+        knownMs !== null &&
+        incomingMs < knownMs;
+      if (!isOutOfOrder && incomingMs !== null) {
+        latestAccountFetchedMsRef.current.set(updated.sessionId, incomingMs);
+      }
       setSessions((prev) => {
         if (updated.status === 'disconnected' && updated.disconnectReason === 'user_disconnected') {
+          latestAccountFetchedMsRef.current.delete(updated.sessionId);
           return prev.filter((s) => s.sessionId !== updated.sessionId);
         }
         const idx = prev.findIndex((s) => s.sessionId === updated.sessionId);
         if (idx === -1) return [updated, ...prev];
         const copy = [...prev];
-        copy[idx] = updated;
+        copy[idx] = isOutOfOrder
+          ? {
+              ...updated,
+              account: prev[idx].account,
+              lastCheckedAt: prev[idx].lastCheckedAt,
+            }
+          : updated;
         return copy;
       });
-      if (isActiveMt5Status(updated.status)) {
+      if (selectIfActive && isActiveMt5Status(updated.status)) {
         setSelectedSessionId(updated.sessionId);
       }
     },
-    []
+    [getTelemetryTimestampMs]
   );
 
   // Read-only discovery of existing sessions ONLY when Connections page explicitly requests it.
@@ -245,7 +303,6 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
         const primary = list.find((s) => isActiveMt5Status(s.status)) || list[0];
         if (primary) {
           setSelectedSessionId(primary.sessionId);
-          setLastUpdatedAt(primary.lastCheckedAt || primary.updatedAt);
           if (isActiveMt5Status(primary.status)) {
             setConnectionPhase('connected');
             setPhaseDetail(null);
@@ -335,23 +392,25 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
       }
       try {
         if (activeSession && isActiveMt5Status(activeSession.status)) {
+          const targetSessionId = activeSession.sessionId;
           const [health, fresh] = await Promise.all([
             fetchMt5Health().catch(() => null),
-            getMt5SessionStatus(activeSession.sessionId),
+            getMt5SessionStatus(targetSessionId),
           ]);
           if (!mountedRef.current) return;
           if (health) setConnectorHealth(health);
 
-          upsertSingleSession(fresh);
-          setLastUpdatedAt(fresh.lastCheckedAt || fresh.updatedAt);
+          upsertSingleSession(fresh, { selectIfActive: false });
 
-          if (fresh.status === 'connected') {
-            setConnectionPhase('connected');
-            setPhaseDetail(null);
-          } else if (fresh.status === 'auth_failed') {
-            setConnectionPhase('auth_failed');
-          } else if (fresh.status === 'disconnected') {
-            setConnectionPhase('idle');
+          if (activeSessionIdRef.current === fresh.sessionId) {
+            if (fresh.status === 'connected') {
+              setConnectionPhase('connected');
+              setPhaseDetail(null);
+            } else if (fresh.status === 'auth_failed') {
+              setConnectionPhase('auth_failed');
+            } else if (fresh.status === 'disconnected') {
+              setConnectionPhase('idle');
+            }
           }
 
           if (!silent) {
@@ -461,12 +520,13 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
     if (!activeSession || !isActiveMt5Status(activeSession.status)) return false;
     if (!isOnline) return true;
     if (activeSession.leaseState === 'grace') return true;
-    const refIso = lastUpdatedAt || activeSession.lastCheckedAt || activeSession.updatedAt;
+    if (activeSession.account?.accountFromCache) return true;
+    const refIso = activeSession.account?.accountFetchedAt || activeSession.lastCheckedAt;
     if (!refIso) return false;
     const ms = new Date(refIso).getTime();
     if (Number.isNaN(ms)) return false;
     return nowTick - ms > STALE_TELEMETRY_MS;
-  }, [activeSession, isOnline, lastUpdatedAt, nowTick]);
+  }, [activeSession, isOnline, nowTick]);
 
   const connectDemoAccount = useCallback(
     async (input: Mt5ConnectInput): Promise<Mt5SessionInfo | null> => {
@@ -504,7 +564,6 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
         upsertSingleSession(session);
         setConnectionPhase('connected');
         setPhaseDetail(null);
-        setLastUpdatedAt(session.lastCheckedAt || session.updatedAt);
         setLastHeartbeatClientAt(session.lastHeartbeatAt || session.connectedSince || session.createdAt);
 
         appendActivity(
@@ -566,7 +625,6 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
       upsertSingleSession({ ...disconnected, disconnectReason: 'user_disconnected' });
       setConnectionPhase('idle');
       setPhaseDetail(null);
-      setLastUpdatedAt(disconnected.updatedAt);
       appendActivity(
         'disconnected',
         'User disconnected session',
@@ -598,7 +656,6 @@ export const Mt5ConnectionProvider: React.FC<Mt5ConnectionProviderProps> = ({
       upsertSingleSession(reconnected);
       setConnectionPhase('connected');
       setPhaseDetail(null);
-      setLastUpdatedAt(reconnected.lastCheckedAt || reconnected.updatedAt);
       setLastHeartbeatClientAt(reconnected.lastHeartbeatAt || reconnected.updatedAt);
       appendActivity('connected', 'Reconnection succeeded', `${reconnected.server} (${reconnected.loginMasked})`);
     } catch (err) {
