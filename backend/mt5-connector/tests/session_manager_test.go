@@ -435,15 +435,16 @@ func TestSessionManagerIsolationDuplicateProtectionAndDisconnect(t *testing.T) {
 			c := &stubAccountClient{
 				serverName: cfg.Server,
 				account: mtapi.Account{
-					Login:    int64(cfg.Login),
-					Balance:  10000.0,
-					Equity:   10025.5,
-					Margin:   500.0,
-					Currency: "USD",
-					Group:    `demo\demoforex`,
-					Leverage: 100,
-					Profit:   25.5,
-					Server:   "MetaQuotes-Demo",
+					Login:             int64(cfg.Login),
+					Balance:           10000.0,
+					Equity:            10025.5,
+					RawEquityProvided: true,
+					Margin:            500.0,
+					Currency:          "USD",
+					Group:             `demo\demoforex`,
+					Leverage:          100,
+					Profit:            25.5,
+					Server:            "MetaQuotes-Demo",
 				},
 				positions: []mtapi.Position{
 					{Ticket: 901, Symbol: "EURUSD", Type: mtapi.TypeBuy, Volume: 0.1, Price: 1.085, Profit: 25.5},
@@ -498,8 +499,9 @@ func TestSessionManagerIsolationDuplicateProtectionAndDisconnect(t *testing.T) {
 		t.Fatalf("unexpected sanitized session info: %+v", sessA)
 	}
 	if sessA.Account == nil || sessA.Account.OpenPositionsCount != 1 || sessA.Account.PendingOrdersCount != 1 ||
+		!sessA.Account.EquityAvailable || sessA.Account.CreditAvailable || sessA.Account.MarginAvailable ||
 		sessA.Account.FreeMarginAvailable || sessA.Account.MarginLevelAvailable || sessA.Account.MarginLevel != nil ||
-		sessA.Account.FloatingProfit != sessA.Account.Profit || !sessA.Account.FloatingProfitAvailable ||
+		sessA.Account.FloatingProfit != sessA.Account.Profit || sessA.Account.FloatingProfitAvailable ||
 		sessA.Account.AccountFetchedAt == nil || sessA.Account.PositionsFetchedAt == nil || sessA.Account.OrdersFetchedAt == nil ||
 		sessA.Account.AccountFromCache || sessA.LastCheckedAt == nil {
 		t.Fatalf("unexpected read-only account telemetry on sessA: %+v", sessA.Account)

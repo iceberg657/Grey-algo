@@ -346,9 +346,9 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
           stopLoss: ticketSL,
           takeProfit: ticketTP,
         },
-        acct?.equity ?? acct?.balance ?? null
+        (acct?.equityAvailable === false ? acct?.balance : (acct?.equity ?? acct?.balance)) ?? null
       ),
-    [acct?.balance, acct?.equity, ticketEntry, ticketSL, ticketSide, ticketSymbol, ticketTP, ticketVolume]
+    [acct?.balance, acct?.equity, acct?.equityAvailable, ticketEntry, ticketSL, ticketSide, ticketSymbol, ticketTP, ticketVolume]
   );
 
   return (
@@ -1189,9 +1189,20 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                             Equity
                           </div>
-                          <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                            {formatMoney(acct.equity, acct.currency)}
-                          </div>
+                          {acct.equityAvailable === false ? (
+                            <div className="mt-1">
+                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                Unavailable
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                                Raw f4: {acct.equity} (unverified)
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                              {formatMoney(acct.equity, acct.currency)}
+                            </div>
+                          )}
                         </div>
 
                         <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
@@ -1199,8 +1210,13 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                             Floating P/L
                           </div>
                           {acct.floatingProfitAvailable === false ? (
-                            <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-1">
-                              Unavailable
+                            <div className="mt-1">
+                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                Unavailable
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                                Raw f16: {acct.profit} (unverified)
+                              </div>
                             </div>
                           ) : (
                             <div
@@ -1221,9 +1237,20 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                             Used Margin
                           </div>
-                          <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                            {formatMoney(acct.margin, acct.currency)}
-                          </div>
+                          {acct.marginAvailable === false ? (
+                            <div className="mt-1">
+                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                Unavailable
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                                Raw f17: {acct.margin} (unverified)
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                              {formatMoney(acct.margin, acct.currency)}
+                            </div>
+                          )}
                         </div>
 
                         <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">

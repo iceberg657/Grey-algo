@@ -51,8 +51,11 @@ export interface Mt5AccountSnapshot {
   login: number;
   balance: number;
   credit: number;
+  creditAvailable?: boolean;
   equity: number;
+  equityAvailable?: boolean;
   margin: number;
+  marginAvailable?: boolean;
   freeMargin: number;
   freeMarginAvailable: boolean;
   marginLevel?: number | null;

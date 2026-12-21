@@ -190,7 +190,7 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 	health := models.ConnectorHealth{
 		Service:         "greyalpha-mt5-connector",
-		Version:         "1.2.0-broker-market-data",
+		Version:         "1.3.0-account-schema-audit",
 		Status:          "operational",
 		UptimeSec:       int64(time.Since(s.startTime).Seconds()),
 		TradingEnabled:  s.cfg.TradingEnabled,

@@ -120,13 +120,19 @@ type OrderSnapshot struct {
 }
 
 // AccountSnapshot contains sanitized read-only demo account telemetry sourced verbatim from mtapi.
-// Unavailable broker fields are never fabricated or calculated from other fields.
+// Unverified or unavailable broker fields are preserved verbatim and marked *Available=false
+// so no fabricated or mislabeled values are treated as authoritative.
+// Raw cmd-3 diagnostic offset dumps are strictly server-log-only (MT5_DEBUG_RAW_ACCOUNT=1)
+// and are never included in API responses.
 type AccountSnapshot struct {
 	Login                   int64              `json:"login"`
 	Balance                 float64            `json:"balance"`
 	Credit                  float64            `json:"credit"`
+	CreditAvailable         bool               `json:"creditAvailable"`
 	Equity                  float64            `json:"equity"`
+	EquityAvailable         bool               `json:"equityAvailable"`
 	Margin                  float64            `json:"margin"`
+	MarginAvailable         bool               `json:"marginAvailable"`
 	FreeMargin              float64            `json:"freeMargin"`
 	FreeMarginAvailable     bool               `json:"freeMarginAvailable"`
 	MarginLevel             *float64           `json:"marginLevel,omitempty"`
