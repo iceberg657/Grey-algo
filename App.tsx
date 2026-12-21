@@ -50,6 +50,7 @@ import { MobileNavigation } from './components/MobileNavigation';
 import { ChartingTerminalPage } from './components/ChartingTerminalPage';
 import { ChartMobileBlockedScreen } from './components/ChartMobileBlockedScreen';
 import { useDesktopTerminalCapability } from './utils/deviceCapability';
+import { Mt5ConnectionProvider } from './components/contexts/Mt5ConnectionContext';
 
 type AuthPage = 'login' | 'signup';
 type AppView = 'landing' | 'auth' | 'home' | 'analysis' | 'history' | 'chat' | 'products' | 'session' | 'journal' | 'admin' | 'autotrade' | 'sniper' | 'blueprint' | 'setups' | 'event' | 'chart';
@@ -754,82 +755,88 @@ const App: React.FC = () => {
 
     return (
         <ErrorBoundary>
-            {showSplash && <SplashScreen onComplete={() => setShowSplash(false)} />}
-            
-            <AnimatePresence>
-                {showOnboarding && isLoggedIn && (
-                    <OnboardingFlow 
-                        onComplete={handleOnboardingComplete} 
-                        userName={userMetadata?.displayName || userMetadata?.email?.split('@')[0]}
-                    />
-                )}
-            </AnimatePresence>
-
-            <AnimatePresence>
-                {showSettings && (
-                    <motion.div
-                        initial={{ opacity: 0, scale: 0.9 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, scale: 0.9 }}
-                        className="fixed inset-0 z-[110]"
-                    >
-                        <SettingsModal
-                            onClose={() => setShowSettings(false)}
-                            isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
+            <Mt5ConnectionProvider
+                isLoggedIn={isLoggedIn}
+                ownerUid={userMetadata?.uid || null}
+                isOnConnectionsPage={appView === 'autotrade'}
+            >
+                {showSplash && <SplashScreen onComplete={() => setShowSplash(false)} />}
+                
+                <AnimatePresence>
+                    {showOnboarding && isLoggedIn && (
+                        <OnboardingFlow 
+                            onComplete={handleOnboardingComplete} 
+                            userName={userMetadata?.displayName || userMetadata?.email?.split('@')[0]}
                         />
-                    </motion.div>
-                )}
-            </AnimatePresence>
+                    )}
+                </AnimatePresence>
 
-            {/* Connectivity Banner */}
-            <AnimatePresence>
-                {!isFirebaseConnected && (
-                    <motion.div 
-                        initial={{ y: -100 }}
-                        animate={{ y: 0 }}
-                        exit={{ y: -100 }}
-                        className="fixed top-0 left-0 right-0 z-[10000] bg-red-600 text-white py-2 px-4 text-center text-[10px] font-black uppercase tracking-widest shadow-xl flex items-center justify-center gap-3"
-                    >
-                        <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                        </svg>
-                        <span>Neural Link Interrupted: Firebase is blocked. VPN Required for Admin Panel & Data Sync.</span>
-                        <button 
-                            onClick={() => window.location.reload()}
-                            className="bg-white/20 hover:bg-white/30 px-3 py-1 rounded-lg transition-all"
-                        >
-                            Retry Link
-                        </button>
-                    </motion.div>
-                )}
-            </AnimatePresence>
-
-            {userMetadata?.role === 'admin' && <AutoLearningManager />}
-            {appView !== 'chart' && <NeuralBackground />}
-            <div style={{ minHeight: '100vh', position: 'relative', zIndex: 1 }}>
-                <div>
-                    <AnimatePresence mode="wait">
+                <AnimatePresence>
+                    {showSettings && (
                         <motion.div
-                            key={appView}
-                            initial={appView === 'chart' ? false : { opacity: 0, y: 10, scale: 0.98 }}
-                            animate={{ opacity: 1, y: 0, scale: 1 }}
-                            exit={appView === 'chart' ? undefined : { opacity: 0, y: -10, scale: 0.98 }}
-                            transition={{ duration: appView === 'chart' ? 0.15 : 0.35, ease: [0.23, 1, 0.32, 1] }}
+                            initial={{ opacity: 0, scale: 0.9 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.9 }}
+                            className="fixed inset-0 z-[110]"
                         >
-                            {content}
+                            <SettingsModal
+                                onClose={() => setShowSettings(false)}
+                                isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
+                            />
                         </motion.div>
-                    </AnimatePresence>
-                </div>
-            </div>
+                    )}
+                </AnimatePresence>
 
-            <MobileNavigation
-                currentView={appView}
-                onNavigate={(view) => setAppView(view)}
-                onLogout={handleLogout}
-                onOpenSettings={() => setShowSettings(true)}
-                userMetadata={userMetadata}
-                isAdmin={userMetadata?.role === 'admin'}
-            />
+                {/* Connectivity Banner */}
+                <AnimatePresence>
+                    {!isFirebaseConnected && (
+                        <motion.div 
+                            initial={{ y: -100 }}
+                            animate={{ y: 0 }}
+                            exit={{ y: -100 }}
+                            className="fixed top-0 left-0 right-0 z-[10000] bg-red-600 text-white py-2 px-4 text-center text-[10px] font-black uppercase tracking-widest shadow-xl flex items-center justify-center gap-3"
+                        >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                            </svg>
+                            <span>Neural Link Interrupted: Firebase is blocked. VPN Required for Admin Panel & Data Sync.</span>
+                            <button 
+                                onClick={() => window.location.reload()}
+                                className="bg-white/20 hover:bg-white/30 px-3 py-1 rounded-lg transition-all"
+                            >
+                                Retry Link
+                            </button>
+                        </motion.div>
+                    )}
+                </AnimatePresence>
+
+                {userMetadata?.role === 'admin' && <AutoLearningManager />}
+                {appView !== 'chart' && <NeuralBackground />}
+                <div style={{ minHeight: '100vh', position: 'relative', zIndex: 1 }}>
+                    <div>
+                        <AnimatePresence mode="wait">
+                            <motion.div
+                                key={appView}
+                                initial={appView === 'chart' ? false : { opacity: 0, y: 10, scale: 0.98 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={appView === 'chart' ? undefined : { opacity: 0, y: -10, scale: 0.98 }}
+                                transition={{ duration: appView === 'chart' ? 0.15 : 0.35, ease: [0.23, 1, 0.32, 1] }}
+                            >
+                                {content}
+                            </motion.div>
+                        </AnimatePresence>
+                    </div>
+                </div>
+
+                <MobileNavigation
+                    currentView={appView}
+                    onNavigate={(view) => setAppView(view)}
+                    onLogout={handleLogout}
+                    onOpenSettings={() => setShowSettings(true)}
+                    userMetadata={userMetadata}
+                    isAdmin={userMetadata?.role === 'admin'}
+                />
+            </Mt5ConnectionProvider>
         </ErrorBoundary>
     );
 };

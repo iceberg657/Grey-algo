@@ -34,6 +34,21 @@ import {
   handleCTraderWebSocketClient,
 } from './backend/ctrader/marketData.js';
 import { ctraderSessionPool } from './backend/ctrader/sessionPool.js';
+import {
+  mt5BrokerSearchHandler,
+  mt5ServersHandler,
+  mt5LatencyHandler,
+  mt5HealthHandler,
+  mt5SessionConnectHandler,
+  mt5SessionHeartbeatHandler,
+  mt5SessionsListHandler,
+  mt5SessionStatusHandler,
+  mt5SessionDisconnectHandler,
+  mt5SessionReconnectHandler,
+  mt5DiscoveryRateLimit,
+  mt5LatencyRateLimit,
+  shutdownMT5Connector,
+} from './backend/mt5Bridge.js';
 import { fetchAssetSuggestions } from './services/suggestionService.js';
 import {
   cachedSingleFlight,
@@ -718,6 +733,20 @@ export async function createViteApp() {
     }
   });
 
+  // MT5 Direct Connector (Stage 2.1: Authenticated & Rate-Limited Discovery & Latency Engine)
+  app.get('/api/mt5/health', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5HealthHandler);
+  app.get('/api/mt5/brokers/search', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5BrokerSearchHandler);
+  app.get('/api/mt5/servers', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5ServersHandler);
+  app.post('/api/mt5/servers/latency', verifyFirebaseBearer, mt5LatencyRateLimit, mt5LatencyHandler);
+
+  // MT5 Direct Connector (Stage 3 + On-Demand Lease: Demo Account Auth & Session Isolation, TradingEnabled=false)
+  app.post('/api/mt5/sessions/connect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionConnectHandler);
+  app.post('/api/mt5/sessions/heartbeat', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionHeartbeatHandler);
+  app.get('/api/mt5/sessions', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionsListHandler);
+  app.get('/api/mt5/sessions/:sessionId/status', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionStatusHandler);
+  app.post('/api/mt5/sessions/:sessionId/disconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionDisconnectHandler);
+  app.post('/api/mt5/sessions/:sessionId/reconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionReconnectHandler);
+
   // Gemini AI Proxy Routes (VPN-free server execution)
   app.post('/api/gemini/analyze', analyzeHandler);
   app.post('/api/gemini/antigravity', antigravityHandler);
@@ -1248,6 +1277,9 @@ When the user speaks, asks for trade setups or market analysis on any asset (e.g
       if (shuttingDown) return;
       shuttingDown = true;
       console.log(`[Server] Received ${signal}, shutting down cleanly...`);
+      try {
+        shutdownMT5Connector();
+      } catch (_) {}
       try {
         await ctraderSessionPool.closeAll();
       } catch (_) {}

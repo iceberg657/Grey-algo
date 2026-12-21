@@ -480,10 +480,10 @@ export const HomePage: React.FC<HomePageProps> = ({
         },
         {
             onClick: onNavigateToAutoTrade,
-            label: 'Auto',
-            ariaLabel: 'Open Auto Trade Terminal',
+            label: 'MT5',
+            ariaLabel: 'Open MT5 Connections',
             highlight: true,
-            isLocked: (systemSettings?.autoTradeLocked || userMetadata?.access?.autoTrade === 'locked') && !isAdmin,
+            isLocked: Boolean(systemSettings?.autoTradeLocked && !isAdmin),
             icon: <Zap size={20} />
         },
         {

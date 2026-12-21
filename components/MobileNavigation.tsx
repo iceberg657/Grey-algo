@@ -54,7 +54,7 @@ export const MobileNavigation: React.FC<MobileNavigationProps> = ({
 
   const secondaryLinks = [
     { id: 'chat', label: 'Neural Chat', icon: MessageSquare, category: 'Trading Engines' },
-    { id: 'autotrade', label: 'Autonomous Bot', icon: Zap, category: 'Trading Engines' },
+    { id: 'autotrade', label: 'MT5 Connections', icon: Zap, category: 'Trading Engines' },
     { id: 'event', label: 'Economic Calendar', icon: Calendar, category: 'Market Intelligence' },
     { id: 'history', label: 'Signal History', icon: History, category: 'Market Intelligence' },
     { id: 'journal', label: 'Trade Journal', icon: Book, category: 'Market Intelligence' },
