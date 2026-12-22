@@ -21,6 +21,7 @@ import (
 	"greyalpha/backend/mt5-connector/internal/discovery"
 	"greyalpha/backend/mt5-connector/internal/latency"
 	"greyalpha/backend/mt5-connector/internal/models"
+	"greyalpha/backend/mt5-connector/internal/registry"
 	"greyalpha/backend/mt5-connector/internal/security"
 )
 
@@ -158,6 +159,9 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("GET /api/mt5/sessions/{id}/ticks", s.handleSessionTicks)
 	mux.HandleFunc("GET /api/mt5/sessions/{id}/candles", s.handleSessionCandles)
 
+	// Phase 1 Multi-Broker Audited Profile Registry (read-only; execution strictly disabled)
+	mux.HandleFunc("GET /api/brokers/profiles", s.handleBrokerProfiles)
+
 	return s.requireInternalSecret(mux)
 }
 
@@ -190,7 +194,7 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 	health := models.ConnectorHealth{
 		Service:         "greyalpha-mt5-connector",
-		Version:         "1.3.0-account-schema-audit",
+		Version:         "1.4.0-broker-interfaces",
 		Status:          "operational",
 		UptimeSec:       int64(time.Since(s.startTime).Seconds()),
 		TradingEnabled:  s.cfg.TradingEnabled,
@@ -199,6 +203,17 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		StartedAt:       s.startTime,
 	}
 	writeJSON(w, http.StatusOK, health)
+}
+
+func (s *Service) handleBrokerProfiles(w http.ResponseWriter, _ *http.Request) {
+	profiles := registry.ListAuditedProfiles()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"count":                len(profiles),
+		"tradingEnabled":       false,
+		"demoExecutionEnabled": false,
+		"tradingKillSwitch":    true,
+		"profiles":             profiles,
+	})
 }
 
 func (s *Service) handleBrokerSearch(w http.ResponseWriter, r *http.Request) {
@@ -356,15 +371,17 @@ func (s *Service) handleSessionConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Owner UID must match verified X-Owner-UID header if both supplied
+	// Mandatory verified X-Owner-UID header (fail closed if missing or mismatched with body)
 	headerOwner := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
-	if headerOwner != "" {
-		if req.OwnerUID != "" && req.OwnerUID != headerOwner {
-			writeError(w, http.StatusForbidden, "owner mismatch")
-			return
-		}
-		req.OwnerUID = headerOwner
+	if headerOwner == "" {
+		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header")
+		return
 	}
+	if req.OwnerUID != "" && req.OwnerUID != headerOwner {
+		writeError(w, http.StatusForbidden, "owner mismatch")
+		return
+	}
+	req.OwnerUID = headerOwner
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()

@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,7 +27,9 @@ type Config struct {
 	LatencyMaxEndpoints   int
 	SessionLeaseTTL       time.Duration // Configurable inactivity timeout (default 10 minutes)
 	SessionGracePeriod    time.Duration // Grace window for mobile suspension / transient loss (default 2 minutes)
-	TradingEnabled        bool          // Strictly false in Stage 2 & Stage 3
+	TradingEnabled        bool          // Strictly false in Phase 1
+	DemoExecutionEnabled  bool          // Strictly false in Phase 1 (reserved for Phase 3 demo-only gate)
+	TradingKillSwitch     bool          // Strictly true in Phase 1 (fail-closed execution kill switch)
 }
 
 // LoadFromEnv loads configuration parameters from environment variables and fails closed if MT5_CONNECTOR_SECRET is missing.
@@ -127,6 +130,16 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("MT5_TRADING_ENABLED")), "true") {
+		log.Printf("[MT5-Connector] Warning: MT5_TRADING_ENABLED=true ignored; trading execution is strictly locked off in Phase 1")
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("DEMO_EXECUTION_ENABLED")), "true") {
+		log.Printf("[MT5-Connector] Warning: DEMO_EXECUTION_ENABLED=true ignored; demo execution is strictly locked off in Phase 1")
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TRADING_KILL_SWITCH")), "false") {
+		log.Printf("[MT5-Connector] Warning: TRADING_KILL_SWITCH=false ignored; kill switch remains engaged in Phase 1")
+	}
+
 	return &Config{
 		Host:                  host,
 		Port:                  port,
@@ -144,5 +157,7 @@ func LoadFromEnv() (*Config, error) {
 		SessionLeaseTTL:       time.Duration(leaseSeconds) * time.Second,
 		SessionGracePeriod:    time.Duration(graceSeconds) * time.Second,
 		TradingEnabled:        false, // Strictly locked off
+		DemoExecutionEnabled:  false, // Strictly locked off in Phase 1
+		TradingKillSwitch:     true,  // Strictly engaged in Phase 1
 	}, nil
 }

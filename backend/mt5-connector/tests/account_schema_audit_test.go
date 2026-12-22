@@ -234,7 +234,7 @@ func TestHealthReportsSchemaAuditVersionAndTradingDisabled(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
 		t.Fatalf("unmarshal health failed: %v", err)
 	}
-	if health.Version != "1.3.0-account-schema-audit" || health.TradingEnabled {
+	if health.Version != "1.4.0-broker-interfaces" || health.TradingEnabled {
 		t.Fatalf("unexpected health response: %+v", health)
 	}
 }
