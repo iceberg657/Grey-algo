@@ -204,9 +204,15 @@ func TestValidateSafeMTAPIConfigInvariantsAndGuardedDial(t *testing.T) {
 
 func TestStage3SecurityAndNoTradingInvariants(t *testing.T) {
 	root := filepath.Join("..")
-	forbiddenTradingCalls := []string{
+	rawMTAPITradeCalls := []string{
 		".Buy(", ".Sell(", ".BuyLimit(", ".SellLimit(",
-		".BuyStop(", ".SellStop(", ".ModifyPosition(", ".ClosePosition(", ".CancelOrder(",
+		".BuyStop(", ".SellStop(", ".BuyStopLimit(", ".SellStopLimit(",
+		".PartialClose(", ".ModifyOrder(", ".CancelOrder(",
+	}
+	gatedExecutionCalls := []string{
+		".PlaceMarketOrder(", ".PlacePendingOrder(",
+		".ModifyPosition(", ".ClosePosition(",
+		".ModifyPendingOrder(", ".CancelPendingOrder(",
 	}
 
 	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
@@ -216,6 +222,10 @@ func TestStage3SecurityAndNoTradingInvariants(t *testing.T) {
 		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
+		norm := filepath.ToSlash(path)
+		if strings.Contains(norm, "/third_party/") {
+			return nil
+		}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -223,14 +233,25 @@ func TestStage3SecurityAndNoTradingInvariants(t *testing.T) {
 		src := string(content)
 
 		// mtapi.Dial( may ONLY appear inside GuardedDial in internal/connector/dial_adapter.go
-		norm := filepath.ToSlash(path)
 		if strings.Contains(src, "mtapi.Dial(") && !strings.HasSuffix(norm, "internal/connector/dial_adapter.go") {
 			t.Fatalf("forbidden direct call to mtapi.Dial( found in %s; must use GuardedDial + PrepareSecureDialConfig", path)
 		}
 
-		for _, call := range forbiddenTradingCalls {
-			if strings.Contains(src, call) {
-				t.Fatalf("forbidden trading method call %q found in %s (TradingEnabled must stay false)", call, path)
+		// Raw mtapi trading methods may ONLY be invoked inside internal/adapters/mt5web/execution.go
+		inMT5ExecAdapter := strings.HasSuffix(norm, "internal/adapters/mt5web/execution.go")
+		for _, call := range rawMTAPITradeCalls {
+			if strings.Contains(src, call) && !inMT5ExecAdapter {
+				t.Fatalf("forbidden direct mtapi trade call %q found in %s; must enter via gated execution engine and mt5web/execution.go", call, path)
+			}
+		}
+
+		// BrokerExecutionAdapter / execution mutations may ONLY appear in mt5web/execution.go, internal/execution/, or internal/connector/trading.go
+		inAllowedExecLayer := inMT5ExecAdapter ||
+			strings.Contains(norm, "internal/execution/") ||
+			strings.HasSuffix(norm, "internal/connector/trading.go")
+		for _, call := range gatedExecutionCalls {
+			if strings.Contains(src, call) && !inAllowedExecLayer {
+				t.Fatalf("forbidden direct execution call %q found in %s; must be routed through internal/execution engine", call, path)
 			}
 		}
 		return nil

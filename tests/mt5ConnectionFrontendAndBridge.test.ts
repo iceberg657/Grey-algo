@@ -43,6 +43,17 @@ import {
   mt5SessionTicksHandler,
   mt5SessionCandlesHandler,
   parseConnectorBaseUrl,
+  tradingExecutionStatusHandler,
+  tradingPreflightHandler,
+  tradingSubmitOrderHandler,
+  tradingListPositionsHandler,
+  tradingModifyPositionHandler,
+  tradingClosePositionHandler,
+  tradingListPendingOrdersHandler,
+  tradingModifyPendingOrderHandler,
+  tradingCancelPendingOrderHandler,
+  tradingHistoryHandler,
+  tradingReconcileHandler,
 } from '../backend/mt5Bridge';
 
 function makeSampleSession(overrides: Partial<Mt5SessionInfo> = {}): Mt5SessionInfo {
@@ -891,4 +902,253 @@ test('parseConnectorBaseUrl enforces strict HTTPS origins and safely normalizes 
   // Empty fails closed on Vercel, uses local loopback in non-Vercel dev
   assert.equal(parseConnectorBaseUrl('', { isVercel: true }).url, null);
   assert.equal(parseConnectorBaseUrl('', { isVercel: false }).isExternal, false);
+});
+
+test('Express /api/trading/* bridge routes enforce safe defaults, auth, idempotencyKey, ticket validation, and 504 ambiguous handling without retries', async () => {
+  const secret = 'test_internal_secret_at_least_24_chars_long';
+  const prevUrl = process.env.MT5_CONNECTOR_URL;
+  const prevSecret = process.env.MT5_CONNECTOR_SECRET;
+  const prevTrading = process.env.MT5_TRADING_ENABLED;
+  const prevDemoExec = process.env.DEMO_EXECUTION_ENABLED;
+  const prevKill = process.env.TRADING_KILL_SWITCH;
+
+  let orderPostCalls = 0;
+  let simulateHang = false;
+  let capturedHeaders: Record<string, string | undefined> = {};
+  let capturedBody: any = null;
+
+  const mockGoServer = http.createServer((req, res) => {
+    capturedHeaders = {
+      secret: req.headers['x-internal-secret'] as string | undefined,
+      owner: req.headers['x-owner-uid'] as string | undefined,
+      idempotency: req.headers['idempotency-key'] as string | undefined,
+    };
+
+    if (req.headers['x-internal-secret'] !== secret) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf-8');
+      capturedBody = raw ? JSON.parse(raw) : null;
+
+      if (req.method === 'GET' && req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'operational', tradingEnabled: false, activeSessions: 1 }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/execution/status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          tradingEnabled: false,
+          demoExecutionEnabled: false,
+          killSwitchActive: true,
+          brokerAllowed: true,
+        }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/orders') {
+        orderPostCalls++;
+        if (simulateHang) {
+          // Drop socket intentionally without responding to trigger Express fetch catch -> 504
+          res.socket?.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          idempotencyKey: capturedBody?.idempotencyKey,
+          status: 'accepted',
+          orderId: '991001',
+        }));
+        return;
+      }
+
+      if (req.method === 'PATCH' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/positions/9001') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'modified', positionId: '9001' }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/positions/9001/close') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'filled', positionId: '9001' }));
+        return;
+      }
+
+      if (req.method === 'DELETE' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/orders/9002/cancel') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'cancelled', orderId: '9002' }));
+        return;
+      }
+
+      if (req.method === 'GET' && req.url?.startsWith('/api/trading/sessions/sess_ftmo_demo_01/history')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ brokerId: 'ftmo', trades: [] }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url?.startsWith('/api/trading/sessions/sess_ftmo_demo_01/reconcile')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ resolvedKeys: [], unresolvedKeys: [] }));
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockGoServer.listen(0, '127.0.0.1', resolve));
+  const goAddr = mockGoServer.address() as any;
+  process.env.MT5_CONNECTOR_URL = `http://127.0.0.1:${goAddr.port}`;
+  process.env.MT5_CONNECTOR_SECRET = secret;
+  delete process.env.MT5_TRADING_ENABLED;
+  delete process.env.DEMO_EXECUTION_ENABLED;
+  delete process.env.TRADING_KILL_SWITCH;
+
+  const app = express();
+  app.use(express.json());
+  const mockVerifyAuth = (req: any, res: any, next: any) => {
+    if (req.headers.authorization === 'Bearer valid_uid_a') {
+      req.authUser = { uid: 'uid_owner_a' };
+      return next();
+    }
+    return res.status(401).json({ error: 'Invalid or expired authentication token' });
+  };
+  const tightRateLimit = createMT5RateLimiter(30, 60_000);
+
+  app.get('/api/mt5/health', mockVerifyAuth, mt5HealthHandler);
+  app.get('/api/trading/sessions/:sessionId/execution/status', mockVerifyAuth, tightRateLimit, tradingExecutionStatusHandler);
+  app.post('/api/trading/sessions/:sessionId/preflight', mockVerifyAuth, tightRateLimit, tradingPreflightHandler);
+  app.post('/api/trading/sessions/:sessionId/orders', mockVerifyAuth, tightRateLimit, tradingSubmitOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/orders', mockVerifyAuth, tightRateLimit, tradingListPendingOrdersHandler);
+  app.patch('/api/trading/sessions/:sessionId/orders/:ticket', mockVerifyAuth, tightRateLimit, tradingModifyPendingOrderHandler);
+  app.delete('/api/trading/sessions/:sessionId/orders/:ticket/cancel', mockVerifyAuth, tightRateLimit, tradingCancelPendingOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/positions', mockVerifyAuth, tightRateLimit, tradingListPositionsHandler);
+  app.patch('/api/trading/sessions/:sessionId/positions/:ticket', mockVerifyAuth, tightRateLimit, tradingModifyPositionHandler);
+  app.post('/api/trading/sessions/:sessionId/positions/:ticket/close', mockVerifyAuth, tightRateLimit, tradingClosePositionHandler);
+  app.get('/api/trading/sessions/:sessionId/history', mockVerifyAuth, tightRateLimit, tradingHistoryHandler);
+  app.post('/api/trading/sessions/:sessionId/reconcile', mockVerifyAuth, tightRateLimit, tradingReconcileHandler);
+
+  const expressServer = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => expressServer.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${(expressServer.address() as any).port}`;
+
+  try {
+    // 1. Health fails closed when flags are unset or only MT5_TRADING_ENABLED=true
+    const hDefault = await fetch(`${baseUrl}/api/mt5/health`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(hDefault.status, 200);
+    assert.equal((await hDefault.json()).tradingEnabled, false);
+
+    process.env.MT5_TRADING_ENABLED = 'true';
+    const hPartial = await fetch(`${baseUrl}/api/mt5/health`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal((await hPartial.json()).tradingEnabled, false);
+
+    // 2. Unauthenticated trading request -> 401
+    const unauth = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/execution/status`);
+    assert.equal(unauth.status, 401);
+
+    // 3. Invalid sessionId / missing idempotencyKey / invalid ticket -> 400
+    const badSess = await fetch(`${baseUrl}/api/trading/sessions/bad!/execution/status`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(badSess.status, 400);
+
+    const noIdem = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a' },
+      body: JSON.stringify({ symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.01 }),
+    });
+    assert.equal(noIdem.status, 400);
+    assert.equal((await noIdem.json()).code, 'INVALID_IDEMPOTENCY_KEY');
+
+    const badTicket = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/positions/not_a_number`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a' },
+      body: JSON.stringify({ idempotencyKey: 'mod-1', sl: 1.08 }),
+    });
+    assert.equal(badTicket.status, 400);
+
+    // 4. Valid order forwards X-Owner-UID, X-Internal-Secret, Idempotency-Key, and sets Cache-Control: no-store
+    const okOrder = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a' },
+      body: JSON.stringify({ idempotencyKey: 'idem-order-1', symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.01 }),
+    });
+    assert.equal(okOrder.status, 200);
+    assert.equal(okOrder.headers.get('cache-control'), 'no-store');
+    assert.equal(capturedHeaders.secret, secret);
+    assert.equal(capturedHeaders.owner, 'uid_owner_a');
+    assert.equal(capturedHeaders.idempotency, 'idem-order-1');
+    assert.equal(orderPostCalls, 1);
+
+    // 5. Modify, Close, Cancel via header Idempotency-Key, History, and Reconcile
+    const modPos = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/positions/9001`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a', 'Idempotency-Key': 'idem-mod-1' },
+      body: JSON.stringify({ sl: 1.081 }),
+    });
+    assert.equal(modPos.status, 200);
+
+    const closePos = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/positions/9001/close`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a' },
+      body: JSON.stringify({ idempotencyKey: 'idem-close-1', volume: 0.05 }),
+    });
+    assert.equal(closePos.status, 200);
+
+    const cancelOrd = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders/9002/cancel`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer valid_uid_a', 'Idempotency-Key': 'idem-cancel-1' },
+    });
+    assert.equal(cancelOrd.status, 200);
+
+    const hist = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/history?from=2026-12-01T00:00:00Z`, {
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(hist.status, 200);
+
+    const rec = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/reconcile`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid_uid_a' },
+    });
+    assert.equal(rec.status, 200);
+
+    // 6. Mid-flight disconnect on POST /orders MUST return 504 AMBIGUOUS_OUTCOME_RECONCILE and NEVER retry
+    simulateHang = true;
+    const beforeCalls = orderPostCalls;
+    const hangRes = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid_uid_a' },
+      body: JSON.stringify({ idempotencyKey: 'idem-ambiguous-1', symbol: 'EURUSD', side: 'buy', type: 'market', volume: 0.01 }),
+    });
+    assert.equal(hangRes.status, 504);
+    assert.equal(hangRes.headers.get('cache-control'), 'no-store');
+    assert.equal((await hangRes.json()).code, 'AMBIGUOUS_OUTCOME_RECONCILE');
+    assert.equal(orderPostCalls, beforeCalls + 1);
+  } finally {
+    if (prevUrl === undefined) delete process.env.MT5_CONNECTOR_URL;
+    else process.env.MT5_CONNECTOR_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.MT5_CONNECTOR_SECRET;
+    else process.env.MT5_CONNECTOR_SECRET = prevSecret;
+    if (prevTrading === undefined) delete process.env.MT5_TRADING_ENABLED;
+    else process.env.MT5_TRADING_ENABLED = prevTrading;
+    if (prevDemoExec === undefined) delete process.env.DEMO_EXECUTION_ENABLED;
+    else process.env.DEMO_EXECUTION_ENABLED = prevDemoExec;
+    if (prevKill === undefined) delete process.env.TRADING_KILL_SWITCH;
+    else process.env.TRADING_KILL_SWITCH = prevKill;
+
+    await new Promise<void>((resolve) => expressServer.close(() => resolve()));
+    await new Promise<void>((resolve) => mockGoServer.close(() => resolve()));
+  }
 });

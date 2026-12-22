@@ -52,6 +52,18 @@ import {
   mt5SessionCandlesHandler,
   mt5DiscoveryRateLimit,
   mt5LatencyRateLimit,
+  mt5TradingRateLimit,
+  tradingExecutionStatusHandler,
+  tradingPreflightHandler,
+  tradingSubmitOrderHandler,
+  tradingListPositionsHandler,
+  tradingModifyPositionHandler,
+  tradingClosePositionHandler,
+  tradingListPendingOrdersHandler,
+  tradingModifyPendingOrderHandler,
+  tradingCancelPendingOrderHandler,
+  tradingHistoryHandler,
+  tradingReconcileHandler,
   shutdownMT5Connector,
 } from './backend/mt5Bridge.js';
 import { fetchAssetSuggestions } from './services/suggestionService.js';
@@ -758,6 +770,20 @@ export async function createViteApp() {
   app.get('/api/mt5/sessions/:sessionId/quotes', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionQuotesHandler);
   app.get('/api/mt5/sessions/:sessionId/ticks', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionTicksHandler);
   app.get('/api/mt5/sessions/:sessionId/candles', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionCandlesHandler);
+
+  // Unified Demo-Only Trade Execution Architecture (Firebase-authenticated, owner-isolated, fail-closed)
+  app.get('/api/trading/sessions/:sessionId/execution/status', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingExecutionStatusHandler);
+  app.post('/api/trading/sessions/:sessionId/preflight', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingPreflightHandler);
+  app.post('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearer, mt5TradingRateLimit, tradingSubmitOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingListPendingOrdersHandler);
+  app.patch('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingModifyPendingOrderHandler);
+  app.post('/api/trading/sessions/:sessionId/orders/:ticket/cancel', verifyFirebaseBearer, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
+  app.delete('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/positions', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingListPositionsHandler);
+  app.patch('/api/trading/sessions/:sessionId/positions/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingModifyPositionHandler);
+  app.post('/api/trading/sessions/:sessionId/positions/:ticket/close', verifyFirebaseBearer, mt5TradingRateLimit, tradingClosePositionHandler);
+  app.get('/api/trading/sessions/:sessionId/history', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingHistoryHandler);
+  app.post('/api/trading/sessions/:sessionId/reconcile', verifyFirebaseBearer, mt5TradingRateLimit, tradingReconcileHandler);
 
   // Gemini AI Proxy Routes (VPN-free server execution)
   app.post('/api/gemini/analyze', analyzeHandler);

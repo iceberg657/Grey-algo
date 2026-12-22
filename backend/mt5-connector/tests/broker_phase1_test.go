@@ -198,11 +198,12 @@ func TestMT5WebAdapter_ReadOnlyContractAndNoSynthesis(t *testing.T) {
 	}
 }
 
-func TestConfig_Phase1ExecutionFlagsLockedSafe(t *testing.T) {
+func TestConfig_ExecutionFlagsDefaultSafe(t *testing.T) {
 	t.Setenv("MT5_CONNECTOR_SECRET", testInternalSecret)
-	t.Setenv("MT5_TRADING_ENABLED", "true")
-	t.Setenv("DEMO_EXECUTION_ENABLED", "true")
-	t.Setenv("TRADING_KILL_SWITCH", "false")
+	t.Setenv("MT5_TRADING_ENABLED", "")
+	t.Setenv("DEMO_EXECUTION_ENABLED", "")
+	t.Setenv("TRADING_KILL_SWITCH", "")
+	t.Setenv("DEMO_EXECUTION_ALLOWLIST", "")
 	t.Setenv("MT5_DEBUG_RAW_ACCOUNT", "")
 
 	cfg, err := config.LoadFromEnv()
@@ -210,8 +211,11 @@ func TestConfig_Phase1ExecutionFlagsLockedSafe(t *testing.T) {
 		t.Fatalf("LoadFromEnv failed: %v", err)
 	}
 	if cfg.TradingEnabled || cfg.DemoExecutionEnabled || !cfg.TradingKillSwitch {
-		t.Fatalf("Phase 1 execution safety flags must remain fail-closed: TradingEnabled=%v DemoExecutionEnabled=%v TradingKillSwitch=%v",
+		t.Fatalf("Execution safety flags must default strictly fail-closed: TradingEnabled=%v DemoExecutionEnabled=%v TradingKillSwitch=%v",
 			cfg.TradingEnabled, cfg.DemoExecutionEnabled, cfg.TradingKillSwitch)
+	}
+	if len(cfg.DemoExecutionAllowlist) != 0 || cfg.MaxDemoOrderVolume <= 0 {
+		t.Fatalf("unexpected default allowlist or volume cap: %+v", cfg)
 	}
 	if mtapi.RawAccountDebugEnabled() {
 		t.Fatalf("MT5_DEBUG_RAW_ACCOUNT diagnostics must remain disabled by default")

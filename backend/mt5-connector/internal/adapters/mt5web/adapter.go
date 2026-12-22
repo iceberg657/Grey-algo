@@ -40,18 +40,24 @@ type DealsReader interface {
 // TickReader optionally supplies recent live ticks buffered by the owning session.
 type TickReader func(symbol string, limit int) []broker.Tick
 
-// Adapter wraps an existing read-only MT5 WebTerminal client behind broker.BrokerAdapter.
-// It performs no dialing of its own (all connections continue through connector.GuardedDial)
-// and keeps execution strictly disabled in Phase 1.
+// Adapter wraps an MT5 WebTerminal client behind broker.BrokerAdapter.
+// All connections dial through connector.GuardedDial and trade execution remains
+// fail-closed unless gateCheck succeeds and client implements ExecutionSurface.
 type Adapter struct {
 	client     ClientSurface
 	profile    registry.BrokerProfile
 	tickReader TickReader
+	gateCheck  GateCheckFunc
 }
 
 // NewAdapter constructs a read-only MT5 WebTerminal BrokerAdapter for an already-connected
 // and GuardedDial-verified demo client.
 func NewAdapter(client ClientSurface, profile registry.BrokerProfile, tickReader TickReader) (*Adapter, error) {
+	return NewAdapterWithGate(client, profile, tickReader, nil)
+}
+
+// NewAdapterWithGate constructs an MT5 WebTerminal BrokerAdapter governed by gateCheck.
+func NewAdapterWithGate(client ClientSurface, profile registry.BrokerProfile, tickReader TickReader, gateCheck GateCheckFunc) (*Adapter, error) {
 	if client == nil {
 		return nil, broker.ErrSessionNotConnected
 	}
@@ -62,6 +68,7 @@ func NewAdapter(client ClientSurface, profile registry.BrokerProfile, tickReader
 		client:     client,
 		profile:    profile,
 		tickReader: tickReader,
+		gateCheck:  gateCheck,
 	}, nil
 }
 
@@ -85,7 +92,21 @@ func (a *Adapter) Environment() broker.Environment {
 }
 
 func (a *Adapter) Capabilities() broker.AdapterCapabilities {
-	return a.profile.Capabilities
+	caps := a.profile.Capabilities
+	if a.gateCheck != nil && a.gateCheck() == nil {
+		if _, ok := a.client.(ExecutionSurface); ok {
+			caps.SupportsMarketOrders = true
+			caps.SupportsPendingOrdersTx = true
+			caps.SupportsPositionSLTP = true
+			caps.SupportsPositionModify = true
+			caps.SupportsPartialClose = true
+			caps.SupportsPendingModify = true
+			caps.SupportsPendingCancel = true
+			caps.SupportsIdempotencyKey = true
+			caps.SupportsReconciliation = true
+		}
+	}
+	return caps
 }
 
 // Account preserves the existing FTMO/MT5 baseline telemetry semantics:
@@ -380,9 +401,48 @@ func (a *Adapter) Deals(ctx context.Context, from, to time.Time) ([]broker.Deal,
 	return out, nil
 }
 
-// ExecutionAdapter always fails closed in Phase 1.
+// SupportsBrokerMarginPreflight reports whether the underlying MT5 client implements
+// a non-mutating server-side order/margin check (false for *mtapi.Client WebTerminal).
+func (a *Adapter) SupportsBrokerMarginPreflight() bool {
+	if a == nil || a.client == nil {
+		return false
+	}
+	_, ok := a.client.(MarginPreflightSurface)
+	return ok
+}
+
+// CheckOrderPreflight delegates to an adapter extension implementing MarginPreflightSurface when available.
+func (a *Adapter) CheckOrderPreflight(ctx context.Context, req broker.OrderRequest, spec broker.SymbolSpec, quote broker.Quote) error {
+	if a == nil || a.client == nil {
+		return broker.ErrSessionNotConnected
+	}
+	pc, ok := a.client.(MarginPreflightSurface)
+	if !ok {
+		return broker.ErrNotSupported
+	}
+	return pc.CheckOrderPreflight(ctx, req, spec, quote)
+}
+
+// ExecutionAdapter returns a gated BrokerExecutionAdapter only when runtime execution locks allow it.
 func (a *Adapter) ExecutionAdapter() (broker.BrokerExecutionAdapter, error) {
-	return nil, broker.ErrTradingDisabled
+	if a == nil || a.client == nil {
+		return nil, broker.ErrSessionNotConnected
+	}
+	if a.gateCheck == nil {
+		return nil, broker.ErrTradingDisabled
+	}
+	if err := a.gateCheck(); err != nil {
+		return nil, err
+	}
+	exec, ok := a.client.(ExecutionSurface)
+	if !ok {
+		return nil, broker.ErrExecutionNotSupported
+	}
+	return &ExecutionAdapter{
+		adapter:   a,
+		exec:      exec,
+		gateCheck: a.gateCheck,
+	}, nil
 }
 
 func toSymbolSpec(sym mtapi.Symbol) broker.SymbolSpec {

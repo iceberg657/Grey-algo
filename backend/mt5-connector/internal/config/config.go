@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,24 +11,28 @@ import (
 
 // Config holds runtime settings for the MT5 connector service.
 type Config struct {
-	Host                  string
-	Port                  int
-	InternalSecret        string
-	StateEncryptionKey    string
-	StateFilePath         string
-	IsProduction          bool
-	DirectoryTTL          time.Duration
-	MaxDiscoveryCache     int
-	DefaultTimeout        time.Duration
-	LatencyConcurrency    int
-	LatencySampleTimeout  time.Duration
-	LatencyRequestTimeout time.Duration
-	LatencyMaxEndpoints   int
-	SessionLeaseTTL       time.Duration // Configurable inactivity timeout (default 10 minutes)
-	SessionGracePeriod    time.Duration // Grace window for mobile suspension / transient loss (default 2 minutes)
-	TradingEnabled        bool          // Strictly false in Phase 1
-	DemoExecutionEnabled  bool          // Strictly false in Phase 1 (reserved for Phase 3 demo-only gate)
-	TradingKillSwitch     bool          // Strictly true in Phase 1 (fail-closed execution kill switch)
+	Host                   string
+	Port                   int
+	InternalSecret         string
+	StateEncryptionKey     string
+	StateFilePath          string
+	ExecutionStateFilePath string
+	IsProduction           bool
+	DirectoryTTL           time.Duration
+	MaxDiscoveryCache      int
+	DefaultTimeout         time.Duration
+	LatencyConcurrency     int
+	LatencySampleTimeout   time.Duration
+	LatencyRequestTimeout  time.Duration
+	LatencyMaxEndpoints    int
+	SessionLeaseTTL        time.Duration // Configurable inactivity timeout (default 10 minutes)
+	SessionGracePeriod     time.Duration // Grace window for mobile suspension / transient loss (default 2 minutes)
+	TradingEnabled         bool          // Strictly false by default (explicit opt-in required)
+	DemoExecutionEnabled   bool          // Strictly false by default (explicit demo opt-in required)
+	TradingKillSwitch      bool          // Strictly true by default (fail-closed kill switch)
+	DemoExecutionAllowlist []string
+	MaxDemoOrderVolume     float64
+	ExecutionMaxQuoteAgeMs int
 }
 
 // LoadFromEnv loads configuration parameters from environment variables and fails closed if MT5_CONNECTOR_SECRET is missing.
@@ -72,6 +75,11 @@ func LoadFromEnv() (*Config, error) {
 	stateFilePath := strings.TrimSpace(os.Getenv("MT5_SESSION_STATE_FILE"))
 	if stateFilePath == "" {
 		stateFilePath = filepath.Join(os.TempDir(), "greyalpha-mt5-sessions.enc.json")
+	}
+
+	execStateFilePath := strings.TrimSpace(os.Getenv("MT5_EXECUTION_STATE_FILE"))
+	if execStateFilePath == "" {
+		execStateFilePath = filepath.Join(os.TempDir(), "greyalpha-mt5-execution.enc.json")
 	}
 
 	ttlHours := 24
@@ -130,34 +138,58 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("MT5_TRADING_ENABLED")), "true") {
-		log.Printf("[MT5-Connector] Warning: MT5_TRADING_ENABLED=true ignored; trading execution is strictly locked off in Phase 1")
-	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("DEMO_EXECUTION_ENABLED")), "true") {
-		log.Printf("[MT5-Connector] Warning: DEMO_EXECUTION_ENABLED=true ignored; demo execution is strictly locked off in Phase 1")
-	}
+	tradingEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("MT5_TRADING_ENABLED")), "true")
+	demoExecEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("DEMO_EXECUTION_ENABLED")), "true")
+	killSwitch := true
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("TRADING_KILL_SWITCH")), "false") {
-		log.Printf("[MT5-Connector] Warning: TRADING_KILL_SWITCH=false ignored; kill switch remains engaged in Phase 1")
+		killSwitch = false
+	}
+
+	var allowlist []string
+	if rawAllow := strings.TrimSpace(os.Getenv("DEMO_EXECUTION_ALLOWLIST")); rawAllow != "" {
+		for _, item := range strings.Split(rawAllow, ",") {
+			if cleaned := strings.TrimSpace(item); cleaned != "" {
+				allowlist = append(allowlist, cleaned)
+			}
+		}
+	}
+
+	maxDemoVol := 1.0
+	if rawMaxVol := strings.TrimSpace(os.Getenv("MAX_DEMO_ORDER_VOLUME")); rawMaxVol != "" {
+		if v, err := strconv.ParseFloat(rawMaxVol, 64); err == nil && v > 0 && v <= 100.0 {
+			maxDemoVol = v
+		}
+	}
+
+	maxQuoteAgeMs := 15000
+	if rawAge := strings.TrimSpace(os.Getenv("EXECUTION_MAX_QUOTE_AGE_MS")); rawAge != "" {
+		if ms, err := strconv.Atoi(rawAge); err == nil && ms >= 1000 && ms <= 60000 {
+			maxQuoteAgeMs = ms
+		}
 	}
 
 	return &Config{
-		Host:                  host,
-		Port:                  port,
-		InternalSecret:        secret,
-		StateEncryptionKey:    stateEncKey,
-		StateFilePath:         filepath.Clean(stateFilePath),
-		IsProduction:          isProd,
-		DirectoryTTL:          time.Duration(ttlHours) * time.Hour,
-		MaxDiscoveryCache:     maxCache,
-		DefaultTimeout:        15 * time.Second,
-		LatencyConcurrency:    concurrency,
-		LatencySampleTimeout:  time.Duration(sampleTimeoutMs) * time.Millisecond,
-		LatencyRequestTimeout: time.Duration(reqTimeoutMs) * time.Millisecond,
-		LatencyMaxEndpoints:   maxEndpoints,
-		SessionLeaseTTL:       time.Duration(leaseSeconds) * time.Second,
-		SessionGracePeriod:    time.Duration(graceSeconds) * time.Second,
-		TradingEnabled:        false, // Strictly locked off
-		DemoExecutionEnabled:  false, // Strictly locked off in Phase 1
-		TradingKillSwitch:     true,  // Strictly engaged in Phase 1
+		Host:                   host,
+		Port:                   port,
+		InternalSecret:         secret,
+		StateEncryptionKey:     stateEncKey,
+		StateFilePath:          filepath.Clean(stateFilePath),
+		ExecutionStateFilePath: filepath.Clean(execStateFilePath),
+		IsProduction:           isProd,
+		DirectoryTTL:           time.Duration(ttlHours) * time.Hour,
+		MaxDiscoveryCache:      maxCache,
+		DefaultTimeout:         15 * time.Second,
+		LatencyConcurrency:     concurrency,
+		LatencySampleTimeout:   time.Duration(sampleTimeoutMs) * time.Millisecond,
+		LatencyRequestTimeout:  time.Duration(reqTimeoutMs) * time.Millisecond,
+		LatencyMaxEndpoints:    maxEndpoints,
+		SessionLeaseTTL:        time.Duration(leaseSeconds) * time.Second,
+		SessionGracePeriod:     time.Duration(graceSeconds) * time.Second,
+		TradingEnabled:         tradingEnabled,
+		DemoExecutionEnabled:   demoExecEnabled,
+		TradingKillSwitch:      killSwitch,
+		DemoExecutionAllowlist: allowlist,
+		MaxDemoOrderVolume:     maxDemoVol,
+		ExecutionMaxQuoteAgeMs: maxQuoteAgeMs,
 	}, nil
 }

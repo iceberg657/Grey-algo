@@ -9,14 +9,19 @@ import (
 	"io"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/voorz/mtapi"
+	"greyalpha/backend/mt5-connector/internal/adapters/mt5web"
+	"greyalpha/backend/mt5-connector/internal/broker"
 	"greyalpha/backend/mt5-connector/internal/discovery"
+	"greyalpha/backend/mt5-connector/internal/execution"
 	"greyalpha/backend/mt5-connector/internal/latency"
 	"greyalpha/backend/mt5-connector/internal/models"
+	"greyalpha/backend/mt5-connector/internal/registry"
 	"greyalpha/backend/mt5-connector/internal/security"
 )
 
@@ -1560,4 +1565,91 @@ func sanitizeErrMessage(err error, secret string) string {
 		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
 	}
 	return msg
+}
+
+// GetOwnedBrokerAdapter resolves an active, owner-verified MT5 session into a gated broker.BrokerAdapter
+// and sanitized execution.SessionContext without exposing session passwords or internal secrets.
+func (m *SessionManager) GetOwnedBrokerAdapter(ownerUID, sessionID string, gateCheck mt5web.GateCheckFunc) (broker.BrokerAdapter, execution.SessionContext, error) {
+	sess, client, server, err := m.getActiveOwnedSessionClient(ownerUID, sessionID)
+	if err != nil {
+		return nil, execution.SessionContext{}, err
+	}
+
+	sess.mu.Lock()
+	login := sess.login
+	loginMasked := sess.loginMasked
+	isDemo := sess.isDemo
+	acctGroup := ""
+	if sess.account != nil {
+		acctGroup = sess.account.Group
+	}
+	sess.mu.Unlock()
+
+	prof, err := registry.LookupProfile(server)
+	if err != nil {
+		return nil, execution.SessionContext{}, err
+	}
+
+	tickReader := func(symbol string, limit int) []broker.Tick {
+		symClean := strings.TrimSpace(symbol)
+		if symClean == "" {
+			return nil
+		}
+		if limit <= 0 {
+			limit = 60
+		} else if limit > MaxTickHistoryPerSymbol {
+			limit = MaxTickHistoryPerSymbol
+		}
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		rawBuf := sess.tickHistory[symClean]
+		if len(rawBuf) == 0 {
+			return nil
+		}
+		start := 0
+		if len(rawBuf) > limit {
+			start = len(rawBuf) - limit
+		}
+		out := make([]broker.Tick, 0, len(rawBuf)-start)
+		for i := len(rawBuf) - 1; i >= start; i-- {
+			t := rawBuf[i]
+			out = append(out, broker.Tick{
+				Symbol:      t.Symbol,
+				Bid:         t.Bid,
+				Ask:         t.Ask,
+				SpreadPrice: t.SpreadPrice,
+				Digits:      t.Digits,
+				Time:        t.Time,
+			})
+		}
+		return out
+	}
+
+	adapter, err := mt5web.NewAdapterWithGate(client, *prof, tickReader, gateCheck)
+	if err != nil {
+		return nil, execution.SessionContext{}, err
+	}
+
+	acctID := ""
+	if login > 0 {
+		acctID = strconv.FormatUint(login, 10)
+	}
+	env := prof.Environment
+	if !isDemo {
+		env = broker.EnvironmentLive
+	}
+
+	sc := execution.SessionContext{
+		CallerOwnerUID:  strings.TrimSpace(ownerUID),
+		SessionOwnerUID: sess.ownerUID,
+		SessionID:       sess.sessionID,
+		BrokerID:        prof.BrokerID,
+		Server:          server,
+		AccountID:       acctID,
+		AccountMasked:   loginMasked,
+		AccountGroup:    acctGroup,
+		Environment:     env,
+		IsDemo:          isDemo && prof.Environment == broker.EnvironmentDemo,
+	}
+	return adapter, sc, nil
 }

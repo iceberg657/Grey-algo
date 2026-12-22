@@ -55,6 +55,11 @@ func main() {
 	} else if marked > 0 {
 		log.Printf("[MT5-Connector] Marked %d prior MT5 session(s) disconnected after connector restart (explicit user reconnect required)", marked)
 	}
+	if ambig, execRecErr := svc.RecoverExecutionOnRestart(); execRecErr != nil {
+		log.Printf("[MT5-Connector] Execution ledger recovery warning: %v", execRecErr)
+	} else if ambig > 0 {
+		log.Printf("[MT5-Connector] Marked %d in-flight demo execution record(s) AMBIGUOUS after restart (reconcile before retry)", ambig)
+	}
 
 	<-stop
 	log.Println("[MT5-Connector] Shutting down gracefully...")

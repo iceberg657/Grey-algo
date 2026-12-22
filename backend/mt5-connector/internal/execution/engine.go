@@ -1,0 +1,1165 @@
+package execution
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"greyalpha/backend/mt5-connector/internal/broker"
+	"greyalpha/backend/mt5-connector/internal/config"
+	"greyalpha/backend/mt5-connector/internal/execution/audit"
+	"greyalpha/backend/mt5-connector/internal/execution/demo_gate"
+	"greyalpha/backend/mt5-connector/internal/execution/idempotency"
+	"greyalpha/backend/mt5-connector/internal/execution/kill_switch"
+	"greyalpha/backend/mt5-connector/internal/execution/reconciler"
+	"greyalpha/backend/mt5-connector/internal/execution/validator"
+	"greyalpha/backend/mt5-connector/internal/security"
+)
+
+// PreflightChecker is an optional adapter capability interface for brokers that expose
+// non-mutating server-side order and margin validation before trade submission.
+type PreflightChecker interface {
+	SupportsBrokerMarginPreflight() bool
+	CheckOrderPreflight(ctx context.Context, req broker.OrderRequest, spec broker.SymbolSpec, quote broker.Quote) error
+}
+
+// SessionContext carries verified ownership and demo session identity into the execution engine.
+type SessionContext struct {
+	CallerOwnerUID  string
+	SessionOwnerUID string
+	SessionID       string
+	BrokerID        string
+	Server          string
+	AccountID       string
+	AccountMasked   string
+	AccountGroup    string
+	Environment     broker.Environment
+	IsDemo          bool
+}
+
+// SubmitOrderRequest extends broker.OrderRequest with sizing metadata so unverified account telemetry
+// rejects percentage-risk or auto-lot sizing cleanly.
+type SubmitOrderRequest struct {
+	broker.OrderRequest
+	SizingMode  string  `json:"sizingMode,omitempty"`
+	RiskPercent float64 `json:"riskPercent,omitempty"`
+	AutoLotSize bool    `json:"autoLotSize,omitempty"`
+}
+
+// ExecutionStatusResponse describes runtime execution locks, demo gate posture, and ledger recovery counts.
+type ExecutionStatusResponse struct {
+	SessionID                   string                     `json:"sessionId"`
+	BrokerID                    string                     `json:"brokerId"`
+	Server                      string                     `json:"server"`
+	AccountMasked               string                     `json:"accountMasked,omitempty"`
+	TradingEnabled              bool                       `json:"tradingEnabled"`
+	DemoExecutionEnabled        bool                       `json:"demoExecutionEnabled"`
+	KillSwitch                  kill_switch.Status         `json:"killSwitch"`
+	EffectiveExecutionAllowed   bool                       `json:"effectiveExecutionAllowed"`
+	RejectionReason             string                     `json:"rejectionReason,omitempty"`
+	DemoGate                    demo_gate.Decision         `json:"demoGate"`
+	AccountMarginHealthVerified bool                       `json:"accountMarginHealthVerified"`
+	TelemetryRestrictions       []string                   `json:"telemetryRestrictions,omitempty"`
+	AmbiguousCount              int                        `json:"ambiguousCount"`
+	MaxFixedVolume              float64                    `json:"maxFixedVolume"`
+	MaxQuoteAgeMs               int64                      `json:"maxQuoteAgeMs"`
+	Capabilities                broker.AdapterCapabilities `json:"capabilities"`
+	CheckedAt                   time.Time                  `json:"checkedAt"`
+}
+
+// PreflightResponse summarizes pre-trade checks without mutating broker state.
+type PreflightResponse struct {
+	ExecutionAllowed bool                      `json:"executionAllowed"`
+	RejectionReason  string                    `json:"rejectionReason,omitempty"`
+	DemoGate         demo_gate.Decision        `json:"demoGate"`
+	Validation       validator.PreflightResult `json:"validation"`
+	CheckedAt        time.Time                 `json:"checkedAt"`
+}
+
+// ExecutionOutcome bundles both the broker ExecutionReport and durable ledger ExecutionRecord.
+type ExecutionOutcome struct {
+	Record broker.ExecutionReport `json:"report"`
+	Audit  audit.ExecutionRecord  `json:"audit"`
+}
+
+// HistoryResponse returns broker deal history alongside owner-scoped execution records and audit transitions.
+type HistoryResponse struct {
+	BrokerID         string                  `json:"brokerId"`
+	Server           string                  `json:"server"`
+	DealsSupported   bool                    `json:"dealsSupported"`
+	Deals            []broker.Deal           `json:"deals"`
+	ExecutionRecords []audit.ExecutionRecord `json:"executionRecords"`
+	AuditEvents      []audit.LedgerEvent     `json:"auditEvents"`
+	FetchedAt        time.Time               `json:"fetchedAt"`
+}
+
+// Engine coordinates demo-only safety gates, fail-closed validation, idempotency, encrypted audit persistence,
+// and reconciliation across any broker.BrokerAdapter implementation.
+type Engine struct {
+	cfg        *config.Config
+	killSwitch *kill_switch.Switch
+	demoGate   *demo_gate.Policy
+	ledger     *audit.Ledger
+	idem       *idempotency.Guard
+	reconciler *reconciler.Reconciler
+	valCfg     validator.Config
+}
+
+// NewEngine wires the execution safety packages using fail-closed defaults from Config.
+func NewEngine(cfg *config.Config, ledgerPassphrase string) (*Engine, error) {
+	if cfg == nil {
+		return nil, errors.New("execution: config is required")
+	}
+	ledger, err := audit.NewLedger(cfg.ExecutionStateFilePath, ledgerPassphrase)
+	if err != nil {
+		return nil, err
+	}
+	sw := kill_switch.New(cfg.TradingKillSwitch, "")
+	if cfg.TradingKillSwitch {
+		sw.Engage("configured TRADING_KILL_SWITCH=true")
+	}
+	maxAge := time.Duration(cfg.ExecutionMaxQuoteAgeMs) * time.Millisecond
+	if maxAge <= 0 {
+		maxAge = validator.DefaultMaxQuoteAge
+	}
+	maxVol := cfg.MaxDemoOrderVolume
+	if maxVol <= 0 {
+		maxVol = validator.DefaultMaxFixedVolume
+	}
+	return &Engine{
+		cfg:        cfg,
+		killSwitch: sw,
+		demoGate:   demo_gate.NewPolicy(cfg.DemoExecutionAllowlist),
+		ledger:     ledger,
+		idem:       idempotency.NewGuard(ledger),
+		reconciler: reconciler.New(ledger),
+		valCfg: validator.Config{
+			MaxFixedVolume: maxVol,
+			MaxQuoteAge:    maxAge,
+		},
+	}, nil
+}
+
+// RecoverOnRestart marks any prior-boot in-flight records as AMBIGUOUS without auto-retrying them.
+func (e *Engine) RecoverOnRestart() (int, error) {
+	if e == nil || e.ledger == nil {
+		return 0, nil
+	}
+	return e.ledger.MarkRestartedInFlightAmbiguous()
+}
+
+// GateCheck enforces runtime global execution lock, demo execution lock, and kill-switch lock.
+func (e *Engine) GateCheck() error {
+	if e == nil || e.cfg == nil {
+		return broker.ErrTradingDisabled
+	}
+	return kill_switch.CheckEffective(e.cfg.TradingEnabled, e.cfg.DemoExecutionEnabled, e.killSwitch)
+}
+
+// KillSwitch exposes runtime kill-switch control for operators and tests.
+func (e *Engine) KillSwitch() *kill_switch.Switch {
+	if e == nil {
+		return nil
+	}
+	return e.killSwitch
+}
+
+// Ledger exposes read inspection of durable audit trails.
+func (e *Engine) Ledger() *audit.Ledger {
+	if e == nil {
+		return nil
+	}
+	return e.ledger
+}
+
+func (e *Engine) toGateIdentity(ctx SessionContext, acct broker.NormalizedAccount, adapter broker.BrokerAdapter) demo_gate.AccountIdentity {
+	brokerID := ctx.BrokerID
+	if brokerID == "" && adapter != nil {
+		brokerID = adapter.BrokerID()
+	}
+	server := ctx.Server
+	if server == "" && acct.Server != "" {
+		server = acct.Server
+	}
+	if server == "" && adapter != nil {
+		server = adapter.ServerName()
+	}
+	acctID := ctx.AccountID
+	if acctID == "" {
+		acctID = acct.AccountID
+	}
+	group := ctx.AccountGroup
+	if group == "" {
+		group = acct.Group
+	}
+	env := ctx.Environment
+	if env == "" {
+		env = acct.Environment
+	}
+	return demo_gate.AccountIdentity{
+		CallerOwnerUID:  ctx.CallerOwnerUID,
+		SessionOwnerUID: ctx.SessionOwnerUID,
+		BrokerID:        brokerID,
+		Server:          server,
+		AccountID:       acctID,
+		Group:           group,
+		Environment:     env,
+		IsDemo:          ctx.IsDemo && acct.Environment == broker.EnvironmentDemo,
+	}
+}
+
+// Status reports current runtime locks, demo gate approval, telemetry restrictions, and unresolved count.
+func (e *Engine) Status(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter) (ExecutionStatusResponse, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionStatusResponse{}, err
+	}
+	if adapter == nil {
+		return ExecutionStatusResponse{}, broker.ErrSessionNotConnected
+	}
+
+	acct, acctErr := adapter.Account(ctx)
+	if acctErr != nil {
+		acct = broker.NormalizedAccount{
+			BrokerID:    adapter.BrokerID(),
+			Server:      adapter.ServerName(),
+			AccountID:   sc.AccountID,
+			Group:       sc.AccountGroup,
+			Environment: adapter.Environment(),
+		}
+	}
+
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	gateLockErr := e.GateCheck()
+
+	allowed := gateLockErr == nil && gateErr == nil && gateDec.Allowed
+	reason := ""
+	if gateLockErr != nil {
+		reason = gateLockErr.Error()
+	} else if gateErr != nil {
+		reason = gateErr.Error()
+	}
+
+	caps := adapter.Capabilities()
+	if allowed {
+		if _, execErr := adapter.ExecutionAdapter(); execErr == nil {
+			caps.SupportsMarketOrders = true
+			caps.SupportsPendingOrdersTx = true
+			caps.SupportsPositionSLTP = true
+			caps.SupportsPositionModify = true
+			caps.SupportsPartialClose = true
+			caps.SupportsPendingModify = true
+			caps.SupportsPendingCancel = true
+			caps.SupportsIdempotencyKey = true
+			caps.SupportsReconciliation = true
+		}
+	}
+
+	ambiguous := 0
+	if e.ledger != nil {
+		ambiguous = len(e.ledger.ListAmbiguousByOwner(sc.CallerOwnerUID, sc.SessionID))
+	}
+
+	return ExecutionStatusResponse{
+		SessionID:                   sc.SessionID,
+		BrokerID:                    id.BrokerID,
+		Server:                      id.Server,
+		AccountMasked:               sc.AccountMasked,
+		TradingEnabled:              e.cfg.TradingEnabled,
+		DemoExecutionEnabled:        e.cfg.DemoExecutionEnabled,
+		KillSwitch:                  e.killSwitch.Status(),
+		EffectiveExecutionAllowed:   allowed,
+		RejectionReason:             reason,
+		DemoGate:                    gateDec,
+		AccountMarginHealthVerified: validator.AccountMarginHealthVerified(acct),
+		TelemetryRestrictions:       validator.TelemetryRestrictions(acct),
+		AmbiguousCount:              ambiguous,
+		MaxFixedVolume:              e.valCfg.MaxFixedVolume,
+		MaxQuoteAgeMs:               e.valCfg.MaxQuoteAge.Milliseconds(),
+		Capabilities:                caps,
+		CheckedAt:                   time.Now().UTC(),
+	}, nil
+}
+
+// Preflight performs full gate + parameter + spec + quote + telemetry-safety validation without placing a trade.
+func (e *Engine) Preflight(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req SubmitOrderRequest) (PreflightResponse, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return PreflightResponse{}, err
+	}
+	if adapter == nil {
+		return PreflightResponse{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return PreflightResponse{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	gateLockErr := e.GateCheck()
+
+	spec, specErr := adapter.SymbolSpec(ctx, req.Symbol)
+	var q broker.Quote
+	hasQuote := false
+	if specErr == nil {
+		quotes, _, qErr := adapter.Quotes(ctx, []string{spec.Name})
+		if qErr == nil && len(quotes) > 0 {
+			q = quotes[0]
+			hasQuote = true
+		}
+	}
+
+	var brokerCheck validator.BrokerPreflightFunc
+	supported := false
+	if pc, ok := adapter.(PreflightChecker); ok && pc.SupportsBrokerMarginPreflight() {
+		supported = true
+		brokerCheck = pc.CheckOrderPreflight
+	}
+
+	valRes, valErr := validator.ValidateOrder(ctx, e.valCfg, validator.OrderValidationInput{
+		Request:                    req.OrderRequest,
+		SizingMode:                 req.SizingMode,
+		RiskPercent:                req.RiskPercent,
+		AutoLotSize:                req.AutoLotSize,
+		Account:                    acct,
+		Spec:                       spec,
+		Quote:                      q,
+		HasQuote:                   hasQuote,
+		BrokerMarginCheckSupported: supported,
+		BrokerPreflightFn:          brokerCheck,
+		Now:                        time.Now().UTC(),
+	})
+
+	reason := ""
+	switch {
+	case gateErr != nil:
+		reason = gateErr.Error()
+	case gateLockErr != nil:
+		reason = gateLockErr.Error()
+	case specErr != nil:
+		reason = fmt.Sprintf("%v: %v", validator.ErrMissingSymbolSpec, specErr)
+	case valErr != nil:
+		reason = valErr.Error()
+	}
+
+	resp := PreflightResponse{
+		ExecutionAllowed: gateErr == nil && gateLockErr == nil && specErr == nil && valErr == nil && valRes.Valid,
+		RejectionReason:  reason,
+		DemoGate:         gateDec,
+		Validation:       valRes,
+		CheckedAt:        time.Now().UTC(),
+	}
+
+	if gateErr != nil {
+		return resp, gateErr
+	}
+	if gateLockErr != nil {
+		return resp, gateLockErr
+	}
+	if specErr != nil {
+		return resp, fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr)
+	}
+	if valErr != nil {
+		return resp, valErr
+	}
+	return resp, nil
+}
+
+// SubmitOrder enforces every safety gate, persists durable audit states, and places a single demo market or pending order.
+func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req SubmitOrderRequest) (ExecutionOutcome, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionOutcome{}, err
+	}
+	if adapter == nil {
+		return ExecutionOutcome{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return ExecutionOutcome{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	if gateErr != nil {
+		return ExecutionOutcome{}, gateErr
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return ExecutionOutcome{}, lockErr
+	}
+
+	opType := audit.OpMarketOrder
+	normOrderType := broker.OrderType(strings.ToLower(strings.TrimSpace(string(req.Type))))
+	if normOrderType == "" {
+		normOrderType = broker.OrderTypeMarket
+	}
+	req.Type = normOrderType
+	if normOrderType != broker.OrderTypeMarket {
+		opType = audit.OpPendingOrder
+	}
+
+	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
+		Operation:  opType,
+		SessionID:  sc.SessionID,
+		AccountKey: gateDec.NormalizedKey,
+		Symbol:     strings.TrimSpace(req.Symbol),
+		Side:       broker.OrderSide(strings.ToLower(strings.TrimSpace(string(req.Side)))),
+		OrderType:  req.Type,
+		Volume:     req.Volume,
+		Price:      req.Price,
+		SL:         req.SL,
+		TP:         req.TP,
+	})
+
+	comment := strings.TrimSpace(req.Comment)
+	if comment == "" && req.IdempotencyKey != "" {
+		comment = "GA:" + shortHashPrefix(req.IdempotencyKey, 16)
+	} else if len(comment) > 31 {
+		comment = comment[:31]
+	}
+
+	maskedAcct := sc.AccountMasked
+	if maskedAcct == "" && id.AccountID != "" {
+		if parsed, pErr := strconv.ParseUint(id.AccountID, 10, 64); pErr == nil {
+			maskedAcct = security.MaskLogin(parsed)
+		}
+	}
+
+	rec := audit.ExecutionRecord{
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		RequestHash:    hash,
+		OwnerUID:       sc.CallerOwnerUID,
+		SessionID:      sc.SessionID,
+		BrokerID:       id.BrokerID,
+		Server:         id.Server,
+		AccountKey:     gateDec.NormalizedKey,
+		AccountMasked:  maskedAcct,
+		Operation:      opType,
+		State:          audit.StateValidating,
+		Symbol:         strings.TrimSpace(req.Symbol),
+		Side:           broker.OrderSide(strings.ToLower(strings.TrimSpace(string(req.Side)))),
+		OrderType:      req.Type,
+		Volume:         req.Volume,
+		RequestedPrice: req.Price,
+		SL:             req.SL,
+		TP:             req.TP,
+		Comment:        comment,
+	}
+
+	existing, resErr := e.idem.Reserve(rec)
+	if resErr != nil {
+		if existing != nil {
+			return ExecutionOutcome{Audit: *existing}, resErr
+		}
+		return ExecutionOutcome{}, resErr
+	}
+
+	rejectValidation := func(reasonErr error) (ExecutionOutcome, error) {
+		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.Error = reasonErr.Error()
+		}, "pre-submission validation rejected request")
+		return ExecutionOutcome{Audit: updated}, reasonErr
+	}
+
+	spec, specErr := adapter.SymbolSpec(ctx, req.Symbol)
+	if specErr != nil {
+		return rejectValidation(fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr))
+	}
+
+	var q broker.Quote
+	hasQuote := false
+	quotes, _, qErr := adapter.Quotes(ctx, []string{spec.Name})
+	if qErr == nil && len(quotes) > 0 {
+		q = quotes[0]
+		hasQuote = true
+	}
+
+	var brokerCheck validator.BrokerPreflightFunc
+	supported := false
+	if pc, ok := adapter.(PreflightChecker); ok && pc.SupportsBrokerMarginPreflight() {
+		supported = true
+		brokerCheck = pc.CheckOrderPreflight
+	}
+
+	valRes, valErr := validator.ValidateOrder(ctx, e.valCfg, validator.OrderValidationInput{
+		Request:                    req.OrderRequest,
+		SizingMode:                 req.SizingMode,
+		RiskPercent:                req.RiskPercent,
+		AutoLotSize:                req.AutoLotSize,
+		Account:                    acct,
+		Spec:                       spec,
+		Quote:                      q,
+		HasQuote:                   hasQuote,
+		BrokerMarginCheckSupported: supported,
+		BrokerPreflightFn:          brokerCheck,
+		Now:                        time.Now().UTC(),
+	})
+	if valErr != nil {
+		return rejectValidation(valErr)
+	}
+
+	execAdapter, execErr := adapter.ExecutionAdapter()
+	if execErr != nil {
+		return rejectValidation(execErr)
+	}
+
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StatePending
+		er.Volume = valRes.NormalizedVolume
+		er.RequestedPrice = valRes.EntryPrice
+	}, "validation passed; preparing broker submission"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	nowSub := time.Now().UTC()
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateSubmitted
+		er.SubmittedAt = &nowSub
+	}, "submitting order to broker execution adapter"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	normReq := req.OrderRequest
+	normReq.Symbol = spec.Name
+	normReq.Volume = valRes.NormalizedVolume
+	normReq.VolumeUnit = spec.VolumeUnit
+	normReq.Comment = comment
+	if normReq.Side == "" {
+		if req.Type == broker.OrderTypeBuyLimit || req.Type == broker.OrderTypeBuyStop {
+			normReq.Side = broker.OrderSideBuy
+		} else if req.Type == broker.OrderTypeSellLimit || req.Type == broker.OrderTypeSellStop {
+			normReq.Side = broker.OrderSideSell
+		}
+	}
+
+	var report broker.ExecutionReport
+	var callErr error
+	if req.Type == broker.OrderTypeMarket {
+		report, callErr = execAdapter.PlaceMarketOrder(ctx, normReq)
+	} else {
+		report, callErr = execAdapter.PlacePendingOrder(ctx, normReq)
+	}
+
+	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+// ListPositions verifies ownership and demo posture and returns open positions from the broker adapter.
+func (e *Engine) ListPositions(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter) ([]broker.Position, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return nil, err
+	}
+	if adapter == nil {
+		return nil, broker.ErrSessionNotConnected
+	}
+	return adapter.Positions(ctx)
+}
+
+// ListPendingOrders verifies ownership and returns working pending orders from the broker adapter.
+func (e *Engine) ListPendingOrders(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter) ([]broker.PendingOrder, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return nil, err
+	}
+	if adapter == nil {
+		return nil, broker.ErrSessionNotConnected
+	}
+	return adapter.PendingOrders(ctx)
+}
+
+// ModifyPosition safely updates SL/TP on an owned demo account's open position.
+func (e *Engine) ModifyPosition(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req broker.ModifyPositionRequest) (ExecutionOutcome, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionOutcome{}, err
+	}
+	if adapter == nil {
+		return ExecutionOutcome{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return ExecutionOutcome{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	if gateErr != nil {
+		return ExecutionOutcome{}, gateErr
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return ExecutionOutcome{}, lockErr
+	}
+
+	if req.Ticket <= 0 && req.PositionID != "" {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(req.PositionID), 10, 64); pErr == nil {
+			req.Ticket = parsed
+		}
+	}
+
+	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
+		Operation:    audit.OpModifyPosition,
+		SessionID:    sc.SessionID,
+		AccountKey:   gateDec.NormalizedKey,
+		Symbol:       strings.TrimSpace(req.Symbol),
+		SL:           req.SL,
+		TP:           req.TP,
+		TargetTicket: req.Ticket,
+	})
+	rec := audit.ExecutionRecord{
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		RequestHash:    hash,
+		OwnerUID:       sc.CallerOwnerUID,
+		SessionID:      sc.SessionID,
+		BrokerID:       id.BrokerID,
+		Server:         id.Server,
+		AccountKey:     gateDec.NormalizedKey,
+		AccountMasked:  sc.AccountMasked,
+		Operation:      audit.OpModifyPosition,
+		State:          audit.StateValidating,
+		Symbol:         strings.TrimSpace(req.Symbol),
+		TargetTicket:   req.Ticket,
+		PositionID:     strconv.FormatInt(req.Ticket, 10),
+		SL:             req.SL,
+		TP:             req.TP,
+	}
+	existing, resErr := e.idem.Reserve(rec)
+	if resErr != nil {
+		if existing != nil {
+			return ExecutionOutcome{Audit: *existing}, resErr
+		}
+		return ExecutionOutcome{}, resErr
+	}
+
+	reject := func(rErr error) (ExecutionOutcome, error) {
+		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.Error = rErr.Error()
+		}, "position modification validation failed")
+		return ExecutionOutcome{Audit: updated}, rErr
+	}
+
+	positions, posErr := adapter.Positions(ctx)
+	if posErr != nil {
+		return reject(posErr)
+	}
+	var target *broker.Position
+	for i := range positions {
+		if positions[i].Ticket == req.Ticket || (req.PositionID != "" && positions[i].ID == req.PositionID) {
+			target = &positions[i]
+			break
+		}
+	}
+	if target == nil {
+		return reject(fmt.Errorf("%w: position ticket %d not found", broker.ErrInvalidOrder, req.Ticket))
+	}
+
+	spec, specErr := adapter.SymbolSpec(ctx, target.Symbol)
+	if specErr != nil {
+		return reject(fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr))
+	}
+	quotes, _, _ := adapter.Quotes(ctx, []string{target.Symbol})
+	var q broker.Quote
+	hasQ := false
+	if len(quotes) > 0 {
+		q = quotes[0]
+		hasQ = true
+	}
+	if err := validator.ValidateModifyPosition(req, *target, spec, q, hasQ, e.valCfg, time.Now().UTC()); err != nil {
+		return reject(err)
+	}
+
+	execAdapter, execErr := adapter.ExecutionAdapter()
+	if execErr != nil {
+		return reject(execErr)
+	}
+
+	nowSub := time.Now().UTC()
+	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateSubmitted
+		er.Symbol = target.Symbol
+		er.Side = target.Side
+		er.Volume = target.Volume
+		er.SubmittedAt = &nowSub
+	}, "submitting position SL/TP modification")
+
+	req.Symbol = target.Symbol
+	req.Ticket = target.Ticket
+	if req.PositionID == "" {
+		req.PositionID = target.ID
+	}
+	report, callErr := execAdapter.ModifyPosition(ctx, req)
+	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+// ClosePosition closes full or partial volume of an owned demo account position.
+func (e *Engine) ClosePosition(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req broker.ClosePositionRequest) (ExecutionOutcome, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionOutcome{}, err
+	}
+	if adapter == nil {
+		return ExecutionOutcome{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return ExecutionOutcome{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	if gateErr != nil {
+		return ExecutionOutcome{}, gateErr
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return ExecutionOutcome{}, lockErr
+	}
+
+	if req.Ticket <= 0 && req.PositionID != "" {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(req.PositionID), 10, 64); pErr == nil {
+			req.Ticket = parsed
+		}
+	}
+
+	reqVol := 0.0
+	opType := audit.OpClosePosition
+	if req.Volume != nil && *req.Volume > 0 {
+		reqVol = *req.Volume
+		opType = audit.OpPartialClose
+	}
+
+	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
+		Operation:    opType,
+		SessionID:    sc.SessionID,
+		AccountKey:   gateDec.NormalizedKey,
+		Symbol:       strings.TrimSpace(req.Symbol),
+		Volume:       reqVol,
+		TargetTicket: req.Ticket,
+	})
+	rec := audit.ExecutionRecord{
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		RequestHash:    hash,
+		OwnerUID:       sc.CallerOwnerUID,
+		SessionID:      sc.SessionID,
+		BrokerID:       id.BrokerID,
+		Server:         id.Server,
+		AccountKey:     gateDec.NormalizedKey,
+		AccountMasked:  sc.AccountMasked,
+		Operation:      opType,
+		State:          audit.StateValidating,
+		Symbol:         strings.TrimSpace(req.Symbol),
+		Volume:         reqVol,
+		TargetTicket:   req.Ticket,
+		PositionID:     strconv.FormatInt(req.Ticket, 10),
+	}
+	existing, resErr := e.idem.Reserve(rec)
+	if resErr != nil {
+		if existing != nil {
+			return ExecutionOutcome{Audit: *existing}, resErr
+		}
+		return ExecutionOutcome{}, resErr
+	}
+
+	reject := func(rErr error) (ExecutionOutcome, error) {
+		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.Error = rErr.Error()
+		}, "position close validation failed")
+		return ExecutionOutcome{Audit: updated}, rErr
+	}
+
+	positions, posErr := adapter.Positions(ctx)
+	if posErr != nil {
+		return reject(posErr)
+	}
+	var target *broker.Position
+	for i := range positions {
+		if positions[i].Ticket == req.Ticket || (req.PositionID != "" && positions[i].ID == req.PositionID) {
+			target = &positions[i]
+			break
+		}
+	}
+	if target == nil {
+		return reject(fmt.Errorf("%w: position ticket %d not found", broker.ErrInvalidOrder, req.Ticket))
+	}
+
+	spec, specErr := adapter.SymbolSpec(ctx, target.Symbol)
+	if specErr != nil {
+		return reject(fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr))
+	}
+	closeVol, vErr := validator.ValidateClosePosition(req, *target, spec, e.valCfg)
+	if vErr != nil {
+		return reject(vErr)
+	}
+
+	actualOp := audit.OpClosePosition
+	if closeVol+1e-6 < target.Volume {
+		actualOp = audit.OpPartialClose
+	} else {
+		closeVol = 0 // full close
+	}
+
+	execAdapter, execErr := adapter.ExecutionAdapter()
+	if execErr != nil {
+		return reject(execErr)
+	}
+
+	nowSub := time.Now().UTC()
+	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateSubmitted
+		er.Operation = actualOp
+		er.Symbol = target.Symbol
+		er.Side = target.Side
+		er.Volume = closeVol
+		if closeVol == 0 {
+			er.Volume = target.Volume
+		}
+		er.SubmittedAt = &nowSub
+	}, "submitting position close to broker")
+
+	req.Symbol = target.Symbol
+	req.Ticket = target.Ticket
+	if req.PositionID == "" {
+		req.PositionID = target.ID
+	}
+	if closeVol > 0 {
+		v := closeVol
+		req.Volume = &v
+	} else {
+		req.Volume = nil
+	}
+	report, callErr := execAdapter.ClosePosition(ctx, req)
+	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+// ModifyPendingOrder modifies price, SL, or TP of an owned working pending order.
+func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req broker.ModifyOrderRequest) (ExecutionOutcome, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionOutcome{}, err
+	}
+	if adapter == nil {
+		return ExecutionOutcome{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return ExecutionOutcome{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	if gateErr != nil {
+		return ExecutionOutcome{}, gateErr
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return ExecutionOutcome{}, lockErr
+	}
+
+	if req.Ticket <= 0 && req.OrderID != "" {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(req.OrderID), 10, 64); pErr == nil {
+			req.Ticket = parsed
+		}
+	}
+	targetPrice := 0.0
+	if req.Price != nil {
+		targetPrice = *req.Price
+	}
+
+	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
+		Operation:    audit.OpModifyPending,
+		SessionID:    sc.SessionID,
+		AccountKey:   gateDec.NormalizedKey,
+		Symbol:       strings.TrimSpace(req.Symbol),
+		Price:        targetPrice,
+		SL:           req.SL,
+		TP:           req.TP,
+		TargetTicket: req.Ticket,
+	})
+	rec := audit.ExecutionRecord{
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		RequestHash:    hash,
+		OwnerUID:       sc.CallerOwnerUID,
+		SessionID:      sc.SessionID,
+		BrokerID:       id.BrokerID,
+		Server:         id.Server,
+		AccountKey:     gateDec.NormalizedKey,
+		AccountMasked:  sc.AccountMasked,
+		Operation:      audit.OpModifyPending,
+		State:          audit.StateValidating,
+		Symbol:         strings.TrimSpace(req.Symbol),
+		TargetTicket:   req.Ticket,
+		OrderID:        strconv.FormatInt(req.Ticket, 10),
+		RequestedPrice: targetPrice,
+		SL:             req.SL,
+		TP:             req.TP,
+	}
+	existing, resErr := e.idem.Reserve(rec)
+	if resErr != nil {
+		if existing != nil {
+			return ExecutionOutcome{Audit: *existing}, resErr
+		}
+		return ExecutionOutcome{}, resErr
+	}
+
+	reject := func(rErr error) (ExecutionOutcome, error) {
+		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.Error = rErr.Error()
+		}, "pending order modification validation failed")
+		return ExecutionOutcome{Audit: updated}, rErr
+	}
+
+	orders, ordErr := adapter.PendingOrders(ctx)
+	if ordErr != nil {
+		return reject(ordErr)
+	}
+	var target *broker.PendingOrder
+	for i := range orders {
+		if orders[i].Ticket == req.Ticket || (req.OrderID != "" && orders[i].ID == req.OrderID) {
+			target = &orders[i]
+			break
+		}
+	}
+	if target == nil {
+		return reject(fmt.Errorf("%w: pending order ticket %d not found", broker.ErrInvalidOrder, req.Ticket))
+	}
+
+	spec, specErr := adapter.SymbolSpec(ctx, target.Symbol)
+	if specErr != nil {
+		return reject(fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr))
+	}
+	quotes, _, _ := adapter.Quotes(ctx, []string{target.Symbol})
+	var q broker.Quote
+	hasQ := false
+	if len(quotes) > 0 {
+		q = quotes[0]
+		hasQ = true
+	}
+	if err := validator.ValidateModifyOrder(req, *target, spec, q, hasQ, e.valCfg, time.Now().UTC()); err != nil {
+		return reject(err)
+	}
+
+	execAdapter, execErr := adapter.ExecutionAdapter()
+	if execErr != nil {
+		return reject(execErr)
+	}
+
+	nowSub := time.Now().UTC()
+	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateSubmitted
+		er.Symbol = target.Symbol
+		er.OrderType = target.Type
+		er.Volume = target.Volume
+		if targetPrice == 0 {
+			er.RequestedPrice = target.Price
+		}
+		er.SubmittedAt = &nowSub
+	}, "submitting pending order modification to broker")
+
+	req.Symbol = target.Symbol
+	req.Ticket = target.Ticket
+	if req.OrderID == "" {
+		req.OrderID = target.ID
+	}
+	report, callErr := execAdapter.ModifyPendingOrder(ctx, req)
+	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+// CancelPendingOrder cancels an owned working pending order.
+func (e *Engine) CancelPendingOrder(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, req broker.CancelOrderRequest) (ExecutionOutcome, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return ExecutionOutcome{}, err
+	}
+	if adapter == nil {
+		return ExecutionOutcome{}, broker.ErrSessionNotConnected
+	}
+
+	acct, err := adapter.Account(ctx)
+	if err != nil {
+		return ExecutionOutcome{}, err
+	}
+	id := e.toGateIdentity(sc, acct, adapter)
+	gateDec, gateErr := e.demoGate.Authorize(id)
+	if gateErr != nil {
+		return ExecutionOutcome{}, gateErr
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return ExecutionOutcome{}, lockErr
+	}
+
+	if req.Ticket <= 0 && req.OrderID != "" {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(req.OrderID), 10, 64); pErr == nil {
+			req.Ticket = parsed
+		}
+	}
+
+	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
+		Operation:    audit.OpCancelPending,
+		SessionID:    sc.SessionID,
+		AccountKey:   gateDec.NormalizedKey,
+		Symbol:       strings.TrimSpace(req.Symbol),
+		TargetTicket: req.Ticket,
+	})
+	rec := audit.ExecutionRecord{
+		IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		RequestHash:    hash,
+		OwnerUID:       sc.CallerOwnerUID,
+		SessionID:      sc.SessionID,
+		BrokerID:       id.BrokerID,
+		Server:         id.Server,
+		AccountKey:     gateDec.NormalizedKey,
+		AccountMasked:  sc.AccountMasked,
+		Operation:      audit.OpCancelPending,
+		State:          audit.StateValidating,
+		Symbol:         strings.TrimSpace(req.Symbol),
+		TargetTicket:   req.Ticket,
+		OrderID:        strconv.FormatInt(req.Ticket, 10),
+	}
+	existing, resErr := e.idem.Reserve(rec)
+	if resErr != nil {
+		if existing != nil {
+			return ExecutionOutcome{Audit: *existing}, resErr
+		}
+		return ExecutionOutcome{}, resErr
+	}
+
+	reject := func(rErr error) (ExecutionOutcome, error) {
+		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.Error = rErr.Error()
+		}, "pending order cancellation failed")
+		return ExecutionOutcome{Audit: updated}, rErr
+	}
+
+	if req.Ticket <= 0 && strings.TrimSpace(req.OrderID) == "" {
+		return reject(fmt.Errorf("%w: order ticket is required", broker.ErrInvalidOrder))
+	}
+
+	execAdapter, execErr := adapter.ExecutionAdapter()
+	if execErr != nil {
+		return reject(execErr)
+	}
+
+	nowSub := time.Now().UTC()
+	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateSubmitted
+		er.SubmittedAt = &nowSub
+	}, "submitting pending order cancellation to broker")
+
+	report, callErr := execAdapter.CancelPendingOrder(ctx, req)
+	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+// History returns owner-isolated broker deals + execution ledger records + audit events.
+func (e *Engine) History(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, from, to time.Time) (HistoryResponse, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return HistoryResponse{}, err
+	}
+	if adapter == nil {
+		return HistoryResponse{}, broker.ErrSessionNotConnected
+	}
+	now := time.Now().UTC()
+	if to.IsZero() {
+		to = now
+	}
+	if from.IsZero() {
+		from = to.Add(-7 * 24 * time.Hour)
+	}
+
+	deals, err := adapter.Deals(ctx, from, to)
+	dealsSupported := true
+	if err != nil {
+		if errors.Is(err, broker.ErrNotSupported) {
+			dealsSupported = false
+			deals = []broker.Deal{}
+		} else {
+			return HistoryResponse{}, err
+		}
+	}
+
+	return HistoryResponse{
+		BrokerID:         adapter.BrokerID(),
+		Server:           adapter.ServerName(),
+		DealsSupported:   dealsSupported,
+		Deals:            deals,
+		ExecutionRecords: e.ledger.ListRecordsByOwner(sc.CallerOwnerUID),
+		AuditEvents:      e.ledger.ListEventsByOwner(sc.CallerOwnerUID),
+		FetchedAt:        now,
+	}, nil
+}
+
+// Reconcile queries live broker state to resolve ambiguous or post-restart in-flight records for ownerUID.
+func (e *Engine) Reconcile(ctx context.Context, sc SessionContext, adapter broker.BrokerAdapter, since time.Time) (broker.ReconciliationResult, error) {
+	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
+		return broker.ReconciliationResult{}, err
+	}
+	if adapter == nil {
+		return broker.ReconciliationResult{}, broker.ErrSessionNotConnected
+	}
+	return e.reconciler.ReconcileSession(ctx, sc.CallerOwnerUID, sc.SessionID, sc.BrokerID, sc.AccountID, adapter, since)
+}
+
+func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, report broker.ExecutionReport, callErr error) (ExecutionOutcome, error) {
+	if errors.Is(callErr, broker.ErrAmbiguousOutcome) || report.Status == broker.ExecutionStatusAmbiguous {
+		errMsg := "ambiguous broker response; manual or automatic reconciliation required before retry"
+		if callErr != nil {
+			errMsg = callErr.Error()
+		}
+		updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateAmbiguous
+			er.BrokerRetcode = report.BrokerRetcode
+			er.BrokerCodeText = report.BrokerCodeText
+			er.Error = errMsg
+		}, "execution outcome ambiguous; reconciliation required")
+		if callErr == nil {
+			callErr = broker.ErrAmbiguousOutcome
+		}
+		return ExecutionOutcome{Record: report, Audit: updated}, callErr
+	}
+
+	if callErr != nil || report.Status == broker.ExecutionStatusRejected {
+		errMsg := "broker rejected execution"
+		if callErr != nil {
+			errMsg = callErr.Error()
+		} else if report.Comment != "" {
+			errMsg = report.Comment
+		}
+		updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+			er.State = audit.StateRejected
+			er.BrokerRetcode = report.BrokerRetcode
+			er.BrokerCodeText = report.BrokerCodeText
+			er.Error = errMsg
+		}, errMsg)
+		if callErr == nil {
+			callErr = fmt.Errorf("%w: retcode=%d (%s)", broker.ErrInvalidOrder, report.BrokerRetcode, report.BrokerCodeText)
+		}
+		return ExecutionOutcome{Record: report, Audit: updated}, callErr
+	}
+
+	updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StateConfirmed
+		er.OrderID = report.OrderID
+		er.DealID = report.DealID
+		er.PositionID = report.PositionID
+		if report.Volume > 0 && !math.IsNaN(report.Volume) {
+			er.FilledVolume = report.Volume
+		}
+		if report.Price > 0 && !math.IsNaN(report.Price) {
+			er.FilledPrice = report.Price
+		}
+		er.BrokerRetcode = report.BrokerRetcode
+		er.BrokerCodeText = report.BrokerCodeText
+		er.Error = ""
+	}, fmt.Sprintf("broker confirmed execution (%s)", report.Status))
+
+	return ExecutionOutcome{Record: report, Audit: updated}, nil
+}
+
+func shortHashPrefix(s string, maxLen int) string {
+	sum := sha256.Sum256([]byte(s))
+	h := hex.EncodeToString(sum[:])
+	if maxLen > 0 && len(h) > maxLen {
+		return h[:maxLen]
+	}
+	return h
+}

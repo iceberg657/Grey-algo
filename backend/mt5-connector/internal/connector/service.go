@@ -19,6 +19,7 @@ import (
 
 	"greyalpha/backend/mt5-connector/internal/config"
 	"greyalpha/backend/mt5-connector/internal/discovery"
+	"greyalpha/backend/mt5-connector/internal/execution"
 	"greyalpha/backend/mt5-connector/internal/latency"
 	"greyalpha/backend/mt5-connector/internal/models"
 	"greyalpha/backend/mt5-connector/internal/registry"
@@ -30,12 +31,13 @@ const (
 	OwnerUIDHeader       = "X-Owner-UID"
 )
 
-// Service encapsulates discovery, latency, Stage 3 isolated demo sessions, and internal authentication handlers.
+// Service encapsulates discovery, latency, Stage 3 isolated demo sessions, demo execution safety, and internal authentication handlers.
 type Service struct {
 	cfg       *config.Config
 	discovery *discovery.Service
 	prober    *latency.Prober
 	sessions  *SessionManager
+	execution *execution.Engine
 	startTime time.Time
 }
 
@@ -57,7 +59,8 @@ func NewService(cfg *config.Config) *Service {
 		// Non-production dev fallback: ephemeral CSPRNG in-memory passphrase so local dev still encrypts at rest
 		var randBytes [24]byte
 		if _, err := rand.Read(randBytes[:]); err == nil {
-			if st, err := security.NewEncryptedSessionStore(cfg.StateFilePath, hex.EncodeToString(randBytes[:])); err == nil {
+			encKey = hex.EncodeToString(randBytes[:])
+			if st, err := security.NewEncryptedSessionStore(cfg.StateFilePath, encKey); err == nil {
 				store = st
 			}
 		}
@@ -73,11 +76,20 @@ func NewService(cfg *config.Config) *Service {
 		SessionGracePeriod: cfg.SessionGracePeriod,
 	})
 
+	execEngine, err := execution.NewEngine(cfg, encKey)
+	if err != nil {
+		log.Printf("[MT5-Connector] Warning: execution engine ledger init failed (falling back to volatile in-memory ledger): %v", err)
+		fallbackCfg := *cfg
+		fallbackCfg.ExecutionStateFilePath = ""
+		execEngine, _ = execution.NewEngine(&fallbackCfg, "")
+	}
+
 	return &Service{
 		cfg:       cfg,
 		discovery: disc,
 		prober:    prober,
 		sessions:  sm,
+		execution: execEngine,
 		startTime: time.Now(),
 	}
 }
@@ -95,10 +107,11 @@ func NewServiceWithSessionManager(cfg *config.Config, disc *discovery.Service, p
 	if prober == nil {
 		prober = latency.NewProber()
 	}
+	encKey := strings.TrimSpace(cfg.StateEncryptionKey)
 	if sm == nil {
 		var store *security.EncryptedSessionStore
-		if strings.TrimSpace(cfg.StateEncryptionKey) != "" {
-			if st, err := security.NewEncryptedSessionStore(cfg.StateFilePath, cfg.StateEncryptionKey); err == nil {
+		if encKey != "" {
+			if st, err := security.NewEncryptedSessionStore(cfg.StateFilePath, encKey); err == nil {
 				store = st
 			}
 		}
@@ -112,13 +125,28 @@ func NewServiceWithSessionManager(cfg *config.Config, disc *discovery.Service, p
 			SessionGracePeriod: cfg.SessionGracePeriod,
 		})
 	}
+	execEngine, err := execution.NewEngine(cfg, encKey)
+	if err != nil {
+		fallbackCfg := *cfg
+		fallbackCfg.ExecutionStateFilePath = ""
+		execEngine, _ = execution.NewEngine(&fallbackCfg, "")
+	}
 	return &Service{
 		cfg:       cfg,
 		discovery: disc,
 		prober:    prober,
 		sessions:  sm,
+		execution: execEngine,
 		startTime: time.Now(),
 	}
+}
+
+// ExecutionEngine exposes the configured execution safety engine for diagnostics and integration tests.
+func (s *Service) ExecutionEngine() *execution.Engine {
+	if s == nil {
+		return nil
+	}
+	return s.execution
 }
 
 // MarkRestartedSessionsDisconnected marks any pre-restart session metadata as disconnected without dialing brokers.
@@ -127,6 +155,14 @@ func (s *Service) MarkRestartedSessionsDisconnected() (int, error) {
 		return 0, nil
 	}
 	return s.sessions.MarkRestartedSessionsDisconnected()
+}
+
+// RecoverExecutionOnRestart marks any pre-restart in-flight execution records AMBIGUOUS until reconciled.
+func (s *Service) RecoverExecutionOnRestart() (int, error) {
+	if s.execution == nil {
+		return 0, nil
+	}
+	return s.execution.RecoverOnRestart()
 }
 
 // Shutdown cleanly closes active transport sessions and clears volatile session credentials.
@@ -159,8 +195,22 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("GET /api/mt5/sessions/{id}/ticks", s.handleSessionTicks)
 	mux.HandleFunc("GET /api/mt5/sessions/{id}/candles", s.handleSessionCandles)
 
-	// Phase 1 Multi-Broker Audited Profile Registry (read-only; execution strictly disabled)
+	// Multi-Broker Audited Profile Registry (read-only metadata)
 	mux.HandleFunc("GET /api/brokers/profiles", s.handleBrokerProfiles)
+
+	// Broker-Independent Demo Execution Lifecycle Routes (authenticated, owner-isolated, fail-closed)
+	mux.HandleFunc("GET /api/trading/sessions/{id}/execution/status", s.handleTradingExecutionStatus)
+	mux.HandleFunc("POST /api/trading/sessions/{id}/preflight", s.handleTradingPreflight)
+	mux.HandleFunc("POST /api/trading/sessions/{id}/orders", s.handleTradingSubmitOrder)
+	mux.HandleFunc("GET /api/trading/sessions/{id}/orders", s.handleTradingListPendingOrders)
+	mux.HandleFunc("PATCH /api/trading/sessions/{id}/orders/{ticket}", s.handleTradingModifyPendingOrder)
+	mux.HandleFunc("POST /api/trading/sessions/{id}/orders/{ticket}/cancel", s.handleTradingCancelPendingOrder)
+	mux.HandleFunc("DELETE /api/trading/sessions/{id}/orders/{ticket}", s.handleTradingCancelPendingOrder)
+	mux.HandleFunc("GET /api/trading/sessions/{id}/positions", s.handleTradingListPositions)
+	mux.HandleFunc("PATCH /api/trading/sessions/{id}/positions/{ticket}", s.handleTradingModifyPosition)
+	mux.HandleFunc("POST /api/trading/sessions/{id}/positions/{ticket}/close", s.handleTradingClosePosition)
+	mux.HandleFunc("GET /api/trading/sessions/{id}/history", s.handleTradingHistory)
+	mux.HandleFunc("POST /api/trading/sessions/{id}/reconcile", s.handleTradingReconcile)
 
 	return s.requireInternalSecret(mux)
 }
@@ -192,12 +242,16 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.sessions != nil {
 		active = s.sessions.ActiveCount()
 	}
+	tradingEffective := false
+	if s.execution != nil && s.execution.GateCheck() == nil {
+		tradingEffective = true
+	}
 	health := models.ConnectorHealth{
 		Service:         "greyalpha-mt5-connector",
-		Version:         "1.4.0-broker-interfaces",
+		Version:         "1.5.0-demo-execution",
 		Status:          "operational",
 		UptimeSec:       int64(time.Since(s.startTime).Seconds()),
-		TradingEnabled:  s.cfg.TradingEnabled,
+		TradingEnabled:  tradingEffective,
 		ActiveSessions:  active,
 		DiscoveryCached: s.discovery.CachedCount(),
 		StartedAt:       s.startTime,
@@ -207,11 +261,15 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Service) handleBrokerProfiles(w http.ResponseWriter, _ *http.Request) {
 	profiles := registry.ListAuditedProfiles()
+	ksEngaged := s.cfg.TradingKillSwitch
+	if s.execution != nil && s.execution.KillSwitch() != nil {
+		ksEngaged = s.execution.KillSwitch().Status().Engaged
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"count":                len(profiles),
-		"tradingEnabled":       false,
-		"demoExecutionEnabled": false,
-		"tradingKillSwitch":    true,
+		"tradingEnabled":       s.cfg.TradingEnabled,
+		"demoExecutionEnabled": s.cfg.DemoExecutionEnabled,
+		"tradingKillSwitch":    ksEngaged,
 		"profiles":             profiles,
 	})
 }

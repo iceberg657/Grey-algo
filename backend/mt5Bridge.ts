@@ -124,11 +124,11 @@ function resolveConnectorBaseUrl(): { url: string | null; isExternal: boolean; n
   });
 }
 
-function getEffectiveTradingEnabled(): false {
-  if ((process.env.MT5_TRADING_ENABLED || '').trim().toLowerCase() === 'true') {
-    console.warn('[MT5 Bridge] MT5_TRADING_ENABLED=true is ignored: order execution is strictly locked off in this stage.');
-  }
-  return false;
+function getEffectiveTradingEnabled(): boolean {
+  const tradingOn = (process.env.MT5_TRADING_ENABLED || '').trim().toLowerCase() === 'true';
+  const demoOn = (process.env.DEMO_EXECUTION_ENABLED || '').trim().toLowerCase() === 'true';
+  const killOff = (process.env.TRADING_KILL_SWITCH || '').trim().toLowerCase() === 'false';
+  return tradingOn && demoOn && killOff;
 }
 
 /**
@@ -215,6 +215,7 @@ export function createMT5RateLimiter(maxRequests: number, windowMs: number) {
 
 export const mt5DiscoveryRateLimit = createMT5RateLimiter(30, 60_000);
 export const mt5LatencyRateLimit = createMT5RateLimiter(10, 60_000);
+export const mt5TradingRateLimit = createMT5RateLimiter(20, 60_000);
 
 /**
  * Checks if the Go MT5 connector service is reachable and authenticated.
@@ -955,5 +956,264 @@ export async function mt5SessionCandlesHandler(req: AuthenticatedRequest, res: R
     path: `/api/mt5/sessions/${encodeURIComponent(sessionId)}/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(tfRaw)}&count=${count}`,
   }));
 }
+
+const TICKET_RE = /^\d{1,20}$/;
+
+function parseTicketParam(req: AuthenticatedRequest): string | null {
+  const raw = typeof req.params?.ticket === 'string' ? req.params.ticket.trim() : '';
+  if (!raw || !TICKET_RE.test(raw)) {
+    return null;
+  }
+  return raw;
+}
+
+function extractIdempotencyKey(req: AuthenticatedRequest): string {
+  const fromBody = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+  if (fromBody) return fromBody;
+  const fromHeader = req.headers?.['idempotency-key'];
+  if (typeof fromHeader === 'string' && fromHeader.trim()) {
+    return fromHeader.trim();
+  }
+  return '';
+}
+
+async function proxyTradingRequest(
+  req: AuthenticatedRequest,
+  res: Response,
+  opts: {
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    buildPath: (sessionId: string) => { path: string; error?: string };
+    requireIdempotencyKey?: boolean;
+    timeoutMs?: number;
+    forwardBody?: boolean;
+  }
+) {
+  const ownerUid = getAuthenticatedUid(req);
+  if (!ownerUid) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const sessionId = parseSessionIdParam(req);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'Invalid sessionId format' });
+  }
+  const built = opts.buildPath(sessionId);
+  if (built.error) {
+    return res.status(400).json({ error: built.error });
+  }
+
+  let idempotencyKey = '';
+  if (opts.requireIdempotencyKey) {
+    idempotencyKey = extractIdempotencyKey(req);
+    if (!idempotencyKey || idempotencyKey.length > 128) {
+      return res.status(400).json({
+        error: 'Valid idempotencyKey (1-128 characters) is required for every trade execution or modification request.',
+        code: 'INVALID_IDEMPOTENCY_KEY',
+      });
+    }
+  }
+
+  const ready = await ensureMT5ConnectorRunning();
+  if (!ready.ok || !ready.baseUrl || !ready.secret) {
+    return res.status(503).json({ error: ready.error || 'MT5 connector unavailable' });
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      [INTERNAL_SECRET_HEADER]: ready.secret,
+      [OWNER_UID_HEADER]: ownerUid,
+    };
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+
+    let bodyStr: string | undefined;
+    if (opts.forwardBody && opts.method !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+      const payload = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+      if (idempotencyKey && !payload.idempotencyKey) {
+        payload.idempotencyKey = idempotencyKey;
+      }
+      bodyStr = JSON.stringify(payload);
+    }
+
+    const upstream = await fetch(`${ready.baseUrl}${built.path}`, {
+      method: opts.method,
+      headers,
+      ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? (opts.method === 'GET' ? 15000 : 25000)),
+    });
+
+    const contentType = upstream.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return res.status(upstream.status === 404 ? 404 : 502).json({
+        error:
+          upstream.status === 404
+            ? 'Connected connector does not expose this /api/trading endpoint yet.'
+            : 'Trading connector returned a non-JSON response.',
+      });
+    }
+
+    const body = await upstream.json();
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(upstream.status).json(body);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(opts.method === 'GET' ? 502 : 504).json({
+      error:
+        opts.method === 'GET'
+          ? 'Trading connector service unreachable.'
+          : 'Trading connector timed out or disconnected mid-request; reconcile order state before retrying.',
+      code: opts.method === 'GET' ? 'CONNECTOR_UNREACHABLE' : 'AMBIGUOUS_OUTCOME_RECONCILE',
+    });
+  }
+}
+
+export async function tradingExecutionStatusHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'GET',
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/execution/status`,
+    }),
+  });
+}
+
+export async function tradingPreflightHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'POST',
+    forwardBody: true,
+    timeoutMs: 15000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/preflight`,
+    }),
+  });
+}
+
+export async function tradingSubmitOrderHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'POST',
+    forwardBody: true,
+    requireIdempotencyKey: true,
+    timeoutMs: 25000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders`,
+    }),
+  });
+}
+
+export async function tradingListPositionsHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'GET',
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/positions`,
+    }),
+  });
+}
+
+export async function tradingModifyPositionHandler(req: AuthenticatedRequest, res: Response) {
+  const ticket = parseTicketParam(req);
+  if (!ticket) {
+    return res.status(400).json({ error: 'Invalid numeric position ticket' });
+  }
+  return proxyTradingRequest(req, res, {
+    method: 'PATCH',
+    forwardBody: true,
+    requireIdempotencyKey: true,
+    timeoutMs: 25000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/positions/${encodeURIComponent(ticket)}`,
+    }),
+  });
+}
+
+export async function tradingClosePositionHandler(req: AuthenticatedRequest, res: Response) {
+  const ticket = parseTicketParam(req);
+  if (!ticket) {
+    return res.status(400).json({ error: 'Invalid numeric position ticket' });
+  }
+  return proxyTradingRequest(req, res, {
+    method: 'POST',
+    forwardBody: true,
+    requireIdempotencyKey: true,
+    timeoutMs: 25000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/positions/${encodeURIComponent(ticket)}/close`,
+    }),
+  });
+}
+
+export async function tradingListPendingOrdersHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'GET',
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders`,
+    }),
+  });
+}
+
+export async function tradingModifyPendingOrderHandler(req: AuthenticatedRequest, res: Response) {
+  const ticket = parseTicketParam(req);
+  if (!ticket) {
+    return res.status(400).json({ error: 'Invalid numeric order ticket' });
+  }
+  return proxyTradingRequest(req, res, {
+    method: 'PATCH',
+    forwardBody: true,
+    requireIdempotencyKey: true,
+    timeoutMs: 25000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/${encodeURIComponent(ticket)}`,
+    }),
+  });
+}
+
+export async function tradingCancelPendingOrderHandler(req: AuthenticatedRequest, res: Response) {
+  const ticket = parseTicketParam(req);
+  if (!ticket) {
+    return res.status(400).json({ error: 'Invalid numeric order ticket' });
+  }
+  return proxyTradingRequest(req, res, {
+    method: req.method === 'DELETE' ? 'DELETE' : 'POST',
+    forwardBody: req.method !== 'DELETE',
+    requireIdempotencyKey: true,
+    timeoutMs: 25000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/${encodeURIComponent(ticket)}/cancel`,
+    }),
+  });
+}
+
+export async function tradingHistoryHandler(req: AuthenticatedRequest, res: Response) {
+  const from = typeof req.query?.from === 'string' ? req.query.from.trim() : '';
+  const to = typeof req.query?.to === 'string' ? req.query.to.trim() : '';
+  return proxyTradingRequest(req, res, {
+    method: 'GET',
+    buildPath: (sessionId) => {
+      const qs = new URLSearchParams();
+      if (from) qs.set('from', from);
+      if (to) qs.set('to', to);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return {
+        path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/history${suffix}`,
+      };
+    },
+  });
+}
+
+export async function tradingReconcileHandler(req: AuthenticatedRequest, res: Response) {
+  const since = typeof req.query?.since === 'string' ? req.query.since.trim() : '';
+  return proxyTradingRequest(req, res, {
+    method: 'POST',
+    forwardBody: false,
+    timeoutMs: 20000,
+    buildPath: (sessionId) => {
+      const suffix = since ? `?since=${encodeURIComponent(since)}` : '';
+      return {
+        path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/reconcile${suffix}`,
+      };
+    },
+  });
+}
+
 
 
