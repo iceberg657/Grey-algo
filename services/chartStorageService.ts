@@ -170,7 +170,7 @@ let firestoreChatDebounce: number | null = null;
 
 export function getDefaultChartPreferences(): ChartWorkspacePreferences {
   return {
-    provider: 'ctrader',
+    provider: 'oanda',
     symbol: 'XAUUSD',
     timeframe: '15m',
     appearance: { ...DEFAULT_CHART_APPEARANCE },
@@ -192,7 +192,8 @@ export function loadLocalChartPreferences(): ChartWorkspacePreferences {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw);
-    const normalizedProvider = parsed.provider === 'biquote' ? 'biquote' : 'ctrader';
+    const normalizedProvider: ChartMarketProvider =
+      parsed.provider === 'biquote' ? 'biquote' : 'oanda';
     return {
       ...defaults,
       ...parsed,
@@ -251,7 +252,7 @@ export async function hydrateChartPreferencesFromCloud(): Promise<ChartWorkspace
       const merged: ChartWorkspacePreferences = {
         ...defaults,
         ...cloud,
-        provider: cloud.provider === 'biquote' ? 'biquote' : 'ctrader',
+        provider: cloud.provider === 'biquote' ? 'biquote' : 'oanda',
         symbol: normalizeChartSymbolInput(cloud.symbol || defaults.symbol),
         appearance: { ...DEFAULT_CHART_APPEARANCE, ...(cloud.appearance || {}) },
         customIndicators: { ...DEFAULT_CUSTOM_INDICATOR_FLAGS, ...(cloud.customIndicators || {}) },

@@ -32,6 +32,10 @@ var (
 
 	// ErrBrokerMarginRejected indicates the broker-side order/margin preflight rejected the trade.
 	ErrBrokerMarginRejected = fmt.Errorf("%w: broker preflight margin/order check rejected request", broker.ErrInvalidOrder)
+
+	// ErrPendingSLTPUnverified indicates pending order SL/TP cannot be preserved because the broker
+	// does not report existing pending order stops, so omitted values would risk clearing them.
+	ErrPendingSLTPUnverified = fmt.Errorf("%w: pending order SL/TP cannot be verified from broker; specify both sl and tp explicitly (use 0 to clear)", broker.ErrInvalidOrder)
 )
 
 const (
@@ -182,6 +186,10 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		res.RejectionReason = specErr.Error()
 		return res, specErr
 	}
+	if volMetaErr := requireVolumeLimits(in.Spec); volMetaErr != nil {
+		res.RejectionReason = volMetaErr.Error()
+		return res, volMetaErr
+	}
 
 	// 3. Require fresh live quote (fail closed on missing, stale, zero, or inverted bid/ask).
 	ageMs, quoteErr := validateFreshQuote(in.Quote, in.HasQuote, now, c.MaxQuoteAge)
@@ -213,8 +221,8 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		return res, err
 	}
 
-	// 7. Validate filling mode if symbol declares explicit constraints.
-	if err := validateFillingMode(in.Request.FillingMode, in.Spec.SupportedFillingModes); err != nil {
+	// 7. Validate filling mode against declared broker metadata (fail closed if explicit mode cannot be verified).
+	if err := validateFillingMode(in.Request.FillingMode, in.Spec.SupportedFillingModes, in.Spec.FillingModesAvailable); err != nil {
 		res.RejectionReason = err.Error()
 		return res, err
 	}
@@ -241,8 +249,21 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		res.Warnings = append(res.Warnings, "Broker-side non-mutating margin/order preflight is unavailable on this protocol; execution safety relies on local validation, fixed demo cap, and broker execution response.")
 	}
 
-	if in.Spec.MinVolume <= 0 || in.Spec.VolumeStep <= 0 || in.Spec.MaxVolume <= 0 {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("Symbol spec omits broker lot limits (min/max/step); capped strictly at %.2f lots and 2 decimal places.", c.MaxFixedVolume))
+	var missingMeta []string
+	if !in.Spec.StopsLevelAvailable {
+		missingMeta = append(missingMeta, "stopsLevel")
+	}
+	if !in.Spec.FreezeLevelAvailable {
+		missingMeta = append(missingMeta, "freezeLevel")
+	}
+	if !in.Spec.ExecutionModeAvailable {
+		missingMeta = append(missingMeta, "executionMode")
+	}
+	if !in.Spec.FillingModesAvailable {
+		missingMeta = append(missingMeta, "supportedFillingModes")
+	}
+	if len(missingMeta) > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Symbol spec omits verified broker metadata (%s); broker-side enforcement remains authoritative.", strings.Join(missingMeta, ", ")))
 	}
 
 	res.Valid = true
@@ -260,6 +281,9 @@ func ValidateClosePosition(req broker.ClosePositionRequest, pos broker.Position,
 	}
 	if req.Volume == nil || *req.Volume == 0 {
 		return pos.Volume, nil
+	}
+	if err := requireVolumeLimits(spec); err != nil {
+		return 0, err
 	}
 	vol, err := validateVolume(*req.Volume, spec, c.MaxFixedVolume)
 	if err != nil {
@@ -385,7 +409,13 @@ func ValidateModifyOrder(req broker.ModifyOrderRequest, ord broker.PendingOrder,
 		return dirErr
 	}
 
+	// Safety rule: never allow omitted SL/TP to silently wipe unknown broker-side stops.
+	if !ord.SLTPKnown && (req.SL == nil || req.TP == nil) {
+		return ErrPendingSLTPUnverified
+	}
+
 	// Allow *SL == 0 or *TP == 0 to clear SL/TP explicitly; non-zero must obey stops rules relative to targetPrice.
+	// When ord.SLTPKnown is true and a stop is omitted, validate the preserved broker-side value against targetPrice.
 	var slPtr, tpPtr *float64
 	if req.SL != nil {
 		if math.IsNaN(*req.SL) || math.IsInf(*req.SL, 0) || *req.SL < 0 {
@@ -394,6 +424,9 @@ func ValidateModifyOrder(req broker.ModifyOrderRequest, ord broker.PendingOrder,
 		if *req.SL > 0 {
 			slPtr = req.SL
 		}
+	} else if ord.SLTPKnown && ord.SL > 0 {
+		preserved := ord.SL
+		slPtr = &preserved
 	}
 	if req.TP != nil {
 		if math.IsNaN(*req.TP) || math.IsInf(*req.TP, 0) || *req.TP < 0 {
@@ -402,6 +435,9 @@ func ValidateModifyOrder(req broker.ModifyOrderRequest, ord broker.PendingOrder,
 		if *req.TP > 0 {
 			tpPtr = req.TP
 		}
+	} else if ord.SLTPKnown && ord.TP > 0 {
+		preserved := ord.TP
+		tpPtr = &preserved
 	}
 
 	return validatePendingSLTP(side, targetPrice, slPtr, tpPtr, spec, point)
@@ -414,6 +450,12 @@ func requireLoadedSpec(spec broker.SymbolSpec) (float64, error) {
 	if spec.Digits < 0 || spec.Digits > 10 {
 		return 0, fmt.Errorf("%w: invalid symbol digits %d", ErrMissingSymbolSpec, spec.Digits)
 	}
+	if spec.StopsLevel < 0 {
+		return 0, fmt.Errorf("%w: invalid negative stopsLevel %d", ErrMissingSymbolSpec, spec.StopsLevel)
+	}
+	if spec.FreezeLevel < 0 {
+		return 0, fmt.Errorf("%w: invalid negative freezeLevel %d", ErrMissingSymbolSpec, spec.FreezeLevel)
+	}
 	point := spec.Point
 	if point <= 0 {
 		point = math.Pow10(-spec.Digits)
@@ -422,6 +464,19 @@ func requireLoadedSpec(spec broker.SymbolSpec) (float64, error) {
 		return 0, fmt.Errorf("%w: invalid symbol point size", ErrMissingSymbolSpec)
 	}
 	return point, nil
+}
+
+func requireVolumeLimits(spec broker.SymbolSpec) error {
+	if !spec.VolumeLimitsAvailable {
+		return fmt.Errorf("%w: broker volume limits (minVolume/maxVolume/volumeStep) are unavailable", ErrMissingSymbolSpec)
+	}
+	if math.IsNaN(spec.MinVolume) || math.IsInf(spec.MinVolume, 0) || spec.MinVolume <= 0 ||
+		math.IsNaN(spec.MaxVolume) || math.IsInf(spec.MaxVolume, 0) || spec.MaxVolume <= 0 ||
+		math.IsNaN(spec.VolumeStep) || math.IsInf(spec.VolumeStep, 0) || spec.VolumeStep <= 0 ||
+		spec.MaxVolume < spec.MinVolume {
+		return fmt.Errorf("%w: invalid broker volume limits (min=%.5f max=%.5f step=%.5f)", ErrMissingSymbolSpec, spec.MinVolume, spec.MaxVolume, spec.VolumeStep)
+	}
+	return nil
 }
 
 func validateFreshQuote(q broker.Quote, hasQuote bool, now time.Time, maxAge time.Duration) (int64, error) {
@@ -671,9 +726,12 @@ func validatePendingSLTP(side broker.OrderSide, targetPrice float64, sl, tp *flo
 	return nil
 }
 
-func validateFillingMode(mode broker.FillingMode, supported []broker.FillingMode) error {
-	if mode == "" || mode == broker.FillingModeUnknown || len(supported) == 0 {
+func validateFillingMode(mode broker.FillingMode, supported []broker.FillingMode, available bool) error {
+	if mode == "" || mode == broker.FillingModeUnknown {
 		return nil
+	}
+	if !available || len(supported) == 0 {
+		return fmt.Errorf("%w: cannot verify fillingMode %q because broker filling mode metadata is unavailable", ErrMissingSymbolSpec, mode)
 	}
 	for _, s := range supported {
 		if s == mode {

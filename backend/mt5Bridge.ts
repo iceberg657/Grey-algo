@@ -545,9 +545,11 @@ export async function mt5HealthHandler(_req: AuthenticatedRequest, res: Response
   });
 }
 
-function getAuthenticatedUid(req: AuthenticatedRequest): string | null {
+function getAuthenticatedUid(req: AuthenticatedRequest, res?: Response): string | null {
   const uid = typeof req.authUser?.uid === 'string' ? req.authUser.uid.trim() : '';
-  return uid || null;
+  if (uid) return uid;
+  const resUid = typeof (res as any)?.locals?.user?.uid === 'string' ? (res as any).locals.user.uid.trim() : '';
+  return resUid || null;
 }
 
 function parseSessionIdParam(req: AuthenticatedRequest): string | null {
@@ -684,6 +686,43 @@ export async function mt5SessionStatusHandler(req: AuthenticatedRequest, res: Re
     return res.status(upstream.status).json(body);
   } catch {
     return res.status(502).json({ error: 'MT5 connector session service unreachable.' });
+  }
+}
+
+/**
+ * GET /api/mt5/sessions/:sessionId/intelligence
+ * Normalized, provenance-tracked Account Intelligence model with multi-source reconciliation.
+ */
+export async function mt5SessionIntelligenceHandler(req: AuthenticatedRequest, res: Response) {
+  const ownerUid = getAuthenticatedUid(req, res);
+  if (!ownerUid) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const sessionId = parseSessionIdParam(req);
+  if (!sessionId) {
+    return res.status(400).json({ error: 'Invalid sessionId format' });
+  }
+
+  const ready = await ensureMT5ConnectorRunning();
+  if (!ready.ok || !ready.baseUrl || !ready.secret) {
+    return res.status(503).json({ error: ready.error || 'MT5 connector unavailable' });
+  }
+
+  try {
+    const upstream = await fetch(`${ready.baseUrl}/api/mt5/sessions/${encodeURIComponent(sessionId)}/intelligence`, {
+      headers: {
+        Accept: 'application/json',
+        [INTERNAL_SECRET_HEADER]: ready.secret,
+        [OWNER_UID_HEADER]: ownerUid,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const body = await upstream.json();
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(upstream.status).json(body);
+  } catch {
+    return res.status(502).json({ error: 'MT5 connector intelligence service unreachable.' });
   }
 }
 

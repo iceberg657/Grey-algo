@@ -274,34 +274,51 @@ func (c *Client) handleQuote(body []byte) {
 	}
 }
 
-// handleSpec processes a command-17 push: the 1696-byte full symbol
-// specification. Decoded fields are merged into the cached symbol.
-func (c *Client) handleSpec(body []byte) {
+// ParseSymbolSpec decodes the verified fields of a command-17 full symbol
+// specification record (minimum 1696 bytes).
+//
+// Only the fields listed below have offsets verified in this package.
+// MinVolume, MaxVolume, VolumeStep, StopsLevel, FreezeLevel, ExecutionMode,
+// and SupportedFillingModes are deliberately NOT decoded from cmd-17 because
+// the reference layout did not match the live wire (see DESIGN.md §3.6).
+func ParseSymbolSpec(body []byte) (SymbolSpec, bool) {
 	if len(body) < 1696 {
-		return
+		return SymbolSpec{}, false
 	}
-	spec := SymbolSpec{
+	return SymbolSpec{
 		Name:         wire.DecodeUTF16LE(body[0:64]),
-		TickValue:    f64At(body, 1376),
-		TickSize:     f64At(body, 1384),
-		ContractSize: f64At(body, 1392),
 		Digits:       int(i32At(body, 1168)),
 		Point:        f64At(body, 1172),
 		Spread:       int(i32At(body, 1368)),
+		TickValue:    f64At(body, 1376),
+		TickSize:     f64At(body, 1384),
+		ContractSize: f64At(body, 1392),
 		CalcMode:     int(i32At(body, 1404)),
 		Raw:          append([]byte(nil), body...),
+	}, true
+}
+
+// handleSpec processes a command-17 push: the 1696-byte full symbol
+// specification. Decoded fields are merged into the cached symbol.
+func (c *Client) handleSpec(body []byte) {
+	spec, ok := ParseSymbolSpec(body)
+	if !ok {
+		return
 	}
 
 	c.stateMu.Lock()
-	if sym, ok := c.symbols[spec.Name]; ok {
+	var symID int64
+	if sym, exists := c.symbols[spec.Name]; exists {
 		sym.TickValue = spec.TickValue
 		sym.TickSize = spec.TickSize
 		sym.ContractSize = spec.ContractSize
 		sym.Point = spec.Point
 		sym.Spread = spec.Spread
+		symID = sym.ID
 	}
-	symID := int64(binary.LittleEndian.Uint32(body[0:4]))
-	c.specData[symID] = spec.Raw
+	if symID > 0 {
+		c.specData[symID] = spec.Raw
+	}
 	cb := c.onSpec
 	c.stateMu.Unlock()
 

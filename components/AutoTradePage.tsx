@@ -20,7 +20,9 @@ import { ThemeToggleButton } from './ThemeToggleButton';
 import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { UserMetadata } from '../types';
 import {
+  AccountMetric,
   calculateTradePreview,
+  MetricStatus,
   Mt5ConnectionPhase,
   Mt5SessionInfo,
   sanitizeMt5Message,
@@ -67,6 +69,129 @@ function formatSignedMoney(value: number | null | undefined, currency?: string):
   if (typeof value !== 'number' || !Number.isFinite(value)) return 'Unavailable';
   const prefix = value > 0 ? '+' : '';
   return `${prefix}${formatMoney(value, currency)}`;
+}
+
+function MetricBadge({ status }: { status?: MetricStatus | string }) {
+  if (!status) return null;
+  const s = status.toUpperCase();
+  if (s === 'VERIFIED') {
+    return (
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+        Verified
+      </span>
+    );
+  }
+  if (s === 'UNVERIFIED') {
+    return (
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+        Unverified
+      </span>
+    );
+  }
+  if (s === 'STALE') {
+    return (
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20">
+        Stale
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-slate-500/10 text-slate-500 dark:text-slate-400 border border-slate-500/20">
+      Unavailable
+    </span>
+  );
+}
+
+function IntelligenceMetricCard({
+  label,
+  metric,
+  fallbackCurrency,
+  kind = 'money',
+}: {
+  label: string;
+  metric?: AccountMetric | null;
+  fallbackCurrency?: string;
+  kind?: 'money' | 'signedMoney' | 'percent';
+}) {
+  const status: MetricStatus = metric?.status ?? 'UNAVAILABLE';
+  const hasUsableValue =
+    Boolean(metric?.availability) &&
+    typeof metric?.value === 'number' &&
+    Number.isFinite(metric.value) &&
+    (status === 'VERIFIED' || status === 'STALE');
+  const currency = metric?.currency || fallbackCurrency;
+
+  let formattedValue = 'Unavailable';
+  if (hasUsableValue && metric && metric.value !== null) {
+    if (kind === 'percent') {
+      formattedValue = `${metric.value.toFixed(2)}%`;
+    } else if (kind === 'signedMoney') {
+      formattedValue = formatSignedMoney(metric.value, currency);
+    } else {
+      formattedValue = formatMoney(metric.value, currency);
+    }
+  } else if (status === 'UNVERIFIED') {
+    formattedValue = 'Unverified';
+  }
+
+  let valueToneClass = 'text-slate-900 dark:text-white';
+  if (!hasUsableValue) {
+    valueToneClass =
+      status === 'UNVERIFIED'
+        ? 'text-xs font-semibold text-amber-600 dark:text-amber-400'
+        : 'text-xs font-semibold text-slate-500 dark:text-slate-400';
+  } else if (status === 'STALE') {
+    valueToneClass = 'text-sm sm:text-base font-mono font-bold tabular-nums text-purple-700 dark:text-purple-300';
+  } else if (kind === 'signedMoney' && metric && metric.value !== null) {
+    valueToneClass = `text-sm sm:text-base font-mono font-bold tabular-nums ${
+      metric.value > 0
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : metric.value < 0
+          ? 'text-rose-600 dark:text-rose-400'
+          : 'text-slate-900 dark:text-white'
+    }`;
+  } else {
+    valueToneClass = 'text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white';
+  }
+
+  const defaultNote =
+    !metric
+      ? 'Account intelligence snapshot unavailable'
+      : status === 'UNVERIFIED'
+        ? 'Unverified wire field — withheld'
+        : status === 'UNAVAILABLE'
+          ? 'Not provided by broker protocol'
+          : metric.isZero
+            ? 'Verified zero value'
+            : 'Verified telemetry';
+
+  return (
+    <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3 flex flex-col justify-between">
+      <div className="flex items-center justify-between gap-1">
+        <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">{label}</span>
+        <MetricBadge status={status} />
+      </div>
+      <div className="mt-2">
+        <div className={valueToneClass}>{formattedValue}</div>
+        {hasUsableValue && metric?.isZero && (
+          <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5">
+            Verified zero
+          </div>
+        )}
+        {status === 'STALE' && (
+          <div className="text-[10px] font-semibold text-purple-600 dark:text-purple-400 mt-0.5">
+            Stale snapshot (&gt;60s)
+          </div>
+        )}
+        <div
+          className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5 line-clamp-2"
+          title={metric?.note || defaultNote}
+        >
+          {metric?.note || defaultNote}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function formatOrderTypeLabel(orderType: string): string {
@@ -193,6 +318,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
     connectorHealth,
     sessions,
     activeSession,
+    accountIntelligence,
     selectedSessionId,
     setSelectedSessionId,
     connectionPhase,
@@ -305,6 +431,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
 
   const statusMeta = deriveStatusMeta(activeSession, connectionPhase, isTelemetryStale);
   const acct = activeSession?.account || null;
+  const intel = accountIntelligence ?? null;
   const isSessionActive = Boolean(activeSession && isActiveMt5Status(activeSession.status));
 
   const effectiveLatencyMs =
@@ -335,6 +462,25 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
     return 'Active lease (on-demand)';
   }, [activeSession]);
 
+  const previewBasisAmount = useMemo(() => {
+    if (!intel) return null;
+    if (
+      intel.equity.availability &&
+      (intel.equity.status === 'VERIFIED' || intel.equity.status === 'STALE') &&
+      typeof intel.equity.value === 'number'
+    ) {
+      return intel.equity.value;
+    }
+    if (
+      intel.balance.availability &&
+      (intel.balance.status === 'VERIFIED' || intel.balance.status === 'STALE') &&
+      typeof intel.balance.value === 'number'
+    ) {
+      return intel.balance.value;
+    }
+    return null;
+  }, [intel]);
+
   const tradePreview = useMemo(
     () =>
       calculateTradePreview(
@@ -346,9 +492,9 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
           stopLoss: ticketSL,
           takeProfit: ticketTP,
         },
-        (acct?.equityAvailable === false ? acct?.balance : (acct?.equity ?? acct?.balance)) ?? null
+        previewBasisAmount
       ),
-    [acct?.balance, acct?.equity, acct?.equityAvailable, ticketEntry, ticketSL, ticketSide, ticketSymbol, ticketTP, ticketVolume]
+    [previewBasisAmount, ticketEntry, ticketSL, ticketSide, ticketSymbol, ticketTP, ticketVolume]
   );
 
   return (
@@ -1061,7 +1207,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                         </dt>
                         <dd className="text-sm font-mono font-bold tabular-nums text-rose-600 dark:text-rose-400 mt-0.5">
                           {tradePreview.estimatedRisk !== null
-                            ? formatMoney(tradePreview.estimatedRisk, acct?.currency || undefined)
+                            ? formatMoney(tradePreview.estimatedRisk, intel?.currency || undefined)
                             : 'Unavailable'}
                         </dd>
                         {tradePreview.riskPercentOfEquity !== null && (
@@ -1076,7 +1222,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                         </dt>
                         <dd className="text-sm font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
                           {tradePreview.estimatedReward !== null
-                            ? formatMoney(tradePreview.estimatedReward, acct?.currency || undefined)
+                            ? formatMoney(tradePreview.estimatedReward, intel?.currency || undefined)
                             : 'Unavailable'}
                         </dd>
                       </div>
@@ -1117,7 +1263,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                           </span>
                           <span>Risk / R:R:</span>
                           <span className="text-right">
-                            {formatMoney(tradePreview.estimatedRisk, acct?.currency || undefined)} (1 :{' '}
+                            {formatMoney(tradePreview.estimatedRisk, intel?.currency || undefined)} (1 :{' '}
                             {tradePreview.riskRewardRatio?.toFixed(2) ?? '—'})
                           </span>
                         </div>
@@ -1149,9 +1295,9 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                         Live session telemetry reported directly by your authenticated MT5 demo session.
                       </p>
                     </div>
-                    {acct && (
+                    {(intel || acct) && (
                       <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {acct.currency || 'Unavailable'} · {acct.leverage ? `1:${acct.leverage}` : 'Unavailable'}
+                        {intel ? `${intel.currency || 'Unavailable'} · ${intel.leverage ? `1:${intel.leverage}` : 'Unavailable'}` : 'Intelligence Unavailable'}
                       </div>
                     )}
                   </div>
@@ -1160,7 +1306,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                     <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
                       Checking connector for existing sessions...
                     </div>
-                  ) : !activeSession || !acct ? (
+                  ) : !activeSession || (!intel && !acct) ? (
                     <div className="py-12 text-center space-y-2">
                       <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
                         {activeSession?.disconnectReason === 'lease_expired'
@@ -1175,169 +1321,217 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                     </div>
                   ) : (
                     <div className="mt-4 space-y-5">
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Balance
+                      {/* Missing Intelligence Snapshot Warning (no silent legacy fallback) */}
+                      {!intel && (
+                        <div
+                          role="alert"
+                          className="rounded-xl border border-amber-500/30 bg-amber-500/10 dark:bg-amber-500/5 p-3 sm:p-4 text-xs text-amber-900 dark:text-amber-200"
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <div className="font-semibold text-amber-800 dark:text-amber-300">
+                                Account Intelligence Unavailable
+                              </div>
+                              <p className="text-[11px] text-amber-700/90 dark:text-amber-300/80 leading-relaxed">
+                                Verified intelligence telemetry has not been loaded for this session. Legacy raw account fields are withheld and all metrics remain marked Unavailable.
+                              </p>
+                            </div>
                           </div>
-                          <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                            {formatMoney(acct.balance, acct.currency)}
+                        </div>
+                      )}
+
+                      {/* Telemetry Reconciliation & Staleness Warning Banner */}
+                      {intel?.reconciliation &&
+                        (!intel.reconciliation.reconciled ||
+                          intel.reconciliation.isStale ||
+                          intel.reconciliation.inconsistentSnapshot ||
+                          (intel.reconciliation.issues?.length ?? 0) > 0) && (
+                          <div
+                            role="alert"
+                            className="rounded-xl border border-amber-500/30 bg-amber-500/10 dark:bg-amber-500/5 p-3 sm:p-4 text-xs text-amber-900 dark:text-amber-200"
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                              <div className="space-y-1">
+                                <div className="font-semibold text-amber-800 dark:text-amber-300">
+                                  {intel.reconciliation.isStale
+                                    ? 'Stale Telemetry & Reconciliation Warning'
+                                    : 'Telemetry Reconciliation Warning'}
+                                </div>
+                                <p className="text-[11px] text-amber-700/90 dark:text-amber-300/80 leading-relaxed">
+                                  {intel.reconciliation.isStale
+                                    ? `Snapshot age (${intel.reconciliation.snapshotFreshnessSec.toFixed(1)}s) exceeded the 60s freshness threshold. Verified metrics are marked Stale.`
+                                    : 'Cross-validation between broker account records and authoritative position data detected discrepancies. Unverified broker fields have been isolated.'}
+                                </p>
+                                {(intel.reconciliation.issues?.length ?? 0) > 0 ? (
+                                  <ul className="list-disc list-inside space-y-0.5 text-[11px] text-amber-700/90 dark:text-amber-300/80 pt-1 font-mono">
+                                    {intel.reconciliation.issues!.map((iss, i) => (
+                                      <li key={`${iss.code}_${i}`}>
+                                        [{iss.severity}] {iss.code}: {iss.message}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : (intel.reconciliation.discrepancyNotes?.length ?? 0) > 0 ? (
+                                  <ul className="list-disc list-inside space-y-0.5 text-[11px] text-amber-700/90 dark:text-amber-300/80 pt-1 font-mono">
+                                    {intel.reconciliation.discrepancyNotes!.map((note, i) => (
+                                      <li key={i}>{note}</li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                      {/* Provenance-Tracked Account Intelligence Metrics Grid */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                        <IntelligenceMetricCard
+                          label="Balance"
+                          metric={intel?.balance}
+                          fallbackCurrency={intel?.currency}
+                          kind="money"
+                        />
+                        <IntelligenceMetricCard
+                          label="Equity"
+                          metric={intel?.equity}
+                          fallbackCurrency={intel?.currency}
+                          kind="money"
+                        />
+                        <IntelligenceMetricCard
+                          label="Credit"
+                          metric={intel?.credit}
+                          fallbackCurrency={intel?.currency}
+                          kind="money"
+                        />
+                        <IntelligenceMetricCard
+                          label="Floating P/L"
+                          metric={intel?.floatingPL}
+                          fallbackCurrency={intel?.currency}
+                          kind="signedMoney"
+                        />
+                        <IntelligenceMetricCard
+                          label="Used Margin"
+                          metric={intel?.usedMargin}
+                          fallbackCurrency={intel?.currency}
+                          kind="money"
+                        />
+                        <IntelligenceMetricCard
+                          label="Free Margin"
+                          metric={intel?.freeMargin}
+                          fallbackCurrency={intel?.currency}
+                          kind="money"
+                        />
+                        <IntelligenceMetricCard
+                          label="Margin Level"
+                          metric={intel?.marginLevel}
+                          kind="percent"
+                        />
+
+                        {/* Currency / Leverage & Environment */}
+                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3 flex flex-col justify-between">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                              Currency / Leverage
+                            </span>
+                            <MetricBadge
+                              status={
+                                !intel
+                                  ? 'UNAVAILABLE'
+                                  : intel.reconciliation.isStale
+                                    ? 'STALE'
+                                    : intel.currency
+                                      ? 'VERIFIED'
+                                      : 'UNAVAILABLE'
+                              }
+                            />
+                          </div>
+                          <div className="mt-2">
+                            <div className="text-sm font-mono font-bold text-slate-900 dark:text-white">
+                              {intel
+                                ? `${intel.currency || 'Unavailable'} · ${intel.leverage ? `1:${intel.leverage}` : 'Unavailable'}`
+                                : 'Unavailable'}
+                            </div>
+                            <div className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5 truncate">
+                              Environment: {intel?.environment ? intel.environment.toUpperCase() : 'Unavailable'}
+                            </div>
                           </div>
                         </div>
 
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Equity
+                        {/* Open Positions / Pending Orders */}
+                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3 flex flex-col justify-between">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                              Open / Pending
+                            </span>
+                            <MetricBadge
+                              status={
+                                !intel
+                                  ? 'UNAVAILABLE'
+                                  : intel.reconciliation.isStale
+                                    ? 'STALE'
+                                    : intel.positionsLoaded
+                                      ? 'VERIFIED'
+                                      : 'UNAVAILABLE'
+                              }
+                            />
                           </div>
-                          {acct.equityAvailable === false ? (
-                            <div className="mt-1">
-                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Unavailable
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                                Raw f4: {acct.equity} (unverified)
-                              </div>
+                          <div className="mt-2">
+                            <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                              {intel?.positionsLoaded ? intel.openPositionsCount : 'Unavailable'} /{' '}
+                              {intel?.ordersLoaded ? intel.pendingOrdersCount : 'Unavailable'}
                             </div>
-                          ) : (
-                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                              {formatMoney(acct.equity, acct.currency)}
+                            <div className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5 truncate">
+                              {!intel
+                                ? 'Account intelligence required'
+                                : !intel.positionsLoaded
+                                  ? 'Positions snapshot unavailable'
+                                  : intel.openPositionsCount === 0
+                                    ? '0 open positions (Verified zero)'
+                                    : `${intel.openPositionsCount} active market tickets`}
                             </div>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Floating P/L
-                          </div>
-                          {acct.floatingProfitAvailable === false ? (
-                            <div className="mt-1">
-                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Unavailable
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                                Raw f16: {acct.profit} (unverified)
-                              </div>
-                            </div>
-                          ) : (
-                            <div
-                              className={`text-sm sm:text-base font-mono font-bold tabular-nums mt-1 ${
-                                acct.profit > 0
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : acct.profit < 0
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : 'text-slate-900 dark:text-white'
-                              }`}
-                            >
-                              {formatSignedMoney(acct.profit, acct.currency)}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Used Margin
-                          </div>
-                          {acct.marginAvailable === false ? (
-                            <div className="mt-1">
-                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Unavailable
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                                Raw f17: {acct.margin} (unverified)
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                              {formatMoney(acct.margin, acct.currency)}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Free Margin
-                          </div>
-                          {acct.freeMarginAvailable ? (
-                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                              {formatMoney(acct.freeMargin, acct.currency)}
-                            </div>
-                          ) : (
-                            <div className="mt-1">
-                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Unavailable
-                              </div>
-                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
-                                Not exposed by protocol
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Margin Level
-                          </div>
-                          {acct.marginLevelAvailable === true &&
-                          typeof acct.marginLevel === 'number' &&
-                          Number.isFinite(acct.marginLevel) ? (
-                            <div className="text-sm sm:text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                              {acct.marginLevel.toFixed(2)}%
-                            </div>
-                          ) : (
-                            <div className="mt-1">
-                              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Unavailable
-                              </div>
-                              <div className="text-[10px] text-slate-400 dark:text-slate-500">
-                                Not exposed by protocol
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Currency / Leverage
-                          </div>
-                          <div className="text-sm font-mono font-bold text-slate-900 dark:text-white mt-1">
-                            {acct.currency || 'Unavailable'} · {acct.leverage ? `1:${acct.leverage}` : 'Unavailable'}
-                          </div>
-                        </div>
-
-                        <div className="rounded-xl border border-slate-200/70 dark:border-white/[0.07] bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                            Open / Pending
-                          </div>
-                          <div className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
-                            {acct.positionsLoaded ? acct.openPositionsCount : 'Unavailable'} /{' '}
-                            {acct.ordersLoaded ? acct.pendingOrdersCount : 'Unavailable'}
                           </div>
                         </div>
                       </div>
 
-                      {/* Telemetry Fetch Timestamps (distinguish live broker reads from cached/stale data) */}
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 border-t border-slate-200/60 dark:border-white/[0.06] pt-2.5">
-                        <span>
-                          Account: {formatUtcTimestamp(acct.accountFetchedAt || activeSession.lastCheckedAt)}
-                          {acct.accountFromCache ? ' (cached)' : ''}
-                        </span>
-                        <span>Positions: {formatUtcTimestamp(acct.positionsFetchedAt)}</span>
-                        <span>Orders: {formatUtcTimestamp(acct.ordersFetchedAt)}</span>
+                      {/* Telemetry Provenance and Timestamps */}
+                      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 border-t border-slate-200/60 dark:border-white/[0.06] pt-2.5">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            Account: {formatUtcTimestamp(intel?.snapshotTimestamp)}
+                            {intel?.fromCache ? ' (cached)' : ''}
+                          </span>
+                          <span>Positions: {formatUtcTimestamp(intel?.positionsTimestamp)}</span>
+                          <span>Orders: {formatUtcTimestamp(intel?.ordersTimestamp)}</span>
+                        </div>
+                        {intel && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 font-medium">
+                              Profile: {intel.brokerProfile || intel.brokerId || 'Unavailable'}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 font-medium">
+                              Env: {intel.environment || 'Unavailable'}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-slate-300 font-medium">
+                              Reconciled: {intel.reconciliation.reconciled ? 'Yes' : 'No'}
+                            </span>
+                          </div>
+                        )}
                       </div>
 
                       {/* Open Positions (Read-Only) */}
                       <div className="border-t border-slate-200/70 dark:border-white/[0.07] pt-4">
                         <div className="flex items-center justify-between mb-2.5">
                           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                            Open Positions ({acct.positionsLoaded ? acct.openPositionsCount : 'Unavailable'})
+                            Open Positions ({intel?.positionsLoaded ? intel.openPositionsCount : 'Unavailable'})
                           </h3>
                         </div>
 
-                        {!acct.positionsLoaded ? (
+                        {!intel || !intel.positionsLoaded ? (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Unavailable — connector did not receive an open-positions snapshot.
+                            Unavailable — verified open-positions intelligence snapshot not loaded.
                           </p>
-                        ) : !acct.positions || acct.positions.length === 0 ? (
+                        ) : !acct?.positions || acct.positions.length === 0 ? (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             No open positions on this demo account.
                           </p>
@@ -1377,10 +1571,10 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                                       {pos.openPrice}
                                     </td>
                                     <td className="py-2 pr-3 font-mono tabular-nums text-right text-slate-600 dark:text-slate-300">
-                                      {formatSignedMoney(pos.swap, acct.currency)}
+                                      {formatSignedMoney(pos.swap, intel.currency)}
                                     </td>
                                     <td className="py-2 pr-3 font-mono tabular-nums text-right text-slate-600 dark:text-slate-300">
-                                      {formatSignedMoney(pos.commission, acct.currency)}
+                                      {formatSignedMoney(pos.commission, intel.currency)}
                                     </td>
                                     <td
                                       className={`py-2 font-mono tabular-nums font-semibold text-right ${
@@ -1391,7 +1585,7 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                                             : ''
                                       }`}
                                     >
-                                      {formatSignedMoney(pos.profit, acct.currency)}
+                                      {formatSignedMoney(pos.profit, intel.currency)}
                                     </td>
                                   </tr>
                                 ))}
@@ -1404,14 +1598,14 @@ export const AutoTradePage: React.FC<AutoTradePageProps> = ({
                       {/* Pending Orders (Read-Only) */}
                       <div className="border-t border-slate-200/70 dark:border-white/[0.07] pt-4">
                         <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2.5">
-                          Pending Orders ({acct.ordersLoaded ? acct.pendingOrdersCount : 'Unavailable'})
+                          Pending Orders ({intel?.ordersLoaded ? intel.pendingOrdersCount : 'Unavailable'})
                         </h3>
 
-                        {!acct.ordersLoaded ? (
+                        {!intel || !intel.ordersLoaded ? (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Unavailable — connector did not receive a pending-orders snapshot.
+                            Unavailable — verified pending-orders intelligence snapshot not loaded.
                           </p>
-                        ) : !acct.orders || acct.orders.length === 0 ? (
+                        ) : !acct?.orders || acct.orders.length === 0 ? (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             No pending orders on this demo account.
                           </p>

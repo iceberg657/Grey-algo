@@ -35,6 +35,18 @@ import {
 } from './backend/ctrader/marketData.js';
 import { ctraderSessionPool } from './backend/ctrader/sessionPool.js';
 import {
+  oandaStatusHandler,
+  oandaInstrumentsHandler,
+  oandaCandlesHandler,
+  oandaProbeHandler,
+  handleOandaWebSocketClient,
+} from './backend/oanda/marketData.js';
+import {
+  binanceInstrumentsHandler,
+  binanceCandlesHandler,
+  handleBinanceWebSocketClient,
+} from './backend/binance/marketData.js';
+import {
   mt5BrokerSearchHandler,
   mt5ServersHandler,
   mt5LatencyHandler,
@@ -50,6 +62,7 @@ import {
   mt5SessionQuotesHandler,
   mt5SessionTicksHandler,
   mt5SessionCandlesHandler,
+  mt5SessionIntelligenceHandler,
   mt5DiscoveryRateLimit,
   mt5LatencyRateLimit,
   mt5TradingRateLimit,
@@ -378,6 +391,16 @@ export async function createViteApp() {
   app.get('/api/ctrader/ticks', ctraderTickHistoryHandler);
   app.get('/api/ctrader/stream', ctraderStreamHandler);
   app.get('/api/ctrader/trendbars', ctraderTrendbarsHandler);
+
+  // OANDA v20 Chart Market Data Routes (server-side OANDA_API_TOKEN only)
+  app.get('/api/oanda/status', oandaStatusHandler);
+  app.get('/api/oanda/instruments', oandaInstrumentsHandler);
+  app.get('/api/oanda/candles', oandaCandlesHandler);
+  app.get('/api/oanda/probe', oandaProbeHandler);
+
+  // Binance Public API Crypto Market Data Routes (no API key required)
+  app.get('/api/binance/instruments', binanceInstrumentsHandler);
+  app.get('/api/binance/candles', binanceCandlesHandler);
 
   async function runAutoML() {
     console.log('Running Auto ML Strategy Learning...');
@@ -761,6 +784,7 @@ export async function createViteApp() {
   app.post('/api/mt5/sessions/heartbeat', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionHeartbeatHandler);
   app.get('/api/mt5/sessions', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionsListHandler);
   app.get('/api/mt5/sessions/:sessionId/status', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionStatusHandler);
+  app.get('/api/mt5/sessions/:sessionId/intelligence', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionIntelligenceHandler);
   app.post('/api/mt5/sessions/:sessionId/disconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionDisconnectHandler);
   app.post('/api/mt5/sessions/:sessionId/reconnect', verifyFirebaseBearer, mt5LatencyRateLimit, mt5SessionReconnectHandler);
 
@@ -880,6 +904,14 @@ export async function createViteApp() {
       const url = req?.url || '';
       if (url.startsWith('/ws/ctrader')) {
         await handleCTraderWebSocketClient(ws);
+        return;
+      }
+      if (url.startsWith('/ws/oanda')) {
+        await handleOandaWebSocketClient(ws);
+        return;
+      }
+      if (url.startsWith('/ws/binance')) {
+        await handleBinanceWebSocketClient(ws);
         return;
       }
       if (url.includes('/live')) {

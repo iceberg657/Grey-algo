@@ -322,6 +322,141 @@ export async function fetchCTraderCatalogue(retried = false): Promise<CTraderCat
   }
 }
 
+export interface OandaCatalogueResponse {
+  connected: boolean;
+  environment: 'practice' | 'live' | null;
+  symbols: ChartInstrumentSpec[];
+  error?: string;
+}
+
+export async function fetchOandaCatalogue(): Promise<OandaCatalogueResponse> {
+  try {
+    const res = await fetch('/api/oanda/instruments', { signal: AbortSignal.timeout(15000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.connected) {
+      return {
+        connected: false,
+        environment: null,
+        symbols: [],
+        error: data?.error || `OANDA not connected (HTTP ${res.status})`,
+      };
+    }
+
+    const rawList: any[] = Array.isArray(data.symbols) ? data.symbols : [];
+    const symbols: ChartInstrumentSpec[] = rawList
+      .filter((s) => s && s.symbol && !isSyntheticChartSymbolBlocked(s.symbol))
+      .map((s) => ({
+        symbol: String(s.symbol),
+        displayName: String(s.displayName || s.symbol),
+        description: String(s.description || DESCRIPTIONS_FALLBACK[String(s.symbol).toUpperCase()] || s.symbol),
+        category: s.category as ChartSymbolCategory,
+        digits: Number(s.digits ?? 5),
+        pipPosition: Number(s.pipPosition ?? 4),
+        lotSize: Number(s.lotSize ?? 100000),
+        minVolume: Number(s.minVolume ?? 1000),
+        stepVolume: Number(s.stepVolume ?? 1000),
+        baseAsset: String(s.baseAsset || String(s.symbol).slice(0, 3)),
+        quoteAsset: String(s.quoteAsset || 'USD'),
+        available: s.available !== false,
+      }));
+
+    return {
+      connected: true,
+      environment: data.environment === 'live' ? 'live' : 'practice',
+      symbols,
+    };
+  } catch (err: any) {
+    return {
+      connected: false,
+      environment: null,
+      symbols: [],
+      error: err?.message || 'Unable to reach OANDA instrument catalogue.',
+    };
+  }
+}
+
+const NON_CRYPTO_CHART_CODES = new Set([
+  'EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'USDCAD', 'AUDUSD', 'NZDUSD',
+  'EURGBP', 'EURJPY', 'EURAUD', 'EURCAD', 'EURCHF', 'EURNZD',
+  'GBPJPY', 'GBPAUD', 'GBPCAD', 'GBPCHF', 'GBPNZD',
+  'AUDJPY', 'AUDCAD', 'AUDCHF', 'AUDNZD',
+  'NZDJPY', 'NZDCAD', 'NZDCHF',
+  'CADJPY', 'CADCHF', 'CHFJPY',
+  'XAUUSD', 'XAGUSD', 'XPTUSD', 'XPDUSD', 'GOLD', 'SILVER',
+  'USOIL', 'UKOIL', 'WTI', 'BRENT', 'NGAS',
+  'US30', 'US500', 'SPX500', 'SPX', 'NAS100', 'USTEC', 'US100', 'NDX',
+  'GER40', 'DE40', 'DE30', 'UK100', 'JP225', 'AUS200', 'FR40', 'HK50', 'EU50',
+]);
+
+const KNOWN_CRYPTO_TICKER_BASES = new Set([
+  'BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'LTC', 'ADA', 'DOGE', 'AVAX', 'DOT',
+  'LINK', 'MATIC', 'POL', 'SHIB', 'TON', 'SUI', 'TRX', 'NEAR', 'APT', 'ARB',
+  'OP', 'PEPE', 'INJ', 'UNI', 'ATOM', 'BCH', 'XLM', 'FIL', 'AAVE', 'HBAR',
+  'ICP', 'ETC', 'RENDER', 'FET', 'WIF', 'BONK', 'TIA', 'SEI', 'RUNE', 'ALGO',
+  'VET', 'GRT', 'IMX', 'STX', 'KAS', 'MKR', 'LDO', 'TAO', 'ORDI', 'FLOKI',
+  'GALA', 'SAND', 'MANA', 'AXS', 'EOS', 'XTZ', 'THETA', 'FTM', 'CRV', 'SNX',
+  'COMP', 'SUSHI', 'ZEC', 'DASH', 'XMR', 'KSM', 'ENS', 'BLUR', 'JUP', 'PYTH',
+  'STRK', 'WLD', 'ONDO', 'ENA', 'PENDLE', 'NOT', 'ZK', 'TRUMP', 'S', 'OM',
+]);
+
+const DYNAMIC_CRYPTO_SYMBOLS = new Set<string>();
+
+export function isCryptoChartSymbol(symbol: string, dynamicCryptoSymbols?: Set<string>): boolean {
+  const clean = String(symbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^CRY/, '')
+    .replace(/[\/\-_\s]/g, '');
+
+  if (!clean || NON_CRYPTO_CHART_CODES.has(clean)) return false;
+  if (DYNAMIC_CRYPTO_SYMBOLS.has(clean)) return true;
+  if (dynamicCryptoSymbols && (dynamicCryptoSymbols.has(clean) || dynamicCryptoSymbols.has(symbol.toUpperCase()))) {
+    return true;
+  }
+  if (/(USDT|USDC|FDUSD|BUSD)$/.test(clean) && clean.length > 4) {
+    return true;
+  }
+  if (clean.endsWith('USD') && clean.length > 3) {
+    const base = clean.slice(0, -3);
+    return KNOWN_CRYPTO_TICKER_BASES.has(base);
+  }
+  return KNOWN_CRYPTO_TICKER_BASES.has(clean);
+}
+
+export async function fetchBinanceCryptoCatalogue(): Promise<ChartInstrumentSpec[]> {
+  try {
+    const res = await fetch('/api/binance/instruments', { signal: AbortSignal.timeout(12000) });
+    const data = await res.json().catch(() => ({}));
+    const rawList: any[] = Array.isArray(data?.symbols) ? data.symbols : [];
+    const mapped = rawList
+      .filter((s) => s && s.symbol && !isSyntheticChartSymbolBlocked(s.symbol))
+      .map((s) => {
+        const sym = String(s.symbol);
+        DYNAMIC_CRYPTO_SYMBOLS.add(sym.toUpperCase().replace(/[\/\-_\s]/g, ''));
+        return {
+          symbol: sym,
+          displayName: String(s.displayName || sym),
+          description: String(s.description || DESCRIPTIONS_FALLBACK[sym.toUpperCase()] || `${sym} (Binance)`),
+          category: 'Cryptocurrency' as ChartSymbolCategory,
+          digits: Number(s.digits ?? 2),
+          pipPosition: Number(s.pipPosition ?? 1),
+          lotSize: Number(s.lotSize ?? 1),
+          minVolume: Number(s.minVolume ?? 1),
+          stepVolume: Number(s.stepVolume ?? 1),
+          baseAsset: String(s.baseAsset || sym.replace(/(USDT|USD)$/i, '')),
+          quoteAsset: String(s.quoteAsset || 'USD'),
+          bid: Number.isFinite(Number(s.bid)) ? Number(s.bid) : undefined,
+          ask: Number.isFinite(Number(s.ask)) ? Number(s.ask) : undefined,
+          spread: Number.isFinite(Number(s.spread)) ? Number(s.spread) : undefined,
+          available: s.available !== false,
+        };
+      });
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
 export function getBiQuoteChartCatalogue(): ChartInstrumentSpec[] {
   const out: ChartInstrumentSpec[] = [];
   for (const entry of Object.values(BIQUOTE_INSTRUMENT_MAP)) {

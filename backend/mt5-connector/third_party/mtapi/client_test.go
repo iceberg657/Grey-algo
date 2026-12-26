@@ -36,10 +36,14 @@ type fakeMT5 struct {
 	pendOrder   bool
 
 	// Behavior knobs for the execution-mode tests.
-	instantOnly   bool     // reject the MARKET action with 10013; INSTANT works
-	marketOnly    bool     // reject the INSTANT action with 10013; MARKET works
-	requoteCloses int      // answer this many closes with a 10004 requote first
-	tradeActions  []uint32 // every trade action received, in order
+	instantOnly        bool     // reject the MARKET action with 10013; INSTANT works
+	marketOnly         bool     // reject the INSTANT action with 10013; MARKET works
+	requoteCloses      int      // answer this many closes with a 10004 requote first
+	requoteArtifact    bool     // answer first market open with 10004 carrying non-zero order/deal
+	fallbackArtifact   bool     // answer INSTANT open with 10013 carrying non-zero order/deal
+	fallbackRetcode    uint32   // when fallbackRetcodeSet, answer MARKET action with this retcode
+	fallbackRetcodeSet bool     // enables fallbackRetcode override
+	tradeActions       []uint32 // every trade action received, in order
 
 	// Position volume tracking (raw units): posVol is the actual
 	// remaining volume; listVol is what the position list reports.
@@ -229,14 +233,40 @@ func (f *fakeMT5) handleTrade(op []byte) [][]byte {
 	// An instant-execution server rejects the MARKET action with
 	// 10013 and a zero command-12 body, exactly as observed live;
 	// a market-execution server does the same to INSTANT.
+	if f.fallbackArtifact && action == wire.TradeInstant {
+		f.fallbackArtifact = false
+		zero := f.respond(wire.CmdTrade, make([]byte, 4))
+		return [][]byte{zero, f.tradeEvent(op, 10013, 900099, 800099, volume)}
+	}
 	if (f.instantOnly && action == wire.TradeMarket) || (f.marketOnly && action == wire.TradeInstant) {
 		zero := f.respond(wire.CmdTrade, make([]byte, 4))
 		return [][]byte{zero, f.tradeEvent(op, 10013, 0, 0, 0)}
+	}
+	if f.fallbackRetcodeSet && action == wire.TradeMarket {
+		rc := f.fallbackRetcode
+		cmd12Override := make([]byte, 4)
+		binary.LittleEndian.PutUint32(cmd12Override, rc)
+		if rc == 0 {
+			return [][]byte{f.respond(wire.CmdTrade, cmd12Override), f.tradeEvent(op, 0, 0, 0, 0)}
+		}
+		var orderID, dealID int64
+		var fillVol uint64
+		if rc == 10009 || rc == 10010 {
+			orderID, dealID, fillVol = 900077, 800077, volume
+			if rc == 10010 {
+				fillVol = volume / 2
+			}
+		}
+		return [][]byte{f.respond(wire.CmdTrade, cmd12Override), f.tradeEvent(op, rc, orderID, dealID, fillVol)}
 	}
 
 	switch action {
 	case wire.TradeMarket, wire.TradeInstant:
 		if tradePos == 0 {
+			if f.requoteArtifact {
+				f.requoteArtifact = false
+				return [][]byte{cmd12, f.tradeEvent(op, 10004, 900088, 800088, volume)}
+			}
 			f.posOpen = true
 			f.posVol = volume
 			f.listVol = volume

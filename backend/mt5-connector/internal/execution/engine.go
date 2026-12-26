@@ -936,12 +936,49 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 		hasQ = true
 	}
 	if err := validator.ValidateModifyOrder(req, *target, spec, q, hasQ, e.valCfg, time.Now().UTC()); err != nil {
+		if errors.Is(err, validator.ErrPendingSLTPUnverified) {
+			slDisp, tpDisp := pendingStopDispositions(req.SL, req.TP, target.SLTPKnown)
+			updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+				er.State = audit.StateRejected
+				er.Symbol = target.Symbol
+				er.OrderType = target.Type
+				er.Volume = target.Volume
+				er.SLDisposition = slDisp
+				er.TPDisposition = tpDisp
+				er.Error = err.Error()
+			}, "pending order modification rejected: broker stops unknown")
+			return ExecutionOutcome{Audit: updated}, err
+		}
 		return reject(err)
 	}
 
 	execAdapter, execErr := adapter.ExecutionAdapter()
 	if execErr != nil {
 		return reject(execErr)
+	}
+
+	execReq := req
+	execReq.Symbol = target.Symbol
+	execReq.Ticket = target.Ticket
+	if execReq.OrderID == "" {
+		execReq.OrderID = target.ID
+	}
+	slDisp, tpDisp := pendingStopDispositions(req.SL, req.TP, target.SLTPKnown)
+	if target.SLTPKnown {
+		if execReq.SL == nil {
+			preservedSL := target.SL
+			execReq.SL = &preservedSL
+		} else {
+			copiedSL := *execReq.SL
+			execReq.SL = &copiedSL
+		}
+		if execReq.TP == nil {
+			preservedTP := target.TP
+			execReq.TP = &preservedTP
+		} else {
+			copiedTP := *execReq.TP
+			execReq.TP = &copiedTP
+		}
 	}
 
 	nowSub := time.Now().UTC()
@@ -953,16 +990,40 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 		if targetPrice == 0 {
 			er.RequestedPrice = target.Price
 		}
+		er.SL = cloneFloatPtr(execReq.SL)
+		er.TP = cloneFloatPtr(execReq.TP)
+		er.SLDisposition = slDisp
+		er.TPDisposition = tpDisp
 		er.SubmittedAt = &nowSub
 	}, "submitting pending order modification to broker")
 
-	req.Symbol = target.Symbol
-	req.Ticket = target.Ticket
-	if req.OrderID == "" {
-		req.OrderID = target.ID
-	}
-	report, callErr := execAdapter.ModifyPendingOrder(ctx, req)
+	report, callErr := execAdapter.ModifyPendingOrder(ctx, execReq)
 	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+func pendingStopDispositions(sl, tp *float64, sltpKnown bool) (string, string) {
+	return singleStopDisposition(sl, sltpKnown), singleStopDisposition(tp, sltpKnown)
+}
+
+func singleStopDisposition(v *float64, sltpKnown bool) string {
+	if v != nil {
+		if *v == 0 {
+			return audit.StopDispositionCleared
+		}
+		return audit.StopDispositionSet
+	}
+	if sltpKnown {
+		return audit.StopDispositionPreserved
+	}
+	return audit.StopDispositionUnknown
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 // CancelPendingOrder cancels an owned working pending order.

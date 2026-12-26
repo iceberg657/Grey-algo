@@ -740,7 +740,6 @@ const App: React.FC = () => {
                     onBack={handleNavigateToHome}
                     userMetadata={userMetadata}
                     isLocked={Boolean(systemSettings?.chartLocked && userMetadata?.role !== 'admin')}
-                    isCTraderLocked={Boolean(systemSettings?.ctraderLocked && userMetadata?.role !== 'admin')}
                 />
             ) : (
                 <ChartMobileBlockedScreen

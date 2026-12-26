@@ -17,6 +17,7 @@ import {
   classifyMt5HttpError,
   connectMt5DemoSession,
   disconnectMt5Session,
+  getMt5AccountIntelligence,
   getMt5SessionStatus,
   listMt5Sessions,
   measureMt5ServerLatency,
@@ -34,6 +35,7 @@ import {
   mt5SessionConnectHandler,
   mt5SessionDisconnectHandler,
   mt5SessionHeartbeatHandler,
+  mt5SessionIntelligenceHandler,
   mt5SessionReconnectHandler,
   mt5SessionsListHandler,
   mt5SessionStatusHandler,
@@ -1152,3 +1154,233 @@ test('Express /api/trading/* bridge routes enforce safe defaults, auth, idempote
     await new Promise<void>((resolve) => mockGoServer.close(() => resolve()));
   }
 });
+
+test('Account Intelligence: Express bridge, frontend client service, context, and UI schema contract', async () => {
+  const secret = 'intel-connector-secret-789';
+  const prevUrl = process.env.MT5_CONNECTOR_URL;
+  const prevSecret = process.env.MT5_CONNECTOR_SECRET;
+
+  let capturedHeaders: Record<string, string | undefined> = {};
+  let capturedSessionId = '';
+  const ts = '2026-12-20T12:05:00Z';
+
+  const realGoIntelligencePayload = {
+    brokerId: 'ftmo-demo',
+    server: 'FTMO-Demo',
+    accountId: '151123456',
+    accountMasked: '****3456',
+    environment: 'demo',
+    brokerProfile: 'ftmo-demo',
+    schemaProfile: 'mt5_cmd3_ftmo_audit_pending',
+    snapshotTimestamp: ts,
+    fromCache: false,
+    balance: {
+      value: 100000,
+      status: 'VERIFIED',
+      availability: true,
+      source: 'mt5_wire_cmd3_field3',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: false,
+      note: 'Verified from MT5 wire command-3 field 3 (f64)',
+    },
+    equity: {
+      value: null,
+      status: 'UNAVAILABLE',
+      availability: false,
+      source: 'mt5_wire_cmd3_field4',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: false,
+      note: 'Equity is not transmitted by FTMO Demo in command 3 (wire field 4 is 0.0). Silent synthesis is disabled.',
+    },
+    credit: {
+      value: null,
+      status: 'UNVERIFIED',
+      availability: false,
+      source: 'unverified_mt5_wire_field14_u32',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: false,
+      note: 'Raw wire field 14 (uint32) semantics unverified on FTMO Demo. Withheld from authoritative financial metrics.',
+    },
+    floatingPL: {
+      value: 0,
+      status: 'VERIFIED',
+      availability: true,
+      source: 'mt5_positions_summary',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: true,
+      note: 'Verified zero floating P/L from 0 open positions',
+    },
+    usedMargin: {
+      value: 0,
+      status: 'VERIFIED',
+      availability: true,
+      source: 'mt5_positions_summary',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: true,
+      note: 'Verified zero used margin from 0 open positions',
+    },
+    freeMargin: {
+      value: null,
+      status: 'UNAVAILABLE',
+      availability: false,
+      source: 'not_provided_by_protocol',
+      currency: 'USD',
+      lastUpdatedAt: ts,
+      isZero: false,
+      note: 'Free Margin unavailable — Equity is unavailable and protocol does not transmit Free Margin.',
+    },
+    marginLevel: {
+      value: null,
+      status: 'UNAVAILABLE',
+      availability: false,
+      source: 'not_provided_by_protocol',
+      lastUpdatedAt: ts,
+      isZero: false,
+      note: 'Margin Level unavailable — Equity is unavailable.',
+    },
+    currency: 'USD',
+    leverage: 100,
+    openPositionsCount: 0,
+    positionsLoaded: true,
+    positionsTimestamp: ts,
+    pendingOrdersCount: 0,
+    ordersLoaded: true,
+    ordersTimestamp: ts,
+    reconciliation: {
+      reconciled: false,
+      snapshotFreshnessSec: 0.2,
+      isStale: false,
+      inconsistentSnapshot: true,
+      discrepancyNotes: ['Broker raw profit (100) contradicts 0 open positions'],
+      issues: [
+        {
+          code: 'DISCREPANCY_CMD3_PROFIT_WITH_ZERO_POSITIONS',
+          severity: 'WARNING',
+          message: 'Broker cmd-3 field 16 reported 100 profit despite 0 open positions. Field 16 rejected as floating P/L.',
+          detectedAt: ts,
+        },
+      ],
+      positionsChecked: 0,
+      ordersChecked: 0,
+      reconciledAt: ts,
+    },
+  };
+
+  const mockGoServer = http.createServer((req, res) => {
+    capturedHeaders = {
+      secret: req.headers['x-internal-secret'] as string | undefined,
+      owner: req.headers['x-owner-uid'] as string | undefined,
+    };
+    const parts = (req.url || '').split('/');
+    // /api/mt5/sessions/:sessionId/intelligence
+    capturedSessionId = parts[4] || '';
+
+    if (req.method === 'GET' && req.url?.includes('/intelligence')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(realGoIntelligencePayload));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mockGoServer.listen(0, '127.0.0.1', () => resolve()));
+  const goAddress = mockGoServer.address() as { port: number };
+  const mockGoUrl = `http://127.0.0.1:${goAddress.port}`;
+
+  process.env.MT5_CONNECTOR_URL = mockGoUrl;
+  process.env.MT5_CONNECTOR_SECRET = secret;
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    const auth = req.headers.authorization;
+    if (auth === 'Bearer valid_intel_user') {
+      (req as any).authUser = { uid: 'uid_intel_trader_42' };
+      res.locals.user = { uid: 'uid_intel_trader_42' };
+      next();
+    } else {
+      res.status(401).json({ code: 'UNAUTHORIZED' });
+    }
+  });
+
+  app.get('/api/mt5/sessions/:sessionId/intelligence', mt5SessionIntelligenceHandler);
+
+  const expressServer = http.createServer(app);
+  await new Promise<void>((resolve) => expressServer.listen(0, '127.0.0.1', () => resolve()));
+  const expressAddr = expressServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${expressAddr.port}`;
+
+  try {
+    // 1. Unauthorized request rejected fail-closed
+    const unauth = await fetch(`${baseUrl}/api/mt5/sessions/sess_ftmo_demo_01/intelligence`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Authorized request via client service function getMt5AccountIntelligence -> Express bridge -> Go connector
+    const intel = await getMt5AccountIntelligence('sess_ftmo_demo_01', {
+      getToken: async () => 'valid_intel_user',
+      fetchFn: (input, init) => fetch(`${baseUrl}${String(input)}`, init),
+    });
+
+    assert.equal(capturedHeaders.secret, secret);
+    assert.equal(capturedHeaders.owner, 'uid_intel_trader_42');
+    assert.equal(capturedSessionId, 'sess_ftmo_demo_01');
+
+    assert.equal(intel.brokerId, 'ftmo-demo');
+    assert.equal(intel.environment, 'demo');
+    assert.equal(intel.balance.value, 100000);
+    assert.equal(intel.balance.status, 'VERIFIED');
+    assert.equal(intel.equity.value, null);
+    assert.equal(intel.equity.status, 'UNAVAILABLE');
+    assert.equal(intel.credit.value, null);
+    assert.equal(intel.credit.status, 'UNVERIFIED');
+    assert.equal(intel.floatingPL.value, 0);
+    assert.equal(intel.floatingPL.status, 'VERIFIED');
+    assert.equal(intel.floatingPL.isZero, true);
+    assert.equal(intel.usedMargin.value, 0);
+    assert.equal(intel.usedMargin.status, 'VERIFIED');
+    assert.equal(intel.usedMargin.isZero, true);
+    assert.equal(intel.freeMargin.value, null);
+    assert.equal(intel.freeMargin.status, 'UNAVAILABLE');
+    assert.equal(intel.marginLevel.value, null);
+    assert.equal(intel.marginLevel.status, 'UNAVAILABLE');
+    assert.equal(intel.reconciliation.reconciled, false);
+    assert.equal(intel.reconciliation.isStale, false);
+    assert.equal(intel.reconciliation.inconsistentSnapshot, true);
+    assert.equal(intel.reconciliation.issues?.length, 1);
+    assert.match(intel.reconciliation.issues![0].message, /field 16 reported 100/i);
+
+    // 3. Verify frontend files invoke getMt5AccountIntelligence through context and do NOT use removed mock properties or legacy numeric fallbacks
+    const ctxSrc = await fs.readFile(path.join(process.cwd(), 'components', 'contexts', 'Mt5ConnectionContext.tsx'), 'utf-8');
+    const pageSrc = await fs.readFile(path.join(process.cwd(), 'components', 'AutoTradePage.tsx'), 'utf-8');
+
+    assert.match(ctxSrc, /getMt5AccountIntelligence\(/);
+    assert.match(ctxSrc, /accountIntelligence/);
+
+    assert.doesNotMatch(pageSrc, /\.metrics\b/);
+    assert.doesNotMatch(pageSrc, /\baccountEnvironment\b/);
+    assert.doesNotMatch(pageSrc, /\bisConsistent\b/);
+    assert.doesNotMatch(pageSrc, /iss\.description/);
+    assert.doesNotMatch(pageSrc, /acct\.(balance|profit|margin|freeMargin|marginLevel)\b/);
+
+    for (const field of ['intel?.balance', 'intel?.equity', 'intel?.floatingPL', 'intel?.usedMargin', 'intel?.freeMargin', 'intel?.marginLevel', 'intel?.environment', 'intel.reconciliation.reconciled', 'intel.reconciliation.isStale', 'iss.message']) {
+      assert.ok(pageSrc.includes(field), `AutoTradePage.tsx must consume real Go schema property ${field}`);
+    }
+  } finally {
+    if (prevUrl === undefined) delete process.env.MT5_CONNECTOR_URL;
+    else process.env.MT5_CONNECTOR_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.MT5_CONNECTOR_SECRET;
+    else process.env.MT5_CONNECTOR_SECRET = prevSecret;
+
+    await new Promise<void>((resolve) => expressServer.close(() => resolve()));
+    await new Promise<void>((resolve) => mockGoServer.close(() => resolve()));
+  }
+});
+
+

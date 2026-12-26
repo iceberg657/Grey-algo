@@ -189,7 +189,10 @@ func (m *SessionManager) ensureSymbolsLoaded(ctx context.Context, sess *managedS
 	return nil
 }
 
+const symbolSpecMetadataNote = "MT5 WebTerminal cmd-17/cmd-18 does not decode verified offsets for stopsLevel, freezeLevel, executionMode, supportedFillingModes, or volume limits when absent from the broker symbol record."
+
 func toSymbolSpecSnapshot(sym mtapi.Symbol, specLoaded bool) models.SymbolSpecSnapshot {
+	volumeLimitsAvailable := sym.MinVolume > 0 && sym.MaxVolume > 0 && sym.VolumeStep > 0 && sym.MaxVolume >= sym.MinVolume
 	return models.SymbolSpecSnapshot{
 		Name:                     sym.Name,
 		ID:                       sym.ID,
@@ -204,11 +207,20 @@ func toSymbolSpecSnapshot(sym mtapi.Symbol, specLoaded bool) models.SymbolSpecSn
 		MinVolume:                sym.MinVolume,
 		MaxVolume:                sym.MaxVolume,
 		VolumeStep:               sym.VolumeStep,
+		MinVolumeLots:            mtapi.VolumeToLots(sym.MinVolume),
+		MaxVolumeLots:            mtapi.VolumeToLots(sym.MaxVolume),
+		VolumeStepLots:           mtapi.VolumeToLots(sym.VolumeStep),
+		VolumeLimitsAvailable:    volumeLimitsAvailable,
+		StopsLevelAvailable:      false,
+		FreezeLevelAvailable:     false,
+		ExecutionModeAvailable:   false,
+		FillingModesAvailable:    false,
 		SwapLong:                 sym.SwapLong,
 		SwapShort:                sym.SwapShort,
 		InitialMargin:            sym.InitialMargin,
 		MaintenanceMargin:        sym.MaintenanceMargin,
 		SpecLoaded:               specLoaded || sym.ContractSize > 0 || sym.TickSize > 0 || sym.Point > 0,
+		SpecMetadataNote:         symbolSpecMetadataNote,
 		TradingSessionsAvailable: false,
 		TradingSessionsNote:      TradingSessionsNote,
 	}

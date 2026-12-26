@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,9 +68,9 @@ func newStubExecClient(server string, login int64, group string) *stubExecClient
 					ContractSize: 100000,
 					TickSize:     0.00001,
 					TickValue:    1,
-					MinVolume:    0.01,
-					MaxVolume:    10.0,
-					VolumeStep:   0.01,
+					MinVolume:    1_000_000,     // 0.01 lots in raw MT5 wire units
+					MaxVolume:    1_000_000_000, // 10.0 lots in raw MT5 wire units
+					VolumeStep:   1_000_000,     // 0.01 lots in raw MT5 wire units
 				},
 			},
 			quotes: map[string]mtapi.Quote{
@@ -559,16 +560,18 @@ func TestDemoExecution_SafetyGatesAndKillSwitch(t *testing.T) {
 func TestDemoExecution_ValidatorRejectsUnsafeOrders(t *testing.T) {
 	now := time.Now().UTC()
 	baseSpec := broker.SymbolSpec{
-		Name:         "EURUSD",
-		Digits:       5,
-		Point:        0.00001,
-		ContractSize: 100000,
-		VolumeUnit:   broker.VolumeUnitLots,
-		MinVolume:    0.01,
-		MaxVolume:    0.50,
-		VolumeStep:   0.01,
-		StopsLevel:   20, // 20 points = 0.00020 minimum distance
-		SpecLoaded:   true,
+		Name:                  "EURUSD",
+		Digits:                5,
+		Point:                 0.00001,
+		ContractSize:          100000,
+		VolumeUnit:            broker.VolumeUnitLots,
+		MinVolume:             0.01,
+		MaxVolume:             0.50,
+		VolumeStep:            0.01,
+		VolumeLimitsAvailable: true,
+		StopsLevel:            20, // 20 points = 0.00020 minimum distance
+		StopsLevelAvailable:   true,
+		SpecLoaded:            true,
 	}
 	baseQuote := broker.Quote{
 		Symbol: "EURUSD",
@@ -809,14 +812,25 @@ func TestDemoExecution_HTTPFullLifecycleCrossOwnerIdempotencyAndFTMOBaseline(t *
 	_ = json.Unmarshal(recPend.Body.Bytes(), &pendOutcome)
 	ordTicket := pendOutcome.Record.OrderID
 
-	modOrdBody := `{"idempotencyKey":"mod-ord-1","price":1.08100}`
+	// Omitting SL/TP on MT5 WebTerminal (SLTPKnown=false) must fail closed so broker stops are never wiped.
+	modOrdOmitBody := `{"idempotencyKey":"mod-ord-omit","price":1.08100}`
+	reqModOmit := httptest.NewRequest(http.MethodPatch, "/api/trading/sessions/"+sessionID+"/orders/"+ordTicket, strings.NewReader(modOrdOmitBody))
+	reqModOmit.Header.Set(connector.InternalSecretHeader, testInternalSecret)
+	reqModOmit.Header.Set(connector.OwnerUIDHeader, "owner-1")
+	recModOmit := httptest.NewRecorder()
+	handler.ServeHTTP(recModOmit, reqModOmit)
+	if recModOmit.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when modifying pending order without explicit sl/tp on SLTPKnown=false, got %d: %s", recModOmit.Code, recModOmit.Body.String())
+	}
+
+	modOrdBody := `{"idempotencyKey":"mod-ord-1","price":1.08100,"sl":1.07800,"tp":1.08600}`
 	reqModOrd := httptest.NewRequest(http.MethodPatch, "/api/trading/sessions/"+sessionID+"/orders/"+ordTicket, strings.NewReader(modOrdBody))
 	reqModOrd.Header.Set(connector.InternalSecretHeader, testInternalSecret)
 	reqModOrd.Header.Set(connector.OwnerUIDHeader, "owner-1")
 	recModOrd := httptest.NewRecorder()
 	handler.ServeHTTP(recModOrd, reqModOrd)
 	if recModOrd.Code != http.StatusOK {
-		t.Fatalf("expected 200 on modify pending order, got %d: %s", recModOrd.Code, recModOrd.Body.String())
+		t.Fatalf("expected 200 on modify pending order with explicit sl/tp, got %d: %s", recModOrd.Code, recModOrd.Body.String())
 	}
 
 	cancelBody := `{"idempotencyKey":"can-ord-1"}`
@@ -940,5 +954,433 @@ func TestDemoExecution_AmbiguousTimeoutRestartRecoveryAndReconcile(t *testing.T)
 	recAfter, ok := eng2.Ledger().GetRecord("owner-1", "ambig-1")
 	if !ok || recAfter.State != audit.StateConfirmed || recAfter.PositionID != "777001" {
 		t.Fatalf("expected CONFIRMED record with matched position 777001, got %+v", recAfter)
+	}
+}
+
+type sltpAwareExecAdapter struct {
+	broker.BrokerExecutionAdapter
+	lastModify broker.ModifyOrderRequest
+}
+
+func (a *sltpAwareExecAdapter) ModifyPendingOrder(_ context.Context, req broker.ModifyOrderRequest) (broker.ExecutionReport, error) {
+	a.lastModify = req
+	return broker.ExecutionReport{
+		IdempotencyKey: req.IdempotencyKey,
+		OrderID:        req.OrderID,
+		Symbol:         req.Symbol,
+		Status:         broker.ExecutionStatusModified,
+		ExecutedAt:     time.Now().UTC(),
+	}, nil
+}
+
+type sltpAwareAdapter struct {
+	broker.BrokerAdapter
+	orders []broker.PendingOrder
+	exec   *sltpAwareExecAdapter
+}
+
+func (a *sltpAwareAdapter) PendingOrders(_ context.Context) ([]broker.PendingOrder, error) {
+	return a.orders, nil
+}
+
+func (a *sltpAwareAdapter) ExecutionAdapter() (broker.BrokerExecutionAdapter, error) {
+	return a.exec, nil
+}
+
+type retcodeOverrideClient struct {
+	*stubExecClient
+	forcedRetcode int
+	buyAttempts   int
+}
+
+func (c *retcodeOverrideClient) Buy(_ context.Context, _ string, _ float64, _ mtapi.TradeOptions) (mtapi.TradeResult, error) {
+	c.buyAttempts++
+	return mtapi.TradeResult{Retcode: c.forcedRetcode}, nil
+}
+
+func (c *retcodeOverrideClient) BuyLimit(_ context.Context, _ string, _, _ float64, _ mtapi.TradeOptions) (mtapi.TradeResult, error) {
+	return mtapi.TradeResult{Retcode: c.forcedRetcode, Order: 910001}, nil
+}
+
+// Covers Step 3 pending-order SL/TP safety (preservation when SLTPKnown=true, rejection when false)
+// and extended/ambiguous MT5 retcode mappings.
+func TestDemoExecution_PendingOrderSLTPPreservationAndRetcodes(t *testing.T) {
+	now := time.Now().UTC()
+	spec := broker.SymbolSpec{
+		Name:                  "EURUSD",
+		Digits:                5,
+		Point:                 0.00001,
+		ContractSize:          100000,
+		VolumeUnit:            broker.VolumeUnitLots,
+		MinVolume:             0.01,
+		MaxVolume:             10.0,
+		VolumeStep:            0.01,
+		VolumeLimitsAvailable: true,
+		StopsLevel:            10,
+		StopsLevelAvailable:   true,
+		SpecLoaded:            true,
+	}
+	quote := broker.Quote{Symbol: "EURUSD", Bid: 1.08500, Ask: 1.08520, Digits: 5, Time: now}
+
+	// 1. SLTPKnown=false must reject omitted SL, omitted TP, and both omitted.
+	unknownOrd := broker.PendingOrder{
+		ID: "101", Ticket: 101, Symbol: "EURUSD", Type: broker.OrderTypeBuyLimit,
+		Volume: 0.05, Price: 1.08000, SLTPKnown: false,
+	}
+	for _, tc := range []struct {
+		name string
+		req  broker.ModifyOrderRequest
+	}{
+		{"both_omitted", broker.ModifyOrderRequest{Ticket: 101, Price: ptrF(1.08100)}},
+		{"sl_only", broker.ModifyOrderRequest{Ticket: 101, Price: ptrF(1.08100), SL: ptrF(1.07800)}},
+		{"tp_only", broker.ModifyOrderRequest{Ticket: 101, Price: ptrF(1.08100), TP: ptrF(1.08600)}},
+	} {
+		err := validator.ValidateModifyOrder(tc.req, unknownOrd, spec, quote, true, validator.Config{}, now)
+		if !errors.Is(err, validator.ErrPendingSLTPUnverified) {
+			t.Fatalf("%s: expected ErrPendingSLTPUnverified, got %v", tc.name, err)
+		}
+	}
+
+	// 2. SLTPKnown=true validates preserved stops against modified target price.
+	knownOrd := broker.PendingOrder{
+		ID: "102", Ticket: 102, Symbol: "EURUSD", Type: broker.OrderTypeBuyLimit,
+		Volume: 0.05, Price: 1.08000, SL: 1.07800, TP: 1.08600, SLTPKnown: true,
+	}
+	if err := validator.ValidateModifyOrder(broker.ModifyOrderRequest{Ticket: 102, Price: ptrF(1.07700)}, knownOrd, spec, quote, true, validator.Config{}, now); !errors.Is(err, validator.ErrInvalidStops) {
+		t.Fatalf("expected ErrInvalidStops when new buy_limit price falls below preserved SL, got %v", err)
+	}
+
+	// 3. Engine.ModifyPendingOrder forwards authoritative SL/TP when SLTPKnown=true and omitted.
+	cfg := unlockedDemoConfig(t, []string{"FTMO-Demo:15110022"})
+	eng, err := execution.NewEngine(cfg, cfg.StateEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	baseClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	prof, _ := registry.LookupProfile("FTMO-Demo")
+	baseAdapter, _ := mt5web.NewAdapterWithGate(baseClient, *prof, nil, eng.GateCheck)
+	execSpy := &sltpAwareExecAdapter{}
+	wrapAdapter := &sltpAwareAdapter{
+		BrokerAdapter: baseAdapter,
+		orders:        []broker.PendingOrder{knownOrd},
+		exec:          execSpy,
+	}
+	sc := execution.SessionContext{
+		CallerOwnerUID: "owner-1", SessionOwnerUID: "owner-1", SessionID: "sess-sltp",
+		BrokerID: "ftmo-demo", Server: "FTMO-Demo", AccountID: "15110022",
+		AccountGroup: "demo\\ftmo", Environment: broker.EnvironmentDemo, IsDemo: true,
+	}
+	if _, err := eng.ModifyPendingOrder(context.Background(), sc, wrapAdapter, broker.ModifyOrderRequest{
+		IdempotencyKey: "preserve-1",
+		Ticket:         102,
+		Price:          ptrF(1.08100),
+	}); err != nil {
+		t.Fatalf("expected ModifyPendingOrder with SLTPKnown=true to preserve stops, got %v", err)
+	}
+	if execSpy.lastModify.SL == nil || *execSpy.lastModify.SL != 1.07800 ||
+		execSpy.lastModify.TP == nil || *execSpy.lastModify.TP != 1.08600 {
+		t.Fatalf("expected preserved SL=1.07800 TP=1.08600 forwarded, got sl=%v tp=%v",
+			execSpy.lastModify.SL, execSpy.lastModify.TP)
+	}
+
+	// Explicit 0 clears existing stops when SLTPKnown=true.
+	if _, err := eng.ModifyPendingOrder(context.Background(), sc, wrapAdapter, broker.ModifyOrderRequest{
+		IdempotencyKey: "clear-1",
+		Ticket:         102,
+		SL:             ptrF(0),
+		TP:             ptrF(0),
+	}); err != nil {
+		t.Fatalf("expected explicit 0 clear to succeed, got %v", err)
+	}
+	if execSpy.lastModify.SL == nil || *execSpy.lastModify.SL != 0 ||
+		execSpy.lastModify.TP == nil || *execSpy.lastModify.TP != 0 {
+		t.Fatalf("expected explicit 0 SL/TP forwarded, got sl=%v tp=%v",
+			execSpy.lastModify.SL, execSpy.lastModify.TP)
+	}
+
+	// 4. mt5web.ExecutionAdapter defense-in-depth rejects nil SL or TP directly.
+	directExec, err := baseAdapter.ExecutionAdapter()
+	if err != nil {
+		t.Fatalf("ExecutionAdapter failed: %v", err)
+	}
+	if _, err := directExec.ModifyPendingOrder(context.Background(), broker.ModifyOrderRequest{
+		IdempotencyKey: "direct-nil-sl", Ticket: 102, Price: ptrF(1.08100), TP: ptrF(1.08600),
+	}); !errors.Is(err, broker.ErrInvalidOrder) {
+		t.Fatalf("expected ErrInvalidOrder from mt5web ModifyPendingOrder with nil SL, got %v", err)
+	}
+
+	// 5. Extended retcode text mappings.
+	for code, wantText := range map[int]string{
+		10006: "REJECT",
+		10007: "CANCEL",
+		10017: "TRADE_DISABLED",
+		10027: "CLIENT_DISABLES_AT",
+		10036: "POSITION_CLOSED",
+	} {
+		rcClient := &retcodeOverrideClient{stubExecClient: newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo"), forcedRetcode: code}
+		rcAdapter, _ := mt5web.NewAdapterWithGate(rcClient, *prof, nil, eng.GateCheck)
+		rcExec, _ := rcAdapter.ExecutionAdapter()
+		rep, callErr := rcExec.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+			IdempotencyKey: "rc-" + wantText, Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+		})
+		if !errors.Is(callErr, broker.ErrInvalidOrder) || rep.BrokerCodeText != wantText || rep.Status != broker.ExecutionStatusRejected {
+			t.Fatalf("retcode %d: got status=%s text=%q err=%v, want REJECTED/%q/ErrInvalidOrder",
+				code, rep.Status, rep.BrokerCodeText, callErr, wantText)
+		}
+	}
+
+	// 10008 (PLACED) maps to ACCEPTED for pending orders.
+	placedClient := &retcodeOverrideClient{stubExecClient: newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo"), forcedRetcode: 10008}
+	placedAdapter, _ := mt5web.NewAdapterWithGate(placedClient, *prof, nil, eng.GateCheck)
+	placedExec, _ := placedAdapter.ExecutionAdapter()
+	repPlaced, err := placedExec.PlacePendingOrder(context.Background(), broker.OrderRequest{
+		IdempotencyKey: "rc-placed", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeBuyLimit, Volume: 0.01, Price: 1.08000,
+	})
+	if err != nil || repPlaced.Status != broker.ExecutionStatusAccepted || repPlaced.BrokerCodeText != "PLACED" {
+		t.Fatalf("retcode 10008 pending: got status=%s text=%q err=%v", repPlaced.Status, repPlaced.BrokerCodeText, err)
+	}
+
+	// 6. Ambiguous wire retcodes (0, 10012 TIMEOUT, 10031 CONNECTION) return ErrAmbiguousOutcome and block retry.
+	for _, tc := range []struct {
+		code     int
+		wantText string
+		key      string
+	}{
+		{0, "MISSING_RETCODE", "ambig-rc-0"},
+		{10012, "TIMEOUT", "ambig-rc-10012"},
+		{10031, "CONNECTION", "ambig-rc-10031"},
+	} {
+		rcClient := &retcodeOverrideClient{stubExecClient: newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo"), forcedRetcode: tc.code}
+		rcAdapter, _ := mt5web.NewAdapterWithGate(rcClient, *prof, nil, eng.GateCheck)
+		outcome, callErr := eng.SubmitOrder(context.Background(), sc, rcAdapter, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{
+				IdempotencyKey: tc.key, Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+			},
+		})
+		if !errors.Is(callErr, broker.ErrAmbiguousOutcome) || outcome.Audit.State != audit.StateAmbiguous || outcome.Record.BrokerCodeText != tc.wantText {
+			t.Fatalf("retcode %d: got state=%s text=%q err=%v, want AMBIGUOUS/%q/ErrAmbiguousOutcome",
+				tc.code, outcome.Audit.State, outcome.Record.BrokerCodeText, callErr, tc.wantText)
+		}
+		_, retryErr := eng.SubmitOrder(context.Background(), sc, rcAdapter, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{
+				IdempotencyKey: tc.key, Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+			},
+		})
+		if !errors.Is(retryErr, broker.ErrAmbiguousOutcome) || rcClient.buyAttempts != 1 {
+			t.Fatalf("retcode %d: expected retry blocked with 1 attempt, got attempts=%d err=%v",
+				tc.code, rcClient.buyAttempts, retryErr)
+		}
+	}
+}
+
+func TestDemoExecution_PreVsPostSubmitCancellation(t *testing.T) {
+	cfg := unlockedDemoConfig(t, []string{"FTMO-Demo:15110022"})
+	eng, err := execution.NewEngine(cfg, cfg.StateEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	prof, _ := registry.LookupProfile("FTMO-Demo")
+	sc := execution.SessionContext{
+		CallerOwnerUID: "owner-1", SessionOwnerUID: "owner-1", SessionID: "sess-cancel",
+		BrokerID: "ftmo-demo", Server: "FTMO-Demo", AccountID: "15110022",
+		AccountGroup: "demo\\ftmo", Environment: broker.EnvironmentDemo, IsDemo: true,
+	}
+
+	// 1. Pre-submission canceled context -> REJECTED with ErrInvalidOrder and 0 broker calls.
+	preClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	preAdapter, _ := mt5web.NewAdapterWithGate(preClient, *prof, nil, eng.GateCheck)
+	preExec, err := preAdapter.ExecutionAdapter()
+	if err != nil {
+		t.Fatalf("ExecutionAdapter failed: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	preRep, preErr := preExec.PlaceMarketOrder(canceledCtx, broker.OrderRequest{
+		IdempotencyKey: "cancel-pre-ctx", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+	})
+	if !errors.Is(preErr, broker.ErrInvalidOrder) || !errors.Is(preErr, context.Canceled) || preRep.Status != broker.ExecutionStatusRejected {
+		t.Fatalf("pre-submit canceled ctx: got status=%s err=%v, want REJECTED/ErrInvalidOrder/context.Canceled", preRep.Status, preErr)
+	}
+	if preClient.buyCalls != 0 {
+		t.Fatalf("expected 0 broker Buy calls for pre-canceled ctx, got %d", preClient.buyCalls)
+	}
+
+	// 2. mtapi.ErrNotSubmitted wrapping context.Canceled -> REJECTED (not ambiguous).
+	notSubClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	notSubClient.nextErr = fmt.Errorf("%w: %w", mtapi.ErrNotSubmitted, context.Canceled)
+	notSubAdapter, _ := mt5web.NewAdapterWithGate(notSubClient, *prof, nil, eng.GateCheck)
+	notSubExec, _ := notSubAdapter.ExecutionAdapter()
+	notSubRep, notSubErr := notSubExec.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+		IdempotencyKey: "cancel-not-submitted", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+	})
+	if !errors.Is(notSubErr, broker.ErrInvalidOrder) || !errors.Is(notSubErr, mtapi.ErrNotSubmitted) || notSubRep.Status != broker.ExecutionStatusRejected {
+		t.Fatalf("ErrNotSubmitted canceled: got status=%s err=%v, want REJECTED/ErrInvalidOrder/ErrNotSubmitted", notSubRep.Status, notSubErr)
+	}
+
+	// 3. Post-submission context.Canceled -> AMBIGUOUS with no-blind-retry and idempotency lock.
+	postClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	postClient.nextErr = context.Canceled
+	postAdapter, _ := mt5web.NewAdapterWithGate(postClient, *prof, nil, eng.GateCheck)
+	outcome, postErr := eng.SubmitOrder(context.Background(), sc, postAdapter, execution.SubmitOrderRequest{
+		OrderRequest: broker.OrderRequest{
+			IdempotencyKey: "cancel-post-submit", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+		},
+	})
+	if !errors.Is(postErr, broker.ErrAmbiguousOutcome) || outcome.Audit.State != audit.StateAmbiguous {
+		t.Fatalf("post-submit canceled: got state=%s err=%v, want AMBIGUOUS/ErrAmbiguousOutcome", outcome.Audit.State, postErr)
+	}
+	_, replayErr := eng.SubmitOrder(context.Background(), sc, postAdapter, execution.SubmitOrderRequest{
+		OrderRequest: broker.OrderRequest{
+			IdempotencyKey: "cancel-post-submit", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+		},
+	})
+	if !errors.Is(replayErr, broker.ErrAmbiguousOutcome) || postClient.buyCalls != 1 {
+		t.Fatalf("expected post-submit canceled replay blocked with buyCalls==1, got calls=%d err=%v", postClient.buyCalls, replayErr)
+	}
+
+	// 4. TradeError{Retcode: 0} -> AMBIGUOUS with BrokerCodeText == "MISSING_RETCODE".
+	teClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	teClient.nextErr = &mtapi.TradeError{Retcode: 0, Message: "missing retcode"}
+	teAdapter, _ := mt5web.NewAdapterWithGate(teClient, *prof, nil, eng.GateCheck)
+	teExec, _ := teAdapter.ExecutionAdapter()
+	teRep, teErr := teExec.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+		IdempotencyKey: "te-missing-rc", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+	})
+	if !errors.Is(teErr, broker.ErrAmbiguousOutcome) || teRep.Status != broker.ExecutionStatusAmbiguous || teRep.BrokerCodeText != "MISSING_RETCODE" {
+		t.Fatalf("TradeError{0}: got status=%s text=%q err=%v, want AMBIGUOUS/MISSING_RETCODE/ErrAmbiguousOutcome",
+			teRep.Status, teRep.BrokerCodeText, teErr)
+	}
+}
+
+func TestDemoExecution_PendingOrderAuditFidelity(t *testing.T) {
+	cfg := unlockedDemoConfig(t, []string{"FTMO-Demo:15110022"})
+	eng, err := execution.NewEngine(cfg, cfg.StateEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	baseClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	prof, _ := registry.LookupProfile("FTMO-Demo")
+	baseAdapter, _ := mt5web.NewAdapterWithGate(baseClient, *prof, nil, eng.GateCheck)
+	execSpy := &sltpAwareExecAdapter{}
+	sc := execution.SessionContext{
+		CallerOwnerUID: "owner-1", SessionOwnerUID: "owner-1", SessionID: "sess-audit-sltp",
+		BrokerID: "ftmo-demo", Server: "FTMO-Demo", AccountID: "15110022",
+		AccountGroup: "demo\\ftmo", Environment: broker.EnvironmentDemo, IsDemo: true,
+	}
+
+	// 1. SLTPKnown=true, omitted SL/TP -> effective preserved values & preserved dispositions recorded.
+	knownOrd := broker.PendingOrder{
+		ID: "201", Ticket: 201, Symbol: "EURUSD", Type: broker.OrderTypeBuyLimit,
+		Volume: 0.05, Price: 1.08000, SL: 1.07800, TP: 1.08600, SLTPKnown: true,
+	}
+	knownAdapter := &sltpAwareAdapter{BrokerAdapter: baseAdapter, orders: []broker.PendingOrder{knownOrd}, exec: execSpy}
+	if _, err := eng.ModifyPendingOrder(context.Background(), sc, knownAdapter, broker.ModifyOrderRequest{
+		IdempotencyKey: "audit-preserve-1", Ticket: 201, Price: ptrF(1.08100),
+	}); err != nil {
+		t.Fatalf("ModifyPendingOrder preserve failed: %v", err)
+	}
+	recPres, ok := eng.Ledger().GetRecord("owner-1", "audit-preserve-1")
+	if !ok || recPres.SL == nil || *recPres.SL != 1.07800 || recPres.TP == nil || *recPres.TP != 1.08600 ||
+		recPres.SLDisposition != audit.StopDispositionPreserved || recPres.TPDisposition != audit.StopDispositionPreserved {
+		t.Fatalf("unexpected preserved audit record: ok=%v rec=%+v", ok, recPres)
+	}
+
+	// 2. SLTPKnown=true, explicit SL=0 and TP=1.08700 -> cleared vs set dispositions recorded.
+	if _, err := eng.ModifyPendingOrder(context.Background(), sc, knownAdapter, broker.ModifyOrderRequest{
+		IdempotencyKey: "audit-clear-set-1", Ticket: 201, SL: ptrF(0), TP: ptrF(1.08700),
+	}); err != nil {
+		t.Fatalf("ModifyPendingOrder clear/set failed: %v", err)
+	}
+	recCS, ok := eng.Ledger().GetRecord("owner-1", "audit-clear-set-1")
+	if !ok || recCS.SL == nil || *recCS.SL != 0 || recCS.TP == nil || *recCS.TP != 1.08700 ||
+		recCS.SLDisposition != audit.StopDispositionCleared || recCS.TPDisposition != audit.StopDispositionSet {
+		t.Fatalf("unexpected clear/set audit record: ok=%v rec=%+v", ok, recCS)
+	}
+
+	// 3. SLTPKnown=false, omitted SL with explicit TP=0 -> rejected and marked unknown vs cleared.
+	unknownOrd := broker.PendingOrder{
+		ID: "202", Ticket: 202, Symbol: "EURUSD", Type: broker.OrderTypeBuyLimit,
+		Volume: 0.05, Price: 1.08000, SLTPKnown: false,
+	}
+	unknownAdapter := &sltpAwareAdapter{BrokerAdapter: baseAdapter, orders: []broker.PendingOrder{unknownOrd}, exec: execSpy}
+	_, err = eng.ModifyPendingOrder(context.Background(), sc, unknownAdapter, broker.ModifyOrderRequest{
+		IdempotencyKey: "audit-unknown-1", Ticket: 202, Price: ptrF(1.08100), TP: ptrF(0),
+	})
+	if !errors.Is(err, validator.ErrPendingSLTPUnverified) {
+		t.Fatalf("expected ErrPendingSLTPUnverified, got %v", err)
+	}
+	recUnk, ok := eng.Ledger().GetRecord("owner-1", "audit-unknown-1")
+	if !ok || recUnk.SL != nil || recUnk.TP == nil || *recUnk.TP != 0 ||
+		recUnk.SLDisposition != audit.StopDispositionUnknown || recUnk.TPDisposition != audit.StopDispositionCleared {
+		t.Fatalf("unexpected unknown/cleared audit record: ok=%v rec=%+v", ok, recUnk)
+	}
+}
+
+func TestMt5webAdapter_VolumeLimitsDefenseInDepth(t *testing.T) {
+	cfg := unlockedDemoConfig(t, []string{"FTMO-Demo:15110022"})
+	eng, err := execution.NewEngine(cfg, cfg.StateEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	prof, _ := registry.LookupProfile("FTMO-Demo")
+
+	// 1. Missing authoritative volume limits -> market, pending, and partial close fail closed; full close succeeds.
+	noLimClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	symNoLim := noLimClient.symbols["EURUSD"]
+	symNoLim.MinVolume, symNoLim.MaxVolume, symNoLim.VolumeStep = 0, 0, 0
+	noLimClient.symbols["EURUSD"] = symNoLim
+	noLimClient.positions = []mtapi.Position{{Ticket: 7001, Symbol: "EURUSD", Type: mtapi.TypeBuy, Volume: 0.05, Price: 1.08500}}
+	noLimAdapter, _ := mt5web.NewAdapterWithGate(noLimClient, *prof, nil, eng.GateCheck)
+	noLimExec, _ := noLimAdapter.ExecutionAdapter()
+
+	if _, err := noLimExec.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+		IdempotencyKey: "nolim-mkt", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01,
+	}); !errors.Is(err, broker.ErrInvalidOrder) {
+		t.Fatalf("expected PlaceMarketOrder fail closed when volume limits unavailable, got %v", err)
+	}
+	if _, err := noLimExec.PlacePendingOrder(context.Background(), broker.OrderRequest{
+		IdempotencyKey: "nolim-pend", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeBuyLimit, Volume: 0.01, Price: 1.08000,
+	}); !errors.Is(err, broker.ErrInvalidOrder) {
+		t.Fatalf("expected PlacePendingOrder fail closed when volume limits unavailable, got %v", err)
+	}
+	if _, err := noLimExec.ClosePosition(context.Background(), broker.ClosePositionRequest{
+		IdempotencyKey: "nolim-partial", Ticket: 7001, Symbol: "EURUSD", Volume: ptrF(0.02),
+	}); !errors.Is(err, broker.ErrInvalidOrder) {
+		t.Fatalf("expected partial ClosePosition fail closed when volume limits unavailable, got %v", err)
+	}
+	if rep, err := noLimExec.ClosePosition(context.Background(), broker.ClosePositionRequest{
+		IdempotencyKey: "nolim-full", Ticket: 7001, Symbol: "EURUSD", Volume: nil,
+	}); err != nil || rep.Status != broker.ExecutionStatusFilled {
+		t.Fatalf("expected full ClosePosition to succeed without volume limits, got status=%s err=%v", rep.Status, err)
+	}
+
+	// 2. Authoritative volume limits present -> reject below min, above max, unaligned step, negative close volume; accept valid partial close resolving symbol.
+	limClient := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	limClient.positions = []mtapi.Position{{Ticket: 7002, Symbol: "EURUSD", Type: mtapi.TypeBuy, Volume: 0.10, Price: 1.08500}}
+	limAdapter, _ := mt5web.NewAdapterWithGate(limClient, *prof, nil, eng.GateCheck)
+	limExec, _ := limAdapter.ExecutionAdapter()
+
+	for _, badVol := range []float64{0.005, 0.015, 10.5} {
+		if _, err := limExec.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+			IdempotencyKey: "lim-bad-mkt", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: badVol,
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("market vol=%.4f: expected ErrInvalidOrder, got %v", badVol, err)
+		}
+		if _, err := limExec.ClosePosition(context.Background(), broker.ClosePositionRequest{
+			IdempotencyKey: "lim-bad-part", Ticket: 7002, Symbol: "EURUSD", Volume: ptrF(badVol),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("partial close vol=%.4f: expected ErrInvalidOrder, got %v", badVol, err)
+		}
+	}
+	if _, err := limExec.ClosePosition(context.Background(), broker.ClosePositionRequest{
+		IdempotencyKey: "lim-neg-close", Ticket: 7002, Symbol: "EURUSD", Volume: ptrF(-0.01),
+	}); !errors.Is(err, broker.ErrInvalidOrder) {
+		t.Fatalf("negative close volume: expected ErrInvalidOrder, got %v", err)
+	}
+	// Valid partial close with empty Symbol resolves EURUSD via Positions and passes step validation.
+	if rep, err := limExec.ClosePosition(context.Background(), broker.ClosePositionRequest{
+		IdempotencyKey: "lim-ok-part", Ticket: 7002, Volume: ptrF(0.04),
+	}); err != nil || rep.Status != broker.ExecutionStatusFilled || rep.Symbol != "EURUSD" {
+		t.Fatalf("valid partial close failed: status=%s symbol=%q err=%v", rep.Status, rep.Symbol, err)
 	}
 }

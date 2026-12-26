@@ -185,6 +185,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("POST /api/mt5/sessions/heartbeat", s.handleSessionHeartbeat)
 	mux.HandleFunc("GET /api/mt5/sessions", s.handleSessionsList)
 	mux.HandleFunc("GET /api/mt5/sessions/{id}/status", s.handleSessionStatus)
+	mux.HandleFunc("GET /api/mt5/sessions/{id}/intelligence", s.handleSessionIntelligence)
 	mux.HandleFunc("POST /api/mt5/sessions/{id}/disconnect", s.handleSessionDisconnect)
 	mux.HandleFunc("POST /api/mt5/sessions/{id}/reconnect", s.handleSessionReconnect)
 
@@ -532,6 +533,29 @@ func (s *Service) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Service) handleSessionIntelligence(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if ownerUID == "" || sessionID == "" {
+		writeError(w, http.StatusBadRequest, "owner UID and session ID are required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	info, err := s.sessions.GetSessionStatus(ctx, ownerUID, sessionID)
+	if err != nil {
+		writeSessionLookupErr(w, err)
+		return
+	}
+	if info.Account == nil || info.Account.Intelligence == nil {
+		writeError(w, http.StatusNotFound, "account intelligence snapshot not available for this session")
+		return
+	}
+	writeJSON(w, http.StatusOK, info.Account.Intelligence)
 }
 
 func (s *Service) handleSessionDisconnect(w http.ResponseWriter, r *http.Request) {

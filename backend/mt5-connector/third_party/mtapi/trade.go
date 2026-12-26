@@ -521,6 +521,20 @@ func (c *Client) learnExecAction(symbol string, action uint32) {
 	c.stateMu.Unlock()
 }
 
+// isUnambiguousNoExecution reports whether a trade result carries no order,
+// deal, position, or filled volume identifiers, ensuring retries/fallbacks
+// can never duplicate a partially or fully executed broker action.
+func isUnambiguousNoExecution(res TradeResult) bool {
+	return res.Order == 0 && res.Deal == 0 && res.Position == 0 && res.RawVolume == 0
+}
+
+// isAuthoritativeExecModeResult reports whether a trade retcode proves the
+// broker accepted/confirmed the execution mode (never REQUOTE, TIMEOUT,
+// CONNECTION, missing retcode, or rejection).
+func isAuthoritativeExecModeResult(retcode int) bool {
+	return retcode == RetcodeDone || retcode == RetcodeDonePartial
+}
+
 // runMarketTrade executes one market-family operation (open, close,
 // partial close), handling the two behaviors live servers exhibit
 // that the reference — validated only on a market-execution
@@ -534,7 +548,7 @@ func (c *Client) learnExecAction(symbol string, action uint32) {
 func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, bool)) (TradeResult, error) {
 	action, mayFallback := c.marketAction(symbol)
 	res, err := c.tradeWithRequoteRetry(ctx, symbol, action, build, priceFor)
-	if err != nil || !mayFallback || res.Retcode != RetcodeInvalid {
+	if err != nil || !mayFallback || res.Retcode != RetcodeInvalid || !isUnambiguousNoExecution(res) {
 		return res, err
 	}
 	var other uint32 = wire.TradeMarket
@@ -542,7 +556,7 @@ func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(a
 		other = wire.TradeInstant
 	}
 	res, err = c.tradeWithRequoteRetry(ctx, symbol, other, build, priceFor)
-	if err == nil && res.Retcode != RetcodeInvalid {
+	if err == nil && isAuthoritativeExecModeResult(res.Retcode) {
 		c.learnExecAction(symbol, other)
 	}
 	return res, err
@@ -550,7 +564,9 @@ func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(a
 
 // tradeWithRequoteRetry submits one market operation with a fixed
 // trade action, resubmitting with a refreshed quote after requotes
-// (retcode 10004: nothing executed, the price simply moved).
+// (retcode 10004: nothing executed, the price simply moved). Any
+// result carrying execution identifiers or occurring when
+// DisableRequoteRetry is enabled is returned immediately without retry.
 func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, action uint32, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, bool)) (TradeResult, error) {
 	var usedQuoteTime time.Time
 	for attempt := 0; ; attempt++ {
@@ -566,9 +582,9 @@ func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, actio
 				select {
 				case <-time.After(50 * time.Millisecond):
 				case <-ctx.Done():
-					return TradeResult{}, ctx.Err()
+					return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, ctx.Err())
 				case <-c.done:
-					return TradeResult{}, ErrClosed
+					return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, ErrClosed)
 				}
 			}
 		}
@@ -580,7 +596,11 @@ func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, actio
 			return TradeResult{}, fmt.Errorf("%w: %s", ErrNoQuote, symbol)
 		}
 		res, err := c.doTrade(ctx, build(action, price))
-		if err != nil || res.Retcode != RetcodeRequote || attempt >= maxRequoteRetries {
+		if err != nil ||
+			res.Retcode != RetcodeRequote ||
+			!isUnambiguousNoExecution(res) ||
+			c.cfg.DisableRequoteRetry ||
+			attempt >= maxRequoteRetries {
 			return res, err
 		}
 	}
@@ -597,7 +617,7 @@ func (c *Client) sendTrade(ctx context.Context, op []byte) (TradeResult, error) 
 
 	release, err := c.acquireSlot(ctx, wire.CmdTrade)
 	if err != nil {
-		return TradeResult{}, err
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
 	}
 	defer release()
 
@@ -628,7 +648,7 @@ drain:
 	// mid-flight the outcome is unknown and reported as such.
 	sess, err := c.waitSession(ctx)
 	if err != nil {
-		return TradeResult{}, err
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
 	}
 	if err := c.sendEncryptedOn(sess, wire.CmdTrade, op); err != nil {
 		return TradeResult{}, err

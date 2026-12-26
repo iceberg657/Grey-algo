@@ -47,6 +47,66 @@ export interface Mt5OrderSnapshot {
   placedAt?: string;
 }
 
+export type MetricStatus = 'VERIFIED' | 'UNVERIFIED' | 'UNAVAILABLE' | 'STALE';
+
+export interface AccountMetric {
+  value: number | null;
+  status: MetricStatus;
+  availability: boolean;
+  source: string;
+  currency?: string;
+  lastUpdatedAt: string;
+  isZero: boolean;
+  note?: string;
+}
+
+export interface ReconciliationIssue {
+  code: string;
+  severity: 'CRITICAL' | 'WARNING' | 'INFO' | string;
+  message: string;
+  detectedAt: string;
+}
+
+export interface ReconciliationReport {
+  reconciled: boolean;
+  snapshotFreshnessSec: number;
+  isStale: boolean;
+  inconsistentSnapshot: boolean;
+  discrepancyNotes?: string[];
+  issues?: ReconciliationIssue[];
+  positionsChecked: number;
+  ordersChecked: number;
+  reconciledAt: string;
+}
+
+export interface AccountIntelligenceSnapshot {
+  brokerId: string;
+  server: string;
+  accountId: string;
+  accountMasked: string;
+  environment: 'demo' | 'live' | string;
+  brokerProfile: string;
+  schemaProfile: string;
+  snapshotTimestamp: string;
+  fromCache: boolean;
+  balance: AccountMetric;
+  equity: AccountMetric;
+  credit: AccountMetric;
+  floatingPL: AccountMetric;
+  usedMargin: AccountMetric;
+  freeMargin: AccountMetric;
+  marginLevel: AccountMetric;
+  currency: string;
+  leverage: number;
+  openPositionsCount: number;
+  positionsLoaded: boolean;
+  positionsTimestamp?: string | null;
+  pendingOrdersCount: number;
+  ordersLoaded: boolean;
+  ordersTimestamp?: string | null;
+  reconciliation: ReconciliationReport;
+}
+
 export interface Mt5AccountSnapshot {
   login: number;
   balance: number;
@@ -79,6 +139,7 @@ export interface Mt5AccountSnapshot {
   ordersLoaded: boolean;
   positions?: Mt5PositionSnapshot[];
   orders?: Mt5OrderSnapshot[];
+  intelligence?: AccountIntelligenceSnapshot | null;
 }
 
 export interface Mt5SessionInfo {
@@ -107,6 +168,7 @@ export interface Mt5SessionInfo {
   createdAt: string;
   updatedAt: string;
   account?: Mt5AccountSnapshot | null;
+  intelligence?: AccountIntelligenceSnapshot | null;
 }
 
 export interface Mt5SessionListResponse {
@@ -852,6 +914,21 @@ export async function getMt5SessionStatus(
   }
   return authedMt5Fetch<Mt5SessionInfo>(
     `/api/mt5/sessions/${encodeURIComponent(cleanId)}/status`,
+    { method: 'GET' },
+    deps
+  );
+}
+
+export async function getMt5AccountIntelligence(
+  sessionId: string,
+  deps?: Mt5ApiClientDeps
+): Promise<AccountIntelligenceSnapshot> {
+  const cleanId = sessionId.trim();
+  if (!cleanId) {
+    throw new Mt5ApiError('Session ID is required.', 400, 'INVALID_INPUT');
+  }
+  return authedMt5Fetch<AccountIntelligenceSnapshot>(
+    `/api/mt5/sessions/${encodeURIComponent(cleanId)}/intelligence`,
     { method: 'GET' },
     deps
   );

@@ -51,6 +51,28 @@ jobs:
         working-directory: backend/mt5-connector
         run: go build ./...
 
+      - name: Verify gofmt on nested mtapi module
+        working-directory: backend/mt5-connector/third_party/mtapi
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files in third_party/mtapi are not properly formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet (third_party/mtapi)
+        working-directory: backend/mt5-connector/third_party/mtapi
+        run: go vet ./...
+
+      - name: Run go test (third_party/mtapi)
+        working-directory: backend/mt5-connector/third_party/mtapi
+        run: go test -v ./...
+
+      - name: Run go build (third_party/mtapi)
+        working-directory: backend/mt5-connector/third_party/mtapi
+        run: go build ./...
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 

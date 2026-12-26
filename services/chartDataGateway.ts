@@ -1,19 +1,11 @@
 import { fetchBiQuoteOhlc, fetchBiQuoteQuote } from './biquoteService';
 import { biquoteSignalR } from './biquoteSignalRManager';
-import {
-  clearStoredCTraderTokens,
-  isCTraderTokenNearExpiry,
-  isSyntheticChartSymbolBlocked,
-  persistRefreshedCTraderTokens,
-  readStoredCTraderAuth,
-  refreshCTraderAccessToken,
-} from './chartInstrumentCatalog';
+import { isCryptoChartSymbol, isSyntheticChartSymbolBlocked } from './chartInstrumentCatalog';
 import {
   CHART_TIMEFRAMES,
   type ChartCandle,
   type ChartDataSourceType,
   type ChartFeedStatus,
-  type ChartHistoricalTick,
   type ChartMarketProvider,
   type ChartTimeframeId,
 } from '../types/charting';
@@ -93,7 +85,7 @@ function normalizeCandleArray(raw: any[]): ChartCandle[] {
 }
 
 /**
- * Fetches historical OHLC candles strictly from the selected charting provider ('ctrader' default, or 'biquote').
+ * Fetches historical OHLC candles strictly from the selected charting provider ('oanda' default, or 'biquote').
  * Rejects Deriv synthetic indices cleanly.
  */
 export async function fetchChartHistoricalCandles(options: {
@@ -119,6 +111,52 @@ export async function fetchChartHistoricalCandles(options: {
 
   const tf = getTimeframeSpec(timeframe);
 
+  if (provider === 'oanda' && isCryptoChartSymbol(symbol)) {
+    const url = new URL('/api/binance/candles', window.location.origin);
+    url.searchParams.set('symbol', symbol);
+    url.searchParams.set('period', tf.ctraderPeriod);
+    if (count !== undefined) url.searchParams.set('count', String(count));
+    if (fromTimestampMs !== undefined) url.searchParams.set('fromTimestamp', String(Math.floor(fromTimestampMs)));
+    if (toTimestampMs !== undefined) url.searchParams.set('toTimestamp', String(Math.floor(toTimestampMs)));
+    if (months !== undefined) url.searchParams.set('months', String(months));
+
+    try {
+      const response = await fetch(url.toString(), { signal: AbortSignal.timeout(25000) });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return {
+          candles: [],
+          source: 'unavailable',
+          volumeAvailable: false,
+          hasMore: false,
+          earliestEpoch: null,
+          error: payload?.error || `Binance crypto candles returned HTTP ${response.status}`,
+        };
+      }
+
+      const candles = normalizeCandleArray(Array.isArray(payload?.candles) ? payload.candles : []);
+      return {
+        candles,
+        source: 'binance',
+        volumeAvailable: Boolean(payload?.volumeAvailable ?? candles.some((c) => (c.volume || 0) > 0)),
+        hasMore: Boolean(payload?.hasMore),
+        earliestEpoch: candles.length > 0 ? candles[0].time : null,
+        digits: Number.isFinite(Number(payload?.digits)) ? Number(payload.digits) : undefined,
+        pipPosition: Number.isFinite(Number(payload?.pipPosition)) ? Number(payload.pipPosition) : undefined,
+        lotSize: Number.isFinite(Number(payload?.lotSize)) ? Number(payload.lotSize) : undefined,
+      };
+    } catch (err: any) {
+      return {
+        candles: [],
+        source: 'unavailable',
+        volumeAvailable: false,
+        hasMore: false,
+        earliestEpoch: null,
+        error: err?.message || 'Unable to connect to Binance public crypto market data.',
+      };
+    }
+  }
+
   if (provider === 'biquote') {
     if (!tf.biquoteInterval) {
       return {
@@ -127,7 +165,7 @@ export async function fetchChartHistoricalCandles(options: {
         volumeAvailable: false,
         hasMore: false,
         earliestEpoch: null,
-        error: `Timeframe ${tf.label} is not supported by BiQuote OHLC. Switch to cTrader or select 1m/5m/15m/30m/1H/4H/1D.`,
+        error: `Timeframe ${tf.label} is not supported by BiQuote OHLC. Switch to OANDA or select 1m/5m/15m/30m/1H/4H/1D.`,
       };
     }
     try {
@@ -167,45 +205,17 @@ export async function fetchChartHistoricalCandles(options: {
     }
   }
 
-  // Primary Default Provider: cTrader
-  const runCTraderTrendbarsRequest = async (retried = false): Promise<ChartHistoryResponse> => {
-    let auth = readStoredCTraderAuth();
-    if (!retried && auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
-      await refreshCTraderAccessToken();
-      auth = readStoredCTraderAuth();
-    }
-
-    const url = new URL('/api/ctrader/trendbars', window.location.origin);
+    const url = new URL('/api/oanda/candles', window.location.origin);
     url.searchParams.set('symbol', symbol);
     url.searchParams.set('period', tf.ctraderPeriod);
-    if (auth.accountId) url.searchParams.set('accountId', auth.accountId);
-    if (auth.environment) url.searchParams.set('environment', auth.environment);
-    if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
-    if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
     if (count !== undefined) url.searchParams.set('count', String(count));
     if (fromTimestampMs !== undefined) url.searchParams.set('fromTimestamp', String(Math.floor(fromTimestampMs)));
     if (toTimestampMs !== undefined) url.searchParams.set('toTimestamp', String(Math.floor(toTimestampMs)));
     if (months !== undefined) url.searchParams.set('months', String(months));
 
-    const headers: Record<string, string> = {};
-    if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
-    if (auth.refreshToken) headers['X-cTrader-Refresh-Token'] = auth.refreshToken;
-
     try {
-      const response = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(22000) });
+      const response = await fetch(url.toString(), { signal: AbortSignal.timeout(25000) });
       const payload = await response.json().catch(() => ({}));
-      if (payload?.refreshedTokens?.accessToken) {
-        persistRefreshedCTraderTokens(payload.refreshedTokens);
-      }
-
-      if (response.status === 401 && payload?.tokenExpired && !retried) {
-        const renewed = await refreshCTraderAccessToken(true);
-        if (renewed) {
-          return runCTraderTrendbarsRequest(true);
-        }
-        if (auth.token) clearStoredCTraderTokens();
-      }
-
       if (!response.ok) {
         return {
           candles: [],
@@ -213,15 +223,15 @@ export async function fetchChartHistoricalCandles(options: {
           volumeAvailable: false,
           hasMore: false,
           earliestEpoch: null,
-          needsAuth: response.status === 401 || response.status === 400 || Boolean(payload?.needsAuth),
-          error: payload?.error || `cTrader trendbars returned HTTP ${response.status}`,
+          needsAuth: response.status === 401 || response.status === 503 || Boolean(payload?.needsAuth),
+          error: payload?.error || `OANDA candles returned HTTP ${response.status}`,
         };
       }
 
       const candles = normalizeCandleArray(Array.isArray(payload?.candles) ? payload.candles : []);
       return {
         candles,
-        source: 'ctrader',
+        source: 'oanda',
         volumeAvailable: Boolean(payload?.volumeAvailable ?? candles.some((c) => (c.volume || 0) > 0)),
         hasMore: Boolean(payload?.hasMore),
         earliestEpoch: candles.length > 0 ? candles[0].time : null,
@@ -236,76 +246,9 @@ export async function fetchChartHistoricalCandles(options: {
         volumeAvailable: false,
         hasMore: false,
         earliestEpoch: null,
-        error: err?.message || 'Unable to connect to cTrader historical data gateway.',
+        error: err?.message || 'Unable to connect to OANDA v20 historical gateway.',
       };
     }
-  };
-
-  return runCTraderTrendbarsRequest(false);
-}
-
-/**
- * Fetches historical ticks via cTrader ProtoOAGetTickDataReq for tick-level Bar Replay.
- */
-export async function fetchChartHistoricalTicks(options: {
-  symbol: string;
-  fromTimestampMs: number;
-  toTimestampMs: number;
-  type?: 'BID' | 'ASK';
-}): Promise<{ ticks: ChartHistoricalTick[]; digits?: number; needsAuth?: boolean; error?: string }> {
-  const { symbol, fromTimestampMs, toTimestampMs, type = 'BID' } = options;
-
-  const runRequest = async (retried = false): Promise<{ ticks: ChartHistoricalTick[]; digits?: number; needsAuth?: boolean; error?: string }> => {
-    let auth = readStoredCTraderAuth();
-    if (!retried && auth.token && isCTraderTokenNearExpiry(auth.tokenExpiry) && auth.refreshToken) {
-      await refreshCTraderAccessToken();
-      auth = readStoredCTraderAuth();
-    }
-
-    const url = new URL('/api/ctrader/ticks', window.location.origin);
-    url.searchParams.set('symbol', symbol);
-    url.searchParams.set('type', type);
-    url.searchParams.set('fromTimestamp', String(Math.floor(fromTimestampMs)));
-    url.searchParams.set('toTimestamp', String(Math.floor(toTimestampMs)));
-    if (auth.accountId) url.searchParams.set('accountId', auth.accountId);
-    if (auth.environment) url.searchParams.set('environment', auth.environment);
-    if (auth.clientId) url.searchParams.set('clientId', auth.clientId);
-    if (auth.clientSecret) url.searchParams.set('clientSecret', auth.clientSecret);
-
-    const headers: Record<string, string> = {};
-    if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
-    if (auth.refreshToken) headers['X-cTrader-Refresh-Token'] = auth.refreshToken;
-
-    try {
-      const res = await fetch(url.toString(), { headers, signal: AbortSignal.timeout(18000) });
-      const data = await res.json().catch(() => ({}));
-      if (data?.refreshedTokens?.accessToken) {
-        persistRefreshedCTraderTokens(data.refreshedTokens);
-      }
-
-      if (res.status === 401 && data?.tokenExpired && !retried) {
-        const renewed = await refreshCTraderAccessToken(true);
-        if (renewed) {
-          return runRequest(true);
-        }
-        if (auth.token) clearStoredCTraderTokens();
-      }
-
-      if (!res.ok) {
-        return {
-          ticks: [],
-          needsAuth: res.status === 401 || Boolean(data?.needsAuth),
-          error: data?.error || `Tick history HTTP ${res.status}`,
-        };
-      }
-      const ticks: ChartHistoricalTick[] = Array.isArray(data?.ticks) ? data.ticks : [];
-      return { ticks, digits: Number.isFinite(Number(data?.digits)) ? Number(data.digits) : undefined };
-    } catch (err: any) {
-      return { ticks: [], error: err?.message || 'Failed to fetch historical tick data.' };
-    }
-  };
-
-  return runRequest(false);
 }
 
 export interface ChartLiveSessionController {
@@ -447,36 +390,27 @@ export function startChartLiveFeed(options: {
 
   const cleanupCallbacks: Array<() => void> = [];
 
-  if (provider === 'ctrader') {
+  if (provider === 'oanda' && isCryptoChartSymbol(symbol)) {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let reconnectAttempt = 0;
-    let authFailed = false;
-    let attemptedWsRefresh = false;
 
     const connectWs = () => {
-      if (destroyed || authFailed) return;
+      if (destroyed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${proto}//${window.location.host}/ws/ctrader`);
+      const socket = new WebSocket(`${proto}//${window.location.host}/ws/binance`);
       ws = socket;
 
       socket.onopen = () => {
-        if (destroyed || authFailed) {
+        if (destroyed) {
           socket.close();
           return;
         }
-        const auth = readStoredCTraderAuth();
         socket.send(
           JSON.stringify({
             type: 'subscribe',
             symbol,
             period: spec.ctraderPeriod,
-            token: auth.token || undefined,
-            refreshToken: auth.refreshToken || undefined,
-            accountId: auth.accountId || undefined,
-            environment: auth.environment || undefined,
-            clientId: auth.clientId || undefined,
-            clientSecret: auth.clientSecret || undefined,
           })
         );
       };
@@ -490,16 +424,11 @@ export function startChartLiveFeed(options: {
           return;
         }
 
-        if (msg?.refreshedTokens?.accessToken) {
-          persistRefreshedCTraderTokens(msg.refreshedTokens);
-        }
-
-        if (msg.type === 'subscribed' || (msg.type === 'status' && msg.status === 'CONNECTED')) {
+        if (msg.type === 'subscribed') {
           reconnectAttempt = 0;
-          attemptedWsRefresh = false;
           if (hadDisconnect) {
             hadDisconnect = false;
-            fetchChartHistoricalCandles({ provider: 'ctrader', symbol, timeframe, count: 80 }).then((res) => {
+            fetchChartHistoricalCandles({ provider, symbol, timeframe, count: 80 }).then((res) => {
               if (!destroyed && res.candles.length > 0) {
                 lastCandle = { ...res.candles[res.candles.length - 1] };
                 onGapRecovery(res.candles);
@@ -517,28 +446,100 @@ export function startChartLiveFeed(options: {
         }
 
         if (msg.type === 'error') {
-          if (msg.needsAuth || msg.tokenExpired) {
-            if (!attemptedWsRefresh) {
-              attemptedWsRefresh = true;
-              refreshCTraderAccessToken(true).then((renewed) => {
-                if (destroyed) return;
-                if (renewed) {
-                  try {
-                    socket.close();
-                  } catch {}
-                  return;
-                }
-                authFailed = true;
-                clearStoredCTraderTokens();
-                onStatusChange('AUTH_REQUIRED');
-                try {
-                  socket.close();
-                } catch {}
-              });
-              return;
-            }
+          onStatusChange('RECONNECTING');
+          return;
+        }
+
+        if (msg.type === 'spot') {
+          onStatusChange('LIVE');
+          const price = Number(msg.mid ?? msg.bid ?? msg.ask);
+          const epochSec = Math.floor(Number(msg.timestamp || Date.now()) / 1000);
+          applySpotTick(price, epochSec, 'binance', 'LIVE', msg.bid, msg.ask, msg.spread);
+        } else if (msg.type === 'trendbar' && msg.candle) {
+          onStatusChange('LIVE');
+          applyLiveTrendbar(msg.candle as ChartCandle, 'binance');
+        }
+      };
+
+      socket.onclose = () => {
+        if (destroyed) return;
+        hadDisconnect = true;
+        onStatusChange('RECONNECTING');
+        const delays = [1500, 3000, 5000, 10000, 20000];
+        const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connectWs, delay);
+      };
+
+      socket.onerror = () => {};
+    };
+
+    connectWs();
+
+    cleanupCallbacks.push(() => {
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'unsubscribe' }));
+          }
+          ws.close();
+        } catch {}
+        ws = null;
+      }
+    });
+  } else if (provider === 'oanda') {
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+    let authFailed = false;
+
+    const connectWs = () => {
+      if (destroyed || authFailed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${proto}//${window.location.host}/ws/oanda`);
+      ws = socket;
+
+      socket.onopen = () => {
+        if (destroyed || authFailed) {
+          socket.close();
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            type: 'subscribe',
+            symbol,
+          })
+        );
+      };
+
+      socket.onmessage = (evt) => {
+        if (destroyed) return;
+        let msg: any;
+        try {
+          msg = JSON.parse(evt.data);
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'subscribed') {
+          reconnectAttempt = 0;
+          if (hadDisconnect) {
+            hadDisconnect = false;
+            fetchChartHistoricalCandles({ provider: 'oanda', symbol, timeframe, count: 80 }).then((res) => {
+              if (!destroyed && res.candles.length > 0) {
+                lastCandle = { ...res.candles[res.candles.length - 1] };
+                onGapRecovery(res.candles);
+              }
+            });
+          }
+          onStatusChange('LIVE');
+          return;
+        }
+
+        if (msg.type === 'error') {
+          if (msg.needsAuth) {
             authFailed = true;
-            clearStoredCTraderTokens();
             onStatusChange('AUTH_REQUIRED');
             try {
               socket.close();
@@ -551,12 +552,9 @@ export function startChartLiveFeed(options: {
 
         if (msg.type === 'spot') {
           onStatusChange('LIVE');
-          const price = Number(msg.bid ?? msg.mid ?? msg.ask);
+          const price = Number(msg.mid ?? msg.bid ?? msg.ask);
           const epochSec = Math.floor(Number(msg.timestamp || Date.now()) / 1000);
-          applySpotTick(price, epochSec, 'ctrader', 'LIVE', msg.bid, msg.ask, msg.spread);
-        } else if (msg.type === 'trendbar' && msg.candle) {
-          onStatusChange('LIVE');
-          applyLiveTrendbar(msg.candle as ChartCandle, 'ctrader');
+          applySpotTick(price, epochSec, 'oanda', 'LIVE', msg.bid, msg.ask, msg.spread);
         }
       };
 
@@ -570,9 +568,7 @@ export function startChartLiveFeed(options: {
         reconnectTimer = window.setTimeout(connectWs, delay);
       };
 
-      socket.onerror = () => {
-        // Closed handler triggers reconnect cleanly unless authFailed
-      };
+      socket.onerror = () => {};
     };
 
     connectWs();

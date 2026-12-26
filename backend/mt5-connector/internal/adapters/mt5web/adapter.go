@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/voorz/mtapi"
+	"greyalpha/backend/mt5-connector/internal/account"
 	"greyalpha/backend/mt5-connector/internal/broker"
 	"greyalpha/backend/mt5-connector/internal/registry"
 )
 
-const tradingSessionsNote = "Unavailable — MT5 WebTerminal SymbolSpec trading session schedules are not decoded by the connector protocol."
+const (
+	tradingSessionsNote = "Unavailable — MT5 WebTerminal SymbolSpec trading session schedules are not decoded by the connector protocol."
+	specMetadataNote    = "MT5 WebTerminal cmd-17/cmd-18 does not decode verified offsets for stopsLevel, freezeLevel, executionMode, supportedFillingModes, or volume limits when absent from the broker symbol record."
+)
 
 // ClientSurface mirrors the read-only subset of connector.AccountClient without introducing
 // a package cycle or altering existing connector test stubs.
@@ -131,6 +135,77 @@ func (a *Adapter) Account(ctx context.Context) (broker.NormalizedAccount, error)
 		server = a.ServerName()
 	}
 
+	now := time.Now().UTC()
+	var posInputs []account.PositionInput
+	positionsLoaded := false
+	var posFetchedAt time.Time
+	if positions, err := a.client.Positions(ctx); err == nil {
+		positionsLoaded = true
+		posFetchedAt = time.Now().UTC()
+		posInputs = make([]account.PositionInput, 0, len(positions))
+		for _, p := range positions {
+			side := "buy"
+			if p.Type == mtapi.TypeSell {
+				side = "sell"
+			}
+			posInputs = append(posInputs, account.PositionInput{
+				Ticket:     p.Ticket,
+				Symbol:     p.Symbol,
+				Side:       side,
+				Volume:     p.Volume,
+				OpenPrice:  p.Price,
+				Profit:     p.Profit,
+				Swap:       p.Swap,
+				Commission: p.Commission,
+				OpenedAt:   p.Time,
+			})
+		}
+	}
+
+	var ordInputs []account.OrderInput
+	ordersLoaded := false
+	var ordFetchedAt time.Time
+	if orders, err := a.client.Orders(ctx); err == nil {
+		ordersLoaded = true
+		ordFetchedAt = time.Now().UTC()
+		ordInputs = make([]account.OrderInput, 0, len(orders))
+		for _, o := range orders {
+			ordInputs = append(ordInputs, account.OrderInput{
+				Ticket:   o.Ticket,
+				Symbol:   o.Symbol,
+				Volume:   o.Volume,
+				Price:    o.Price,
+				PlacedAt: o.Time,
+			})
+		}
+	}
+
+	intel := account.BuildIntelligence(account.DecodeInput{
+		BrokerID:           a.profile.BrokerID,
+		Server:             server,
+		AccountID:          strconv.FormatInt(acct.Login, 10),
+		Environment:        string(a.profile.Environment),
+		BrokerProfile:      a.profile.BrokerID,
+		SchemaProfile:      a.profile.AccountSchemaProfile,
+		RawBalance:         acct.Balance,
+		RawCredit:          acct.Credit,
+		RawEquity:          acct.Equity,
+		RawEquityProvided:  acct.RawEquityProvided,
+		RawProfit:          acct.Profit,
+		RawMargin:          acct.Margin,
+		Currency:           acct.Currency,
+		Group:              acct.Group,
+		Leverage:           acct.Leverage,
+		AccountFetchedAt:   now,
+		FromCache:          fromCache,
+		Positions:          posInputs,
+		PositionsLoaded:    positionsLoaded,
+		PositionsFetchedAt: posFetchedAt,
+		Orders:             ordInputs,
+		OrdersLoaded:       ordersLoaded,
+		OrdersFetchedAt:    ordFetchedAt,
+	})
+
 	return broker.NormalizedAccount{
 		BrokerID:                a.profile.BrokerID,
 		Protocol:                broker.ProtocolMT5WebTerminal,
@@ -156,8 +231,9 @@ func (a *Adapter) Account(ctx context.Context) (broker.NormalizedAccount, error)
 		FloatingProfit:          acct.Profit,
 		FloatingProfitAvailable: false,
 		FromCache:               fromCache,
-		FetchedAt:               time.Now().UTC(),
+		FetchedAt:               now,
 		TelemetryNote:           "Raw cmd-3 account values are preserved without synthesis. Equity synthesis is disabled (equityAvailable=false when raw field 4 is 0/absent). Credit, FloatingProfit, and Margin are marked unavailable pending offset verification; FreeMargin and MarginLevel are not decoded by AccountSchema.",
+		Intelligence:            &intel,
 	}, nil
 }
 
@@ -446,6 +522,11 @@ func (a *Adapter) ExecutionAdapter() (broker.BrokerExecutionAdapter, error) {
 }
 
 func toSymbolSpec(sym mtapi.Symbol) broker.SymbolSpec {
+	minVol := mtapi.VolumeToLots(sym.MinVolume)
+	maxVol := mtapi.VolumeToLots(sym.MaxVolume)
+	stepVol := mtapi.VolumeToLots(sym.VolumeStep)
+	volumeLimitsAvailable := sym.MinVolume > 0 && sym.MaxVolume > 0 && sym.VolumeStep > 0 && sym.MaxVolume >= sym.MinVolume
+
 	return broker.SymbolSpec{
 		Name:                     sym.Name,
 		ID:                       sym.ID,
@@ -458,14 +539,20 @@ func toSymbolSpec(sym mtapi.Symbol) broker.SymbolSpec {
 		TickSize:                 sym.TickSize,
 		CalcMode:                 sym.CalcMode,
 		VolumeUnit:               broker.VolumeUnitLots,
-		MinVolume:                float64(sym.MinVolume),
-		MaxVolume:                float64(sym.MaxVolume),
-		VolumeStep:               float64(sym.VolumeStep),
+		MinVolume:                minVol,
+		MaxVolume:                maxVol,
+		VolumeStep:               stepVol,
+		VolumeLimitsAvailable:    volumeLimitsAvailable,
+		StopsLevelAvailable:      false,
+		FreezeLevelAvailable:     false,
+		ExecutionModeAvailable:   false,
+		FillingModesAvailable:    false,
 		SwapLong:                 sym.SwapLong,
 		SwapShort:                sym.SwapShort,
 		InitialMargin:            sym.InitialMargin,
 		MaintenanceMargin:        sym.MaintenanceMargin,
 		SpecLoaded:               sym.ContractSize > 0 || sym.TickSize > 0 || sym.Point > 0,
+		SpecMetadataNote:         specMetadataNote,
 		TradingSessionsAvailable: false,
 		TradingSessionsNote:      tradingSessionsNote,
 	}

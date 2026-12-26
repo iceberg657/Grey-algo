@@ -28,6 +28,9 @@ var (
 	// ErrNoQuote reports a trade attempted before any quote arrived
 	// for the symbol (subscribe first).
 	ErrNoQuote = errors.New("mtapi: no quote for symbol (subscribe first)")
+	// ErrNotSubmitted reports that a trade failed or was canceled before
+	// being written to the wire, so nothing could have executed.
+	ErrNotSubmitted = errors.New("mtapi: trade request was not submitted")
 )
 
 // TradeError is a failed trade operation carrying the MT5 retcode

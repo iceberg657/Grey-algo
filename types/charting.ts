@@ -32,9 +32,9 @@ export const CHART_TIMEFRAMES: ChartTimeframeSpec[] = [
   { id: '1W', label: '1W', granularitySec: 604800, ctraderPeriod: '1W', biquoteInterval: null, defaultCandleCount: 260 },
 ];
 
-export type ChartMarketProvider = 'ctrader' | 'biquote';
+export type ChartMarketProvider = 'oanda' | 'biquote';
 
-export type ChartDataSourceType = 'ctrader' | 'biquote' | 'unavailable';
+export type ChartDataSourceType = 'oanda' | 'biquote' | 'binance' | 'unavailable';
 
 export type ChartSymbolCategory =
   | 'Forex - Major'

@@ -19,16 +19,17 @@ import {
   Lock,
 } from 'lucide-react';
 import {
-  fetchCTraderCatalogue,
+  fetchBinanceCryptoCatalogue,
+  fetchOandaCatalogue,
   getBiQuoteChartCatalogue,
   groupChartInstrumentsByCategory,
+  isCryptoChartSymbol,
   isSyntheticChartSymbolBlocked,
   normalizeChartSymbolInput,
 } from '../services/chartInstrumentCatalog';
 import { fetchBiQuoteLatestBatch } from '../services/biquoteService';
 import {
   fetchChartHistoricalCandles,
-  fetchChartHistoricalTicks,
   getTimeframeSpec,
   startChartLiveFeed,
 } from '../services/chartDataGateway';
@@ -83,7 +84,6 @@ interface ChartingTerminalPageProps {
   onBack: () => void;
   userMetadata?: UserMetadata | null;
   isLocked?: boolean;
-  isCTraderLocked?: boolean;
 }
 
 function getInstrumentPrecision(
@@ -107,7 +107,6 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   onBack,
   userMetadata,
   isLocked,
-  isCTraderLocked,
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const chartCanvasRef = useRef<ChartCanvasHandle | null>(null);
@@ -120,15 +119,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     )
   );
 
-  const isCTraderGranted = Boolean(
-    !isCTraderLocked &&
-    userMetadata && (
-      userMetadata.role === 'admin' ||
-      (userMetadata.access?.advancedStreaming ?? userMetadata.access?.premiumUse) === 'granted'
-    )
-  );
-
-  // Workspace preferences (cTrader default provider, persisted local + Firestore)
+  // Workspace preferences (OANDA default provider, persisted local + Firestore)
   const [prefs, setPrefs] = useState<ChartWorkspacePreferences>(() => loadLocalChartPreferences());
   const [drawingsBySymbol, setDrawingsBySymbol] = useState<Record<string, ChartDrawing[]>>(() =>
     loadLocalDrawingsMap()
@@ -182,43 +173,47 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     saveChartPreferences(prefs);
   }, [prefs]);
 
-  const provider: ChartMarketProvider = !isCTraderGranted
-    ? 'biquote'
-    : prefs.provider === 'biquote'
-      ? 'biquote'
-      : 'ctrader';
+  const provider: ChartMarketProvider = prefs.provider === 'biquote' ? 'biquote' : 'oanda';
   const symbol = normalizeChartSymbolInput(prefs.symbol);
+  const isCryptoBinanceActive = provider === 'oanda' && isCryptoChartSymbol(symbol);
   const timeframe = prefs.timeframe;
   const tfSpec = useMemo(() => getTimeframeSpec(timeframe), [timeframe]);
 
   // Dynamic Instrument Catalogue
-  const [ctraderCatalog, setCtraderCatalog] = useState<ChartInstrumentSpec[]>([]);
-  const [ctraderConnected, setCtraderConnected] = useState<boolean>(false);
-  const [ctraderEnvLabel, setCtraderEnvLabel] = useState<'live' | 'demo' | null>(null);
+  const [oandaCatalog, setOandaCatalog] = useState<ChartInstrumentSpec[]>([]);
+  const [oandaConnected, setOandaConnected] = useState<boolean>(false);
+  const [oandaEnvLabel, setOandaEnvLabel] = useState<'practice' | 'live' | null>(null);
+  const [binanceCryptoCatalog, setBinanceCryptoCatalog] = useState<ChartInstrumentSpec[]>([]);
   const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
   const [biquoteQuotesSnapshot, setBiquoteQuotesSnapshot] = useState<Record<string, { bid: number; ask: number; spread: number }>>({});
   const [historyMeta, setHistoryMeta] = useState<{ digits?: number; pipPosition?: number; lotSize?: number } | null>(null);
 
   useEffect(() => {
     let active = true;
-    if (provider !== 'ctrader') return;
-    setCatalogLoading(true);
-    fetchCTraderCatalogue().then((res) => {
-      if (!active) return;
-      setCatalogLoading(false);
-      setCtraderConnected(res.connected);
-      setCtraderEnvLabel(res.environment);
-      if (res.connected && res.symbols.length > 0) {
-        setCtraderCatalog(res.symbols);
-        if (typeof res.accountBalance === 'number' && res.accountBalance > 0) {
-          setPrefs((prev) => ({
-            ...prev,
-            accountBalance: Number(res.accountBalance!.toFixed(2)),
-            accountCurrency: res.accountCurrency || prev.accountCurrency,
-          }));
-        }
+    fetchBinanceCryptoCatalogue().then((items) => {
+      if (active && items.length > 0) {
+        setBinanceCryptoCatalog(items);
       }
     });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (provider === 'oanda') {
+      setCatalogLoading(true);
+      fetchOandaCatalogue().then((res) => {
+        if (!active) return;
+        setCatalogLoading(false);
+        setOandaConnected(res.connected);
+        setOandaEnvLabel(res.environment);
+        if (res.connected && res.symbols.length > 0) {
+          setOandaCatalog(res.symbols);
+        }
+      });
+    }
     return () => {
       active = false;
     };
@@ -231,8 +226,16 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
         return q ? { ...item, bid: q.bid, ask: q.ask, spread: q.spread } : item;
       });
     }
-    return ctraderCatalog.length > 0 ? ctraderCatalog : getBiQuoteChartCatalogue();
-  }, [provider, ctraderCatalog, biquoteQuotesSnapshot]);
+
+    const primary = oandaCatalog.length > 0 ? oandaCatalog : getBiQuoteChartCatalogue();
+    if (binanceCryptoCatalog.length === 0) {
+      return primary;
+    }
+
+    // Only when OANDA is selected, serve Binance Public API as the Cryptocurrency catalogue
+    const nonCrypto = primary.filter((item) => item.category !== 'Cryptocurrency' && !isCryptoChartSymbol(item.symbol));
+    return [...nonCrypto, ...binanceCryptoCatalog];
+  }, [provider, oandaCatalog, biquoteQuotesSnapshot, binanceCryptoCatalog]);
 
   const activeInstrumentSpec = useMemo(() => {
     const clean = symbol.toUpperCase().replace('/', '');
@@ -269,10 +272,10 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   // Live & Historical Market Data state
   const [candles, setCandles] = useState<ChartCandle[]>([]);
   const [seriesRevision, setSeriesRevision] = useState<number>(1);
-  const [dataSource, setDataSource] = useState<ChartDataSourceType>('ctrader');
+  const [dataSource, setDataSource] = useState<ChartDataSourceType>('oanda');
   const [feedStatus, setFeedStatus] = useState<ChartFeedStatus>('LOADING');
   const [historyError, setHistoryError] = useState<string | null>(null);
-  const [needsCTraderAuth, setNeedsCTraderAuth] = useState<boolean>(false);
+  const [needsOandaAuth, setNeedsOandaAuth] = useState<boolean>(false);
   const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(false);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState<boolean>(false);
   const [volumeAvailable, setVolumeAvailable] = useState<boolean>(false);
@@ -399,7 +402,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
 
     setFeedStatus('LOADING');
     setHistoryError(null);
-    setNeedsCTraderAuth(false);
+    setNeedsOandaAuth(false);
     setCandles([]);
     setLivePrice(null);
     setLiveBid(undefined);
@@ -411,7 +414,14 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       provider,
       symbol,
       timeframe,
-      months: tfSpec.granularitySec >= 900 ? 6 : undefined,
+      months:
+        provider === 'oanda'
+          ? tfSpec.granularitySec >= 3600
+            ? 24
+            : tfSpec.granularitySec >= 900
+              ? 12
+              : undefined
+          : undefined,
     }).then((res) => {
       if (cancelled) return;
 
@@ -420,7 +430,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
         setDataSource(res.source);
         setVolumeAvailable(false);
         setHasMoreHistory(false);
-        setNeedsCTraderAuth(Boolean(res.needsAuth));
+        setNeedsOandaAuth(Boolean(res.needsAuth));
         setFeedStatus(res.needsAuth ? 'AUTH_REQUIRED' : 'UNAVAILABLE');
         setHistoryError(res.error || 'No historical market candles returned for this instrument.');
         return;
@@ -451,7 +461,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           if (!cancelled) {
             setFeedStatus(st);
             if (st === 'AUTH_REQUIRED') {
-              setNeedsCTraderAuth(true);
+              setNeedsOandaAuth(true);
             }
           }
         },
@@ -494,16 +504,23 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     };
   }, [provider, symbol, timeframe, tfSpec.granularitySec, reloadNonce, replayActive]);
 
-  // Load earlier historical chunks (up to 6+ months for intraday 1m/3m/5m as well)
+  // Load earlier historical chunks (up to 24+ months for OANDA & OANDA-mode Binance crypto)
   const handleLoadOlderHistory = async () => {
-    if (replayActive || loadingOlderHistory || candles.length === 0 || provider !== 'ctrader') return;
+    if (replayActive || loadingOlderHistory || candles.length === 0 || provider !== 'oanda') return;
     setLoadingOlderHistory(true);
     try {
       const earliestMs = candles[0].time * 1000 - 1000;
-      const chunkDays = tfSpec.granularitySec <= 180 ? 14 : 45;
+      const chunkDays =
+        tfSpec.granularitySec >= 3600
+          ? 180
+          : tfSpec.granularitySec >= 900
+            ? 90
+            : tfSpec.granularitySec >= 300
+              ? 45
+              : 14;
       const fromMs = earliestMs - chunkDays * 86400_000;
       const res = await fetchChartHistoricalCandles({
-        provider: 'ctrader',
+        provider,
         symbol,
         timeframe,
         fromTimestampMs: fromMs,
@@ -667,38 +684,8 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       return;
     }
 
-    if (provider !== 'ctrader') {
-      setReplayGranularity('candles');
-      setReplayTickNote('Historical tick replay requires cTrader provider (ProtoOAGetTickDataReq).');
-      return;
-    }
-
-    const cursorBar = replayDataset[replayIndex];
-    const endBar = replayDataset[Math.min(replayDataset.length - 1, replayIndex + 24)];
-    if (!cursorBar || !endBar) return;
-
-    setReplayTickLoading(true);
-    setReplayTickNote(null);
-    const fromMs = cursorBar.time * 1000;
-    const toMs = Math.min(fromMs + 5 * 86400_000, (endBar.time + tfSpec.granularitySec) * 1000);
-    const tickRes = await fetchChartHistoricalTicks({
-      symbol,
-      fromTimestampMs: fromMs,
-      toTimestampMs: toMs,
-      type: 'BID',
-    });
-    setReplayTickLoading(false);
-
-    if (tickRes.ticks.length === 0) {
-      setReplayGranularity('candles');
-      setReplayTickNote(tickRes.error || 'No tick history returned for this bar range; using Candle Replay.');
-      return;
-    }
-
-    setReplayTicks(tickRes.ticks);
-    setReplayTickCursor(0);
-    setReplayGranularity('ticks');
-    setReplayTickNote(`Loaded ${tickRes.ticks.length} historical cTrader BID ticks`);
+    setReplayGranularity('candles');
+    setReplayTickNote('Historical tick replay is unavailable on OANDA / BiQuote; using Candle Replay.');
   };
 
   // Displayed candles strictly enforce replay isolation!
@@ -955,37 +942,30 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
             </span>
           </button>
 
-          {/* Market Data Provider Selector (data feed only — Lightweight Charts remains the terminal) */}
+          {/* Compact Market Data Provider Toggle: OANDA (blue) & BiQuote (green) */}
           <div
-            className={`flex items-center ${isLight ? 'bg-slate-100 border-slate-300' : 'bg-[#080b11] border-slate-800'} p-0.5 rounded-lg border shrink-0`}
-            title="Market Data Feed Provider: cTrader Data Feed (Default) or BiQuote"
+            className={`inline-flex items-center gap-0.5 ${isLight ? 'bg-slate-100 border-slate-300' : 'bg-[#080b11] border-slate-800'} p-0.5 rounded-md border shrink-0`}
+            title={`Market Data Feed: OANDA${oandaEnvLabel ? ` (${oandaEnvLabel.toUpperCase()})` : ''} or BiQuote`}
           >
-            <span className={`hidden 2xl:inline px-1.5 text-[10px] font-mono uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-slate-500'}`}>
-              Feed:
-            </span>
             <button
               type="button"
-              disabled={replayActive || !isCTraderGranted}
-              title={!isCTraderGranted ? 'cTrader Streaming is locked by administrator 🔒' : 'Switch to cTrader Open API feed'}
-              onClick={() => {
-                if (!isCTraderGranted) return;
-                setPrefs((p) => ({ ...p, provider: 'ctrader' }));
-              }}
-              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                provider === 'ctrader'
+              disabled={replayActive}
+              title={`Switch to OANDA v20 feed${oandaEnvLabel ? ` (${oandaEnvLabel.toUpperCase()})` : ''} (1–2+ years history)`}
+              onClick={() => setPrefs((p) => ({ ...p, provider: 'oanda' }))}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-bold leading-tight tracking-tight transition-colors whitespace-nowrap ${
+                provider === 'oanda'
                   ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
-                  : !isCTraderGranted
-                    ? 'opacity-50 cursor-not-allowed text-slate-500'
-                    : isLight
-                      ? 'text-slate-600 hover:text-slate-900 cursor-pointer'
-                      : 'text-slate-400 hover:text-white cursor-pointer'
+                  : isLight
+                    ? 'text-slate-600 hover:text-blue-600 cursor-pointer'
+                    : 'text-slate-400 hover:text-blue-400 cursor-pointer'
               } ${replayActive ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
-              cTrader{!isCTraderGranted ? ' 🔒' : ctraderEnvLabel ? ` (${ctraderEnvLabel.toUpperCase()})` : ''}
+              OANDA
             </button>
             <button
               type="button"
               disabled={replayActive}
+              title="Switch to BiQuote REST & SignalR live feed"
               onClick={() =>
                 setPrefs((p) => {
                   const spec = getTimeframeSpec(p.timeframe);
@@ -996,12 +976,12 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                   };
                 })
               }
-              className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              className={`px-1.5 py-0.5 rounded text-[10px] font-bold leading-tight tracking-tight transition-colors whitespace-nowrap ${
                 provider === 'biquote'
-                  ? 'bg-blue-600 text-white cursor-pointer shadow-xs'
+                  ? 'bg-emerald-600 text-white cursor-pointer shadow-xs'
                   : isLight
-                    ? 'text-slate-600 hover:text-slate-900 cursor-pointer'
-                    : 'text-slate-400 hover:text-white cursor-pointer'
+                    ? 'text-slate-600 hover:text-emerald-600 cursor-pointer'
+                    : 'text-slate-400 hover:text-emerald-400 cursor-pointer'
               } ${replayActive ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
               BiQuote
@@ -1046,16 +1026,18 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                   <span className={`text-[10px] font-mono ${isLight ? 'text-slate-500' : 'text-slate-400'} whitespace-nowrap`}>
                     {catalogLoading
                       ? 'Sync...'
-                      : provider === 'ctrader' && ctraderConnected
-                        ? `${baseCatalog.length} cTrader`
-                        : 'BiQuote'}
+                      : provider === 'oanda' && oandaConnected
+                        ? `${baseCatalog.length} OANDA`
+                        : provider === 'oanda'
+                          ? 'OANDA'
+                          : 'BiQuote'}
                   </span>
                 </div>
 
                 <div className={`overflow-y-auto divide-y ${isLight ? 'divide-slate-200' : 'divide-slate-800/60'}`}>
                   {groupedInstruments.length === 0 ? (
                     <div className={`p-5 text-center text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                      No matching conventional instruments available on {provider === 'ctrader' ? 'cTrader' : 'BiQuote'}.
+                      No matching conventional instruments available on {provider === 'oanda' ? 'OANDA' : 'BiQuote'}.
                     </div>
                   ) : (
                     groupedInstruments.map((group) => (
@@ -1145,7 +1127,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                   ? 'REPLAY'
                   : feedStatus === 'CONNECTED_REST'
                     ? 'REST SYNC'
-                    : `${provider.toUpperCase()} ${feedStatus}`}
+                    : `${isCryptoBinanceActive ? 'BINANCE' : provider.toUpperCase()} ${feedStatus}`}
               </span>
             </span>
           </div>
@@ -1166,7 +1148,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                     ? 'Exit Bar Replay to change timeframe'
                     : supported
                       ? `Switch timeframe to ${tf.label}`
-                      : `${tf.label} requires cTrader provider`
+                      : `${tf.label} requires OANDA feed`
                 }
                 onClick={() => setPrefs((p) => ({ ...p, timeframe: tf.id }))}
                 className={`px-2 py-1 rounded text-xs font-mono font-semibold transition-colors whitespace-nowrap ${
@@ -1187,12 +1169,12 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
 
         {/* Right: History, Bar Replay, Indicators, Settings, Theme, Fullscreen, AI Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {provider === 'ctrader' && hasMoreHistory && !replayActive && (
+          {provider === 'oanda' && hasMoreHistory && !replayActive && (
             <button
               type="button"
               onClick={handleLoadOlderHistory}
               disabled={loadingOlderHistory}
-              title="Load earlier historical candles (up to 6+ months)"
+              title={isCryptoBinanceActive ? 'Load earlier historical candles (Binance Public API)' : 'Load earlier historical candles (2+ years OANDA history)'}
               className={`hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300'} border text-[11px] font-mono cursor-pointer whitespace-nowrap`}
             >
               <Database size={12} className={loadingOlderHistory ? 'animate-pulse text-blue-500' : (isLight ? 'text-slate-500' : 'text-slate-400')} />
@@ -1331,7 +1313,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
               <div className={`absolute inset-0 z-30 flex flex-col items-center justify-center ${isLight ? 'bg-white/85 text-slate-700' : 'bg-[#080b11]/85 text-slate-300'} backdrop-blur-xs gap-3`}>
                 <RefreshCw size={24} className="text-blue-500 animate-spin" />
                 <p className={`text-xs font-mono ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  Loading {symbol} ({timeframe}) from {provider === 'ctrader' ? 'cTrader Open API' : 'BiQuote'}...
+                  Loading {symbol} ({timeframe}) from {isCryptoBinanceActive ? 'Binance Public API' : provider === 'oanda' ? 'OANDA v20 API' : 'BiQuote'}...
                 </p>
               </div>
             )}
@@ -1342,7 +1324,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                   <AlertTriangle size={28} className="text-amber-500 mx-auto" />
                   <div>
                     <h3 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'} mb-1`}>
-                      {needsCTraderAuth ? 'cTrader Account Authorization Needed' : 'Market Feed Unavailable'}
+                      {needsOandaAuth && !isCryptoBinanceActive ? 'OANDA Server Token Required' : 'Market Feed Unavailable'}
                     </h3>
                     <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} leading-relaxed`}>{historyError}</p>
                   </div>
@@ -1353,24 +1335,24 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
                       className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-xs"
                     >
                       <RefreshCw size={13} />
-                      <span>Retry {provider === 'ctrader' ? 'cTrader' : 'BiQuote'}</span>
+                      <span>Retry {isCryptoBinanceActive ? 'Binance' : provider === 'oanda' ? 'OANDA' : 'BiQuote'}</span>
                     </button>
-                    {provider === 'ctrader' && (
+                    {provider === 'oanda' && (
                       <button
                         type="button"
-                        onClick={() => setPrefs((p) => ({ ...p, provider: 'biquote' }))}
+                        onClick={() =>
+                          setPrefs((p) => {
+                            const spec = getTimeframeSpec(p.timeframe);
+                            return {
+                              ...p,
+                              provider: 'biquote',
+                              timeframe: spec.biquoteInterval ? p.timeframe : '15m',
+                            };
+                          })
+                        }
                         className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} border text-xs font-semibold cursor-pointer`}
                       >
                         <span>Switch to BiQuote Feed</span>
-                      </button>
-                    )}
-                    {needsCTraderAuth && (
-                      <button
-                        type="button"
-                        onClick={onBack}
-                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'} border text-xs font-semibold cursor-pointer`}
-                      >
-                        <span>Open Settings to Link cTrader</span>
                       </button>
                     )}
                   </div>

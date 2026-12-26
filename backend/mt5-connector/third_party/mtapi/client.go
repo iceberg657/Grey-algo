@@ -63,6 +63,10 @@ type Config struct {
 	// before Dial or a reconnect gives up on it. Nil disables
 	// caching: every dial resolves live.
 	Directory *DirectoryCache
+	// DisableRequoteRetry disables automatic resubmission on retcode
+	// 10004 (requote) so callers can decide whether to retry with a
+	// fresh quote and idempotency tracking.
+	DisableRequoteRetry bool
 }
 
 func (cfg Config) withDefaults() Config {

@@ -1,6 +1,10 @@
 package broker
 
-import "time"
+import (
+	"time"
+
+	"greyalpha/backend/mt5-connector/internal/account"
+)
 
 // ProtocolID identifies the underlying broker transport protocol.
 type ProtocolID string
@@ -160,9 +164,10 @@ type NormalizedAccount struct {
 	MarginLevelAvailable    bool        `json:"marginLevelAvailable"`
 	FloatingProfit          float64     `json:"floatingProfit"`
 	FloatingProfitAvailable bool        `json:"floatingProfitAvailable"`
-	FromCache               bool        `json:"fromCache"`
-	FetchedAt               time.Time   `json:"fetchedAt"`
-	TelemetryNote           string      `json:"telemetryNote,omitempty"`
+	FromCache               bool                          `json:"fromCache"`
+	FetchedAt               time.Time                     `json:"fetchedAt"`
+	TelemetryNote           string                        `json:"telemetryNote,omitempty"`
+	Intelligence            *account.IntelligenceSnapshot `json:"intelligence,omitempty"`
 }
 
 // SymbolSpec holds broker-independent instrument specifications and execution constraints.
@@ -181,14 +186,21 @@ type SymbolSpec struct {
 	MinVolume                float64       `json:"minVolume,omitempty"`
 	MaxVolume                float64       `json:"maxVolume,omitempty"`
 	VolumeStep               float64       `json:"volumeStep,omitempty"`
+	VolumeLimitsAvailable    bool          `json:"volumeLimitsAvailable"`
 	StopsLevel               int           `json:"stopsLevel,omitempty"`
+	StopsLevelAvailable      bool          `json:"stopsLevelAvailable"`
 	FreezeLevel              int           `json:"freezeLevel,omitempty"`
+	FreezeLevelAvailable     bool          `json:"freezeLevelAvailable"`
+	ExecutionMode            ExecutionMode `json:"executionMode,omitempty"`
+	ExecutionModeAvailable   bool          `json:"executionModeAvailable"`
 	SupportedFillingModes    []FillingMode `json:"supportedFillingModes,omitempty"`
+	FillingModesAvailable    bool          `json:"fillingModesAvailable"`
 	SwapLong                 float64       `json:"swapLong,omitempty"`
 	SwapShort                float64       `json:"swapShort,omitempty"`
 	InitialMargin            float64       `json:"initialMargin,omitempty"`
 	MaintenanceMargin        float64       `json:"maintenanceMargin,omitempty"`
 	SpecLoaded               bool          `json:"specLoaded"`
+	SpecMetadataNote         string        `json:"specMetadataNote,omitempty"`
 	TradingSessionsAvailable bool          `json:"tradingSessionsAvailable"`
 	TradingSessionsNote      string        `json:"tradingSessionsNote,omitempty"`
 }

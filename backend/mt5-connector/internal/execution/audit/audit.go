@@ -48,6 +48,14 @@ const (
 	OpPreflightBlocked OperationType = "preflight_blocked"
 )
 
+// StopDisposition classifies how SL/TP values were handled for a broker modification.
+const (
+	StopDispositionSet       = "set"
+	StopDispositionPreserved = "preserved"
+	StopDispositionCleared   = "cleared"
+	StopDispositionUnknown   = "unknown"
+)
+
 // LedgerEvent is an immutable, append-only state transition record.
 type LedgerEvent struct {
 	Sequence       int64          `json:"sequence"`
@@ -91,6 +99,8 @@ type ExecutionRecord struct {
 	RequestedPrice float64          `json:"requestedPrice,omitempty"`
 	SL             *float64         `json:"sl,omitempty"`
 	TP             *float64         `json:"tp,omitempty"`
+	SLDisposition  string           `json:"slDisposition,omitempty"`
+	TPDisposition  string           `json:"tpDisposition,omitempty"`
 	TargetTicket   int64            `json:"targetTicket,omitempty"`
 	OrderID        string           `json:"orderId,omitempty"`
 	PositionID     string           `json:"positionId,omitempty"`

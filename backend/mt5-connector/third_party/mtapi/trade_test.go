@@ -253,3 +253,212 @@ func TestTradeErrors(t *testing.T) {
 		t.Fatalf("close unknown ticket err = %v", err)
 	}
 }
+
+func TestRequoteWithExecutionArtifactNoRetry(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, func(f *fakeMT5) {
+		f.requoteArtifact = true
+	}, mtapi.ExecutionAuto)
+
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	res, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{})
+	if err != nil {
+		t.Fatalf("Buy: %v", err)
+	}
+	if res.Retcode != mtapi.RetcodeRequote || res.Order != 900088 {
+		t.Fatalf("expected raw 10004 artifact returned without retry, got %+v", res)
+	}
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected exactly 1 wire send when requote carries execution artifact, got %d", count)
+	}
+}
+
+func TestMarketFallbackBlockedOnExecutionArtifact(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, func(f *fakeMT5) {
+		f.fallbackArtifact = true
+	}, mtapi.ExecutionAuto)
+
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	res, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{})
+	if err != nil {
+		t.Fatalf("Buy: %v", err)
+	}
+	if res.Retcode != mtapi.RetcodeInvalid || res.Deal != 800099 {
+		t.Fatalf("expected raw 10013 artifact returned without fallback, got %+v", res)
+	}
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected exactly 1 wire send when 10013 carries execution artifact, got %d", count)
+	}
+}
+
+func TestDisableRequoteRetry(t *testing.T) {
+	fake, addr := startFakeMT5(t)
+	fake.requoteCloses = 2
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client, err := mtapi.Dial(ctx, mtapi.Config{
+		Login: 12345, Password: "pw123", Server: "Fake-MT5", Host: addr,
+		Execution:           mtapi.ExecutionAuto,
+		DisableRequoteRetry: true,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	if _, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{}); err != nil {
+		t.Fatalf("Buy: %v", err)
+	}
+	res, err := client.ClosePosition(ctx, 900001, nil, mtapi.TradeOptions{})
+	if err != nil {
+		t.Fatalf("ClosePosition: %v", err)
+	}
+	if res.Retcode != mtapi.RetcodeRequote {
+		t.Fatalf("expected immediate 10004 without retry, got %+v", res)
+	}
+	fake.mu.Lock()
+	// 1 buy + 1 close attempt (no requote retry)
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("expected 2 total wire sends (1 buy + 1 close), got %d", count)
+	}
+}
+
+func TestLearnExecAction_OnlyAuthoritativeOutcomes(t *testing.T) {
+	nonAuthoritative := []struct {
+		name    string
+		retcode uint32
+	}{
+		{"requote", 10004},
+		{"timeout", 10012},
+		{"connection", 10031},
+		{"missing_retcode", 0},
+		{"reject", 10006},
+	}
+	for _, tc := range nonAuthoritative {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, addr := startFakeMT5(t)
+			fake.marketOnly = true
+			fake.fallbackRetcode = tc.retcode
+			fake.fallbackRetcodeSet = true
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			client, err := mtapi.Dial(ctx, mtapi.Config{
+				Login: 12345, Password: "pw123", Server: "Fake-MT5", Host: addr,
+				Execution:           mtapi.ExecutionAuto,
+				DisableRequoteRetry: true,
+			})
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer client.Close()
+
+			if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+				t.Fatalf("SubscribeQuote: %v", err)
+			}
+			res, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{})
+			if err != nil {
+				t.Fatalf("first Buy: %v", err)
+			}
+			if res.Retcode != int(tc.retcode) {
+				t.Fatalf("first Buy retcode = %d, want %d", res.Retcode, tc.retcode)
+			}
+			if _, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{}); err != nil {
+				t.Fatalf("second Buy: %v", err)
+			}
+
+			fake.mu.Lock()
+			actions := append([]uint32(nil), fake.tradeActions...)
+			fake.mu.Unlock()
+			// Expect: INSTANT (10013) -> MARKET (non-authoritative) -> INSTANT (10013) -> MARKET (not cached).
+			want := []uint32{2, 3, 2, 3}
+			if len(actions) != len(want) {
+				t.Fatalf("trade actions = %v, want %v (must not learn from retcode %d)", actions, want, tc.retcode)
+			}
+			for i := range want {
+				if actions[i] != want[i] {
+					t.Fatalf("trade actions = %v, want %v (must not learn from retcode %d)", actions, want, tc.retcode)
+				}
+			}
+		})
+	}
+
+	t.Run("done_partial_learns_mode", func(t *testing.T) {
+		fake, addr := startFakeMT5(t)
+		fake.marketOnly = true
+		fake.fallbackRetcode = mtapi.RetcodeDonePartial
+		fake.fallbackRetcodeSet = true
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		client, err := mtapi.Dial(ctx, mtapi.Config{
+			Login: 12345, Password: "pw123", Server: "Fake-MT5", Host: addr,
+			Execution: mtapi.ExecutionAuto,
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer client.Close()
+
+		if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+			t.Fatalf("SubscribeQuote: %v", err)
+		}
+		res, err := client.Buy(ctx, "EURUSD", 0.02, mtapi.TradeOptions{})
+		if err != nil || res.Retcode != mtapi.RetcodeDonePartial {
+			t.Fatalf("first Buy = %+v, %v", res, err)
+		}
+		if _, err := client.Buy(ctx, "EURUSD", 0.02, mtapi.TradeOptions{}); err != nil {
+			t.Fatalf("second Buy: %v", err)
+		}
+
+		fake.mu.Lock()
+		actions := append([]uint32(nil), fake.tradeActions...)
+		fake.mu.Unlock()
+		// Expect: INSTANT (10013) -> MARKET (10010 DONE_PARTIAL, learned) -> MARKET (direct).
+		want := []uint32{2, 3, 3}
+		if len(actions) != len(want) {
+			t.Fatalf("trade actions = %v, want %v (must learn from 10010 DONE_PARTIAL)", actions, want)
+		}
+		for i := range want {
+			if actions[i] != want[i] {
+				t.Fatalf("trade actions = %v, want %v (must learn from 10010 DONE_PARTIAL)", actions, want)
+			}
+		}
+	})
+}
+
+func TestSendTrade_PreSubmitCanceledWrapsErrNotSubmitted(t *testing.T) {
+	client, fake, ctx := dialFake(t)
+
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := client.Buy(canceledCtx, "EURUSD", 0.01, mtapi.TradeOptions{})
+	if !errors.Is(err, mtapi.ErrNotSubmitted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrNotSubmitted wrapping context.Canceled, got %v", err)
+	}
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 wire sends for pre-canceled context, got %d", count)
+	}
+}

@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"time"
+
+	"greyalpha/backend/mt5-connector/internal/account"
+)
 
 // BrokerSearchResult represents the structured output of a broker search.
 type BrokerSearchResult struct {
@@ -154,37 +158,39 @@ type AccountSnapshot struct {
 	PendingOrdersCount      int                `json:"pendingOrdersCount"`
 	PositionsLoaded         bool               `json:"positionsLoaded"`
 	OrdersLoaded            bool               `json:"ordersLoaded"`
-	Positions               []PositionSnapshot `json:"positions,omitempty"`
-	Orders                  []OrderSnapshot    `json:"orders,omitempty"`
+	Positions               []PositionSnapshot            `json:"positions,omitempty"`
+	Orders                  []OrderSnapshot               `json:"orders,omitempty"`
+	Intelligence            *account.IntelligenceSnapshot `json:"intelligence,omitempty"`
 }
 
 // SessionInfo exposes isolated session status and read-only telemetry without ever exposing passwords or internal secrets.
 type SessionInfo struct {
-	SessionID          string           `json:"sessionId"`
-	OwnerUID           string           `json:"ownerUid"`
-	Server             string           `json:"server"`
-	LoginMasked        string           `json:"loginMasked"`
-	Status             string           `json:"status"` // "connecting" | "connected" | "reconnecting" | "auth_failed" | "disconnected"
-	DisconnectReason   string           `json:"disconnectReason,omitempty"`
-	ReconnectRequired  bool             `json:"reconnectRequired"`
-	TradingEnabled     bool             `json:"tradingEnabled"`
-	IsDemo             bool             `json:"isDemo"`
-	SelectedEndpoint   string           `json:"selectedEndpoint,omitempty"`
-	TLSHostname        string           `json:"tlsHostname,omitempty"`
-	DialLatencyMs      *float64         `json:"dialLatencyMs,omitempty"`
-	LastError          string           `json:"lastError,omitempty"`
-	ReconnectCount     int              `json:"reconnectCount"`
-	LeaseTTLSeconds    int              `json:"leaseTtlSeconds"`
-	GracePeriodSeconds int              `json:"gracePeriodSeconds"`
-	LeaseState         string           `json:"leaseState,omitempty"` // "active" | "grace" | "expired" | "none"
-	LastHeartbeatAt    *time.Time       `json:"lastHeartbeatAt,omitempty"`
-	LeaseExpiresAt     *time.Time       `json:"leaseExpiresAt,omitempty"`
-	GraceExpiresAt     *time.Time       `json:"graceExpiresAt,omitempty"`
-	ConnectedSince     *time.Time       `json:"connectedSince,omitempty"`
-	LastCheckedAt      *time.Time       `json:"lastCheckedAt,omitempty"`
-	CreatedAt          time.Time        `json:"createdAt"`
-	UpdatedAt          time.Time        `json:"updatedAt"`
-	Account            *AccountSnapshot `json:"account,omitempty"`
+	SessionID          string                        `json:"sessionId"`
+	OwnerUID           string                        `json:"ownerUid"`
+	Server             string                        `json:"server"`
+	LoginMasked        string                        `json:"loginMasked"`
+	Status             string                        `json:"status"` // "connecting" | "connected" | "reconnecting" | "auth_failed" | "disconnected"
+	DisconnectReason   string                        `json:"disconnectReason,omitempty"`
+	ReconnectRequired  bool                          `json:"reconnectRequired"`
+	TradingEnabled     bool                          `json:"tradingEnabled"`
+	IsDemo             bool                          `json:"isDemo"`
+	SelectedEndpoint   string                        `json:"selectedEndpoint,omitempty"`
+	TLSHostname        string                        `json:"tlsHostname,omitempty"`
+	DialLatencyMs      *float64                      `json:"dialLatencyMs,omitempty"`
+	LastError          string                        `json:"lastError,omitempty"`
+	ReconnectCount     int                           `json:"reconnectCount"`
+	LeaseTTLSeconds    int                           `json:"leaseTtlSeconds"`
+	GracePeriodSeconds int                           `json:"gracePeriodSeconds"`
+	LeaseState         string                        `json:"leaseState,omitempty"` // "active" | "grace" | "expired" | "none"
+	LastHeartbeatAt    *time.Time                    `json:"lastHeartbeatAt,omitempty"`
+	LeaseExpiresAt     *time.Time                    `json:"leaseExpiresAt,omitempty"`
+	GraceExpiresAt     *time.Time                    `json:"graceExpiresAt,omitempty"`
+	ConnectedSince     *time.Time                    `json:"connectedSince,omitempty"`
+	LastCheckedAt      *time.Time                    `json:"lastCheckedAt,omitempty"`
+	CreatedAt          time.Time                     `json:"createdAt"`
+	UpdatedAt          time.Time                     `json:"updatedAt"`
+	Account            *AccountSnapshot              `json:"account,omitempty"`
+	Intelligence       *account.IntelligenceSnapshot `json:"intelligence,omitempty"`
 }
 
 // SessionListResponse lists isolated demo sessions belonging strictly to one authenticated owner UID.
@@ -237,11 +243,20 @@ type SymbolSpecSnapshot struct {
 	MinVolume                int64   `json:"minVolume,omitempty"`
 	MaxVolume                int64   `json:"maxVolume,omitempty"`
 	VolumeStep               int64   `json:"volumeStep,omitempty"`
+	MinVolumeLots            float64 `json:"minVolumeLots,omitempty"`
+	MaxVolumeLots            float64 `json:"maxVolumeLots,omitempty"`
+	VolumeStepLots           float64 `json:"volumeStepLots,omitempty"`
+	VolumeLimitsAvailable    bool    `json:"volumeLimitsAvailable"`
+	StopsLevelAvailable      bool    `json:"stopsLevelAvailable"`
+	FreezeLevelAvailable     bool    `json:"freezeLevelAvailable"`
+	ExecutionModeAvailable   bool    `json:"executionModeAvailable"`
+	FillingModesAvailable    bool    `json:"fillingModesAvailable"`
 	SwapLong                 float64 `json:"swapLong,omitempty"`
 	SwapShort                float64 `json:"swapShort,omitempty"`
 	InitialMargin            float64 `json:"initialMargin,omitempty"`
 	MaintenanceMargin        float64 `json:"maintenanceMargin,omitempty"`
 	SpecLoaded               bool    `json:"specLoaded"`
+	SpecMetadataNote         string  `json:"specMetadataNote,omitempty"`
 	TradingSessionsAvailable bool    `json:"tradingSessionsAvailable"`
 	TradingSessionsNote      string  `json:"tradingSessionsNote,omitempty"`
 }

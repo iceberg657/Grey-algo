@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -69,6 +70,50 @@ func toTradeOptions(sl, tp *float64, comment string, deviation int) mtapi.TradeO
 	return opts
 }
 
+const (
+	adapterFloatTolerance = 1e-7
+	adapterStepTolerance  = 1e-5
+)
+
+func preSubmitContextErr(idempotencyKey, symbol string, err error) (broker.ExecutionReport, error) {
+	report := broker.ExecutionReport{
+		IdempotencyKey: idempotencyKey,
+		Symbol:         symbol,
+		Status:         broker.ExecutionStatusRejected,
+		VolumeUnit:     broker.VolumeUnitLots,
+		Comment:        err.Error(),
+		ExecutedAt:     time.Now().UTC(),
+	}
+	return report, fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err)
+}
+
+func validateAdapterVolume(ctx context.Context, e *ExecutionAdapter, symbol string, vol float64) error {
+	if math.IsNaN(vol) || math.IsInf(vol, 0) || vol <= 0 {
+		return fmt.Errorf("%w: volume must be a positive finite number", broker.ErrInvalidOrder)
+	}
+	spec, err := e.adapter.SymbolSpec(ctx, symbol)
+	if err != nil {
+		return fmt.Errorf("%w: cannot verify authoritative volume limits for %q: %v", broker.ErrInvalidOrder, symbol, err)
+	}
+	if !spec.VolumeLimitsAvailable ||
+		math.IsNaN(spec.MinVolume) || math.IsInf(spec.MinVolume, 0) || spec.MinVolume <= 0 ||
+		math.IsNaN(spec.MaxVolume) || math.IsInf(spec.MaxVolume, 0) || spec.MaxVolume < spec.MinVolume ||
+		math.IsNaN(spec.VolumeStep) || math.IsInf(spec.VolumeStep, 0) || spec.VolumeStep <= 0 {
+		return fmt.Errorf("%w: authoritative volume limits unavailable for %q", broker.ErrInvalidOrder, symbol)
+	}
+	if vol+adapterFloatTolerance < spec.MinVolume {
+		return fmt.Errorf("%w: volume %.8g below minimum %.8g for %q", broker.ErrInvalidOrder, vol, spec.MinVolume, symbol)
+	}
+	if vol-adapterFloatTolerance > spec.MaxVolume {
+		return fmt.Errorf("%w: volume %.8g exceeds maximum %.8g for %q", broker.ErrInvalidOrder, vol, spec.MaxVolume, symbol)
+	}
+	steps := (vol - spec.MinVolume) / spec.VolumeStep
+	if math.Abs(steps-math.Round(steps)) > adapterStepTolerance {
+		return fmt.Errorf("%w: volume %.8g is not aligned to step %.8g for %q", broker.ErrInvalidOrder, vol, spec.VolumeStep, symbol)
+	}
+	return nil
+}
+
 func (e *ExecutionAdapter) PlaceMarketOrder(ctx context.Context, req broker.OrderRequest) (broker.ExecutionReport, error) {
 	if err := e.checkGate(); err != nil {
 		return broker.ExecutionReport{}, err
@@ -79,6 +124,18 @@ func (e *ExecutionAdapter) PlaceMarketOrder(ctx context.Context, req broker.Orde
 	}
 	if req.Type != "" && req.Type != broker.OrderTypeMarket {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: PlaceMarketOrder requires order type market", broker.ErrInvalidOrder)
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, err)
+	}
+	if err := validateAdapterVolume(ctx, e, sym, req.Volume); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return preSubmitContextErr(req.IdempotencyKey, sym, ctxErr)
+		}
+		return broker.ExecutionReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
 
 	opts := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
@@ -102,6 +159,18 @@ func (e *ExecutionAdapter) PlacePendingOrder(ctx context.Context, req broker.Ord
 	sym := strings.TrimSpace(req.Symbol)
 	if sym == "" || req.Volume <= 0 || req.Price <= 0 {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: symbol, positive volume, and entry price are required", broker.ErrInvalidOrder)
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, err)
+	}
+	if err := validateAdapterVolume(ctx, e, sym, req.Volume); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return preSubmitContextErr(req.IdempotencyKey, sym, ctxErr)
+		}
+		return broker.ExecutionReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
 
 	opts := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
@@ -130,6 +199,9 @@ func (e *ExecutionAdapter) ModifyPosition(ctx context.Context, req broker.Modify
 	if err != nil {
 		return broker.ExecutionReport{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
+	}
 	res, callErr := e.exec.ModifyPosition(ctx, ticket, req.SL, req.TP, nil)
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusModified, res, callErr)
 	if report.PositionID == "" {
@@ -146,6 +218,46 @@ func (e *ExecutionAdapter) ClosePosition(ctx context.Context, req broker.ClosePo
 	if err != nil {
 		return broker.ExecutionReport{}, err
 	}
+	if req.Volume != nil && (math.IsNaN(*req.Volume) || math.IsInf(*req.Volume, 0) || *req.Volume < 0) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: close volume must be a non-negative finite number", broker.ErrInvalidOrder)
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
+	}
+
+	partial := req.Volume != nil && *req.Volume > 0
+	if partial {
+		sym := strings.TrimSpace(req.Symbol)
+		if sym == "" {
+			positions, posErr := e.adapter.Positions(ctx)
+			if posErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return preSubmitContextErr(req.IdempotencyKey, req.Symbol, ctxErr)
+				}
+				return broker.ExecutionReport{}, fmt.Errorf("%w: unable to resolve symbol for partial close ticket %d: %v", broker.ErrInvalidOrder, ticket, posErr)
+			}
+			for _, p := range positions {
+				if p.Ticket == ticket {
+					sym = strings.TrimSpace(p.Symbol)
+					break
+				}
+			}
+			if sym == "" {
+				return broker.ExecutionReport{}, fmt.Errorf("%w: cannot resolve symbol for partial close ticket %d", broker.ErrInvalidOrder, ticket)
+			}
+		}
+		if err := validateAdapterVolume(ctx, e, sym, *req.Volume); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return preSubmitContextErr(req.IdempotencyKey, sym, ctxErr)
+			}
+			return broker.ExecutionReport{}, err
+		}
+		req.Symbol = sym
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
+	}
+
 	opts := mtapi.TradeOptions{
 		Comment: strings.TrimSpace(req.Comment),
 	}
@@ -155,9 +267,10 @@ func (e *ExecutionAdapter) ClosePosition(ctx context.Context, req broker.ClosePo
 
 	var res mtapi.TradeResult
 	var callErr error
-	if req.Volume != nil && *req.Volume > 0 {
+	if partial {
 		res, callErr = e.exec.PartialClose(ctx, ticket, *req.Volume, nil, opts)
 	} else {
+		// Full close uses authoritative broker-reported position volume inside mtapi.
 		res, callErr = e.exec.ClosePosition(ctx, ticket, nil, opts)
 	}
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusFilled, res, callErr)
@@ -175,6 +288,14 @@ func (e *ExecutionAdapter) ModifyPendingOrder(ctx context.Context, req broker.Mo
 	if err != nil {
 		return broker.ExecutionReport{}, err
 	}
+	// MT5 WebTerminal cmd-4 does not report pending order SL/TP, so passing nil
+	// would silently overwrite existing broker-side stops with 0.
+	if req.SL == nil || req.TP == nil {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: pending order SL/TP must both be explicitly specified on MT5 WebTerminal (use 0 to clear)", broker.ErrInvalidOrder)
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
+	}
 	res, callErr := e.exec.ModifyOrder(ctx, ticket, req.Price, req.SL, req.TP)
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusModified, res, callErr)
 	if report.OrderID == "" {
@@ -190,6 +311,9 @@ func (e *ExecutionAdapter) CancelPendingOrder(ctx context.Context, req broker.Ca
 	ticket, err := parseTicket(req.Ticket, req.OrderID)
 	if err != nil {
 		return broker.ExecutionReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
 	}
 	res, callErr := e.exec.CancelOrder(ctx, ticket, nil)
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusCancelled, res, callErr)
@@ -269,20 +393,33 @@ func mapTradeOutcome(idempotencyKey, symbol string, okStatus broker.ExecutionSta
 	}
 
 	if err != nil {
+		if errors.Is(err, mtapi.ErrNotSubmitted) {
+			report.Status = broker.ExecutionStatusRejected
+			report.Comment = err.Error()
+			return report, fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err)
+		}
 		if errors.Is(err, mtapi.ErrTimeout) ||
 			errors.Is(err, mtapi.ErrConnection) ||
 			errors.Is(err, mtapi.ErrClosed) ||
-			errors.Is(err, context.DeadlineExceeded) {
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) {
 			report.Status = broker.ExecutionStatusAmbiguous
 			report.Comment = err.Error()
-			return report, fmt.Errorf("%w: %v", broker.ErrAmbiguousOutcome, err)
+			return report, fmt.Errorf("%w: %w", broker.ErrAmbiguousOutcome, err)
 		}
 		var te *mtapi.TradeError
 		if errors.As(err, &te) {
-			report.Status = broker.ExecutionStatusRejected
 			report.BrokerRetcode = te.Retcode
 			report.BrokerCodeText = retcodeText(te.Retcode)
 			report.Comment = te.Message
+			if isAmbiguousRetcode(te.Retcode) {
+				report.Status = broker.ExecutionStatusAmbiguous
+				if report.BrokerCodeText == "" {
+					report.BrokerCodeText = "MISSING_RETCODE"
+				}
+				return report, fmt.Errorf("%w: %s", broker.ErrAmbiguousOutcome, err.Error())
+			}
+			report.Status = broker.ExecutionStatusRejected
 			return report, fmt.Errorf("%w: %s", broker.ErrInvalidOrder, err.Error())
 		}
 		report.Status = broker.ExecutionStatusRejected
@@ -294,9 +431,24 @@ func mapTradeOutcome(idempotencyKey, symbol string, okStatus broker.ExecutionSta
 	case mtapi.RetcodeDone:
 		report.Status = okStatus
 		return report, nil
+	case 10008: // PLACED (pending order accepted on server)
+		if okStatus == broker.ExecutionStatusAccepted {
+			report.Status = broker.ExecutionStatusAccepted
+			return report, nil
+		}
+		report.Status = broker.ExecutionStatusAmbiguous
+		return report, fmt.Errorf("%w: unexpected broker retcode %d (%s)", broker.ErrAmbiguousOutcome, res.Retcode, report.BrokerCodeText)
 	case mtapi.RetcodeDonePartial:
 		report.Status = broker.ExecutionStatusPartial
 		return report, nil
+	case 0, 10012, 10031:
+		// Missing/empty cmd-12 retcode (0), TIMEOUT (10012), or CONNECTION (10031)
+		// cannot prove non-execution; require reconciliation without auto-retry.
+		report.Status = broker.ExecutionStatusAmbiguous
+		if report.BrokerCodeText == "" {
+			report.BrokerCodeText = "MISSING_RETCODE"
+		}
+		return report, fmt.Errorf("%w: broker retcode %d (%s)", broker.ErrAmbiguousOutcome, res.Retcode, report.BrokerCodeText)
 	default:
 		report.Status = broker.ExecutionStatusRejected
 		if report.BrokerCodeText == "" {
@@ -306,16 +458,30 @@ func mapTradeOutcome(idempotencyKey, symbol string, okStatus broker.ExecutionSta
 	}
 }
 
+func isAmbiguousRetcode(code int) bool {
+	return code == 0 || code == 10012 || code == 10031
+}
+
 func retcodeText(code int) string {
 	switch code {
 	case 0:
 		return ""
 	case mtapi.RetcodeRequote:
 		return "REQUOTE"
+	case 10006:
+		return "REJECT"
+	case 10007:
+		return "CANCEL"
+	case 10008:
+		return "PLACED"
 	case mtapi.RetcodeDone:
 		return "DONE"
 	case mtapi.RetcodeDonePartial:
 		return "DONE_PARTIAL"
+	case 10011:
+		return "ERROR"
+	case 10012:
+		return "TIMEOUT"
 	case mtapi.RetcodeInvalid:
 		return "INVALID_REQUEST"
 	case 10014:
@@ -324,12 +490,60 @@ func retcodeText(code int) string {
 		return "INVALID_PRICE"
 	case 10016:
 		return "INVALID_STOPS"
+	case 10017:
+		return "TRADE_DISABLED"
 	case 10018:
 		return "MARKET_CLOSED"
 	case 10019:
 		return "NO_MONEY"
+	case 10020:
+		return "PRICE_CHANGED"
+	case 10021:
+		return "PRICE_OFF"
+	case 10022:
+		return "INVALID_EXPIRATION"
+	case 10023:
+		return "ORDER_CHANGED"
+	case 10024:
+		return "TOO_MANY_REQUESTS"
+	case 10025:
+		return "NO_CHANGES"
+	case 10026:
+		return "SERVER_DISABLES_AT"
+	case 10027:
+		return "CLIENT_DISABLES_AT"
+	case 10028:
+		return "LOCKED"
+	case 10029:
+		return "FROZEN"
 	case 10030:
 		return "INVALID_FILL_OR_NOT_FOUND"
+	case 10031:
+		return "CONNECTION"
+	case 10032:
+		return "ONLY_REAL"
+	case 10033:
+		return "LIMIT_ORDERS"
+	case 10034:
+		return "LIMIT_VOLUME"
+	case 10035:
+		return "INVALID_ORDER"
+	case 10036:
+		return "POSITION_CLOSED"
+	case 10038:
+		return "INVALID_CLOSE_VOLUME"
+	case 10039:
+		return "CLOSE_ORDER_EXIST"
+	case 10040:
+		return "LIMIT_POSITIONS"
+	case 10041:
+		return "REJECT_CANCEL"
+	case 10042:
+		return "LONG_ONLY"
+	case 10043:
+		return "SHORT_ONLY"
+	case 10044:
+		return "CLOSE_ONLY"
 	default:
 		return fmt.Sprintf("RETCODE_%d", code)
 	}

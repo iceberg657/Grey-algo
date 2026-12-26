@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/voorz/mtapi"
+	"greyalpha/backend/mt5-connector/internal/account"
 	"greyalpha/backend/mt5-connector/internal/adapters/mt5web"
 	"greyalpha/backend/mt5-connector/internal/broker"
 	"greyalpha/backend/mt5-connector/internal/discovery"
@@ -1400,6 +1401,13 @@ func (s *managedSession) snapshotLocked(now time.Time) models.SessionInfo {
 		CreatedAt:          s.createdAt,
 		UpdatedAt:          s.updatedAt,
 		Account:            acctCopy,
+		Intelligence: func() *account.IntelligenceSnapshot {
+			if acctCopy != nil && acctCopy.Intelligence != nil {
+				c := *acctCopy.Intelligence
+				return &c
+			}
+			return nil
+		}(),
 	}
 }
 
@@ -1484,6 +1492,90 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 		}
 	}
 
+	brokerProfile := "metaquotes-demo"
+	schemaProfile := "mt5_cmd3_baseline_unverified_offsets"
+	if strings.EqualFold(acct.Server, "FTMO-Demo") {
+		brokerProfile = "ftmo-demo"
+		schemaProfile = "mt5_cmd3_ftmo_audit_pending"
+	}
+
+	var posInputs []account.PositionInput
+	if snap.PositionsLoaded && len(snap.Positions) > 0 {
+		posInputs = make([]account.PositionInput, len(snap.Positions))
+		for i, p := range snap.Positions {
+			var opAt time.Time
+			if p.OpenedAt != "" {
+				opAt, _ = time.Parse(time.RFC3339, p.OpenedAt)
+			}
+			posInputs[i] = account.PositionInput{
+				Ticket:     p.Ticket,
+				Symbol:     p.Symbol,
+				Side:       p.Side,
+				Volume:     p.Volume,
+				OpenPrice:  p.OpenPrice,
+				Profit:     p.Profit,
+				Swap:       p.Swap,
+				Commission: p.Commission,
+				OpenedAt:   opAt,
+			}
+		}
+	}
+
+	var ordInputs []account.OrderInput
+	if snap.OrdersLoaded && len(snap.Orders) > 0 {
+		ordInputs = make([]account.OrderInput, len(snap.Orders))
+		for i, o := range snap.Orders {
+			var plAt time.Time
+			if o.PlacedAt != "" {
+				plAt, _ = time.Parse(time.RFC3339, o.PlacedAt)
+			}
+			ordInputs[i] = account.OrderInput{
+				Ticket:   o.Ticket,
+				Symbol:   o.Symbol,
+				Type:     o.OrderType,
+				Volume:   o.Volume,
+				Price:    o.Price,
+				PlacedAt: plAt,
+			}
+		}
+	}
+
+	var posTs time.Time
+	if snap.PositionsFetchedAt != nil {
+		posTs = *snap.PositionsFetchedAt
+	}
+	var ordTs time.Time
+	if snap.OrdersFetchedAt != nil {
+		ordTs = *snap.OrdersFetchedAt
+	}
+
+	intel := account.BuildIntelligence(account.DecodeInput{
+		BrokerID:           brokerProfile,
+		Server:             acct.Server,
+		AccountID:          strconv.FormatInt(acct.Login, 10),
+		Environment:        "demo",
+		BrokerProfile:      brokerProfile,
+		SchemaProfile:      schemaProfile,
+		RawBalance:         acct.Balance,
+		RawCredit:          acct.Credit,
+		RawEquity:          acct.Equity,
+		RawEquityProvided:  acct.RawEquityProvided,
+		RawProfit:          acct.Profit,
+		RawMargin:          acct.Margin,
+		Currency:           acct.Currency,
+		Group:              acct.Group,
+		Leverage:           acct.Leverage,
+		AccountFetchedAt:   fetchedAt,
+		FromCache:          fromCache,
+		Positions:          posInputs,
+		PositionsLoaded:    snap.PositionsLoaded,
+		PositionsFetchedAt: posTs,
+		Orders:             ordInputs,
+		OrdersLoaded:       snap.OrdersLoaded,
+		OrdersFetchedAt:    ordTs,
+	})
+	snap.Intelligence = &intel
+
 	return snap
 }
 
@@ -1508,6 +1600,33 @@ func formatOrderType(t int) string {
 
 func toAccountSnapshot(acct mtapi.Account, isDemo bool, fromCache bool, fetchedAt time.Time) *models.AccountSnapshot {
 	ts := fetchedAt.UTC()
+	brokerProfile := "metaquotes-demo"
+	schemaProfile := "mt5_cmd3_baseline_unverified_offsets"
+	if strings.EqualFold(acct.Server, "FTMO-Demo") {
+		brokerProfile = "ftmo-demo"
+		schemaProfile = "mt5_cmd3_ftmo_audit_pending"
+	}
+	intel := account.BuildIntelligence(account.DecodeInput{
+		BrokerID:          brokerProfile,
+		Server:            acct.Server,
+		AccountID:         strconv.FormatInt(acct.Login, 10),
+		Environment:       "demo",
+		BrokerProfile:     brokerProfile,
+		SchemaProfile:     schemaProfile,
+		RawBalance:        acct.Balance,
+		RawCredit:         acct.Credit,
+		RawEquity:         acct.Equity,
+		RawEquityProvided: acct.RawEquityProvided,
+		RawProfit:         acct.Profit,
+		RawMargin:         acct.Margin,
+		Currency:          acct.Currency,
+		Group:             acct.Group,
+		Leverage:          acct.Leverage,
+		AccountFetchedAt:  ts,
+		FromCache:         fromCache,
+		PositionsLoaded:   false,
+		OrdersLoaded:      false,
+	})
 	return &models.AccountSnapshot{
 		Login:                   acct.Login,
 		Balance:                 acct.Balance,
@@ -1532,6 +1651,7 @@ func toAccountSnapshot(acct mtapi.Account, isDemo bool, fromCache bool, fetchedA
 		AccountFetchedAt:        &ts,
 		TelemetryNote:           "Raw cmd-3 account values are preserved without synthesis. Equity synthesis is disabled (equityAvailable=false when raw field 4 is 0/absent). Credit (field 14, uint32), FloatingProfit/Profit (field 16, f64), and Margin (field 17, f64) are marked unavailable pending byte-verification on FTMO Demo; FreeMargin and MarginLevel are not decoded by AccountSchema.",
 		IsDemo:                  isDemo,
+		Intelligence:            &intel,
 	}
 }
 

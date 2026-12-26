@@ -301,11 +301,11 @@ export const BarReplayControls: React.FC<BarReplayControlsProps> = ({
             ))}
           </div>
 
-          {/* Granularity Mode: Honest distinction between Candle Replay vs cTrader Tick Data Feed */}
+          {/* Granularity Mode */}
           <button
             type="button"
             onClick={() => onToggleGranularityMode(granularityMode === 'candles' ? 'ticks' : 'candles')}
-            title="Toggle between Candle Replay and Historical Tick Data (cTrader Data Feed)"
+            title="Replay granularity mode (Candle Replay)"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono cursor-pointer whitespace-nowrap ${
               granularityMode === 'ticks'
                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'

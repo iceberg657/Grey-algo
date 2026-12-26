@@ -1,6 +1,10 @@
 package mtapi
 
-import "time"
+import (
+	"time"
+
+	"github.com/voorz/mtapi/internal/wire"
+)
 
 // Position and order types, as used by Position.Type, Order.Type,
 // Deal.Type and the trade methods.
@@ -85,6 +89,19 @@ type Symbol struct {
 	SwapShort         float64
 	InitialMargin     float64
 	MaintenanceMargin float64
+}
+
+// LotMultiplier converts between lots at the API surface and the raw
+// integer volume used on the MT5 wire: raw = lots * LotMultiplier.
+const LotMultiplier int64 = wire.LotMultiplier
+
+// VolumeToLots converts a signed raw MT5 wire volume into lots.
+// Zero or negative raw values return 0.
+func VolumeToLots(raw int64) float64 {
+	if raw <= 0 {
+		return 0
+	}
+	return wire.VolumeToLots(uint64(raw))
 }
 
 // Quote is the latest bid/ask for a symbol. RawBid and RawAsk are the
