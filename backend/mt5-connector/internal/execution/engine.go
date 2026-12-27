@@ -29,6 +29,13 @@ type PreflightChecker interface {
 	CheckOrderPreflight(ctx context.Context, req broker.OrderRequest, spec broker.SymbolSpec, quote broker.Quote) error
 }
 
+// MarginEstimator is an optional adapter capability interface for brokers that expose
+// authoritative non-mutating margin estimation without placing or reserving an order.
+type MarginEstimator interface {
+	SupportsAuthoritativeMarginEstimate() bool
+	EstimateOrderMargin(ctx context.Context, req broker.OrderRequest, spec broker.SymbolSpec, quote broker.Quote) (amount float64, currency string, err error)
+}
+
 // SessionContext carries verified ownership and demo session identity into the execution engine.
 type SessionContext struct {
 	CallerOwnerUID  string
@@ -376,6 +383,9 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	if err := demo_gate.VerifyOwner(sc.CallerOwnerUID, sc.SessionOwnerUID); err != nil {
 		return ExecutionOutcome{}, err
 	}
+	if err := checkRequestSessionID(req.SessionID, sc.SessionID); err != nil {
+		return ExecutionOutcome{}, err
+	}
 	if adapter == nil {
 		return ExecutionOutcome{}, broker.ErrSessionNotConnected
 	}
@@ -383,6 +393,9 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	acct, err := adapter.Account(ctx)
 	if err != nil {
 		return ExecutionOutcome{}, err
+	}
+	if compatErr := checkAccountCompatibility(sc, acct, adapter); compatErr != nil {
+		return ExecutionOutcome{}, compatErr
 	}
 	id := e.toGateIdentity(sc, acct, adapter)
 	gateDec, gateErr := e.demoGate.Authorize(id)
@@ -394,11 +407,12 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	}
 
 	opType := audit.OpMarketOrder
-	normOrderType := broker.OrderType(strings.ToLower(strings.TrimSpace(string(req.Type))))
-	if normOrderType == "" {
-		normOrderType = broker.OrderTypeMarket
-	}
+	normOrderType, normSide := normalizeOrderTypeAndSide(req.Type, req.Side)
 	req.Type = normOrderType
+	req.Side = normSide
+	normExpires := cloneTimePtrUTC(req.ExpiresAt)
+	req.ExpiresAt = normExpires
+	normCreated := cloneTimePtrUTC(req.CreatedAt)
 	if normOrderType != broker.OrderTypeMarket {
 		opType = audit.OpPendingOrder
 	}
@@ -408,12 +422,13 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 		SessionID:  sc.SessionID,
 		AccountKey: gateDec.NormalizedKey,
 		Symbol:     strings.TrimSpace(req.Symbol),
-		Side:       broker.OrderSide(strings.ToLower(strings.TrimSpace(string(req.Side)))),
+		Side:       normSide,
 		OrderType:  req.Type,
 		Volume:     req.Volume,
 		Price:      req.Price,
 		SL:         req.SL,
 		TP:         req.TP,
+		ExpiresAt:  normExpires,
 	})
 
 	comment := strings.TrimSpace(req.Comment)
@@ -442,7 +457,7 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 		Operation:      opType,
 		State:          audit.StateValidating,
 		Symbol:         strings.TrimSpace(req.Symbol),
-		Side:           broker.OrderSide(strings.ToLower(strings.TrimSpace(string(req.Side)))),
+		Side:           normSide,
 		OrderType:      req.Type,
 		Volume:         req.Volume,
 		RequestedPrice: req.Price,
@@ -537,17 +552,15 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	}
 
 	normReq := req.OrderRequest
+	normReq.SessionID = sc.SessionID
 	normReq.Symbol = spec.Name
+	normReq.Side = normSide
+	normReq.Type = normOrderType
 	normReq.Volume = valRes.NormalizedVolume
 	normReq.VolumeUnit = spec.VolumeUnit
 	normReq.Comment = comment
-	if normReq.Side == "" {
-		if req.Type == broker.OrderTypeBuyLimit || req.Type == broker.OrderTypeBuyStop {
-			normReq.Side = broker.OrderSideBuy
-		} else if req.Type == broker.OrderTypeSellLimit || req.Type == broker.OrderTypeSellStop {
-			normReq.Side = broker.OrderSideSell
-		}
-	}
+	normReq.ExpiresAt = normExpires
+	normReq.CreatedAt = normCreated
 
 	var report broker.ExecutionReport
 	var callErr error
@@ -558,6 +571,71 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	}
 
 	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
+}
+
+func normalizeOrderTypeAndSide(ot broker.OrderType, side broker.OrderSide) (broker.OrderType, broker.OrderSide) {
+	normType := broker.OrderType(strings.ToLower(strings.TrimSpace(string(ot))))
+	if normType == "" {
+		normType = broker.OrderTypeMarket
+	}
+	normSide := broker.OrderSide(strings.ToLower(strings.TrimSpace(string(side))))
+	if normSide == "" {
+		switch normType {
+		case broker.OrderTypeBuyLimit, broker.OrderTypeBuyStop:
+			normSide = broker.OrderSideBuy
+		case broker.OrderTypeSellLimit, broker.OrderTypeSellStop:
+			normSide = broker.OrderSideSell
+		}
+	}
+	return normType, normSide
+}
+
+func checkRequestSessionID(reqSessionID, activeSessionID string) error {
+	r := strings.TrimSpace(reqSessionID)
+	a := strings.TrimSpace(activeSessionID)
+	if r != "" && a != "" && r != a {
+		return fmt.Errorf("%w: request sessionId %q does not match active session %q", broker.ErrInvalidOrder, r, a)
+	}
+	return nil
+}
+
+func checkAccountCompatibility(sc SessionContext, acct broker.NormalizedAccount, adapter broker.BrokerAdapter) error {
+	if adapter != nil && adapter.Environment() != broker.EnvironmentDemo {
+		return fmt.Errorf("%w: adapter environment %q is not demo", broker.ErrLiveAccountBlocked, adapter.Environment())
+	}
+	if acct.Environment == broker.EnvironmentLive {
+		return fmt.Errorf("%w: broker account reports live environment", broker.ErrLiveAccountBlocked)
+	}
+	scBroker := strings.TrimSpace(sc.BrokerID)
+	acctBroker := strings.TrimSpace(acct.BrokerID)
+	if scBroker != "" && acctBroker != "" && !strings.EqualFold(scBroker, acctBroker) {
+		return fmt.Errorf("%w: account broker %q does not match session broker %q", broker.ErrInvalidOrder, acctBroker, scBroker)
+	}
+	if adapter != nil {
+		adBroker := strings.TrimSpace(adapter.BrokerID())
+		if scBroker != "" && adBroker != "" && !strings.EqualFold(scBroker, adBroker) {
+			return fmt.Errorf("%w: adapter broker %q does not match session broker %q", broker.ErrInvalidOrder, adBroker, scBroker)
+		}
+	}
+	scServer := strings.TrimSpace(sc.Server)
+	acctServer := strings.TrimSpace(acct.Server)
+	if scServer != "" && acctServer != "" && !strings.EqualFold(scServer, acctServer) {
+		return fmt.Errorf("%w: account server %q does not match session server %q", broker.ErrInvalidOrder, acctServer, scServer)
+	}
+	scAcct := strings.TrimSpace(sc.AccountID)
+	acctID := strings.TrimSpace(acct.AccountID)
+	if scAcct != "" && acctID != "" && scAcct != acctID {
+		return fmt.Errorf("%w: account id %q does not match session account %q", broker.ErrInvalidOrder, acctID, scAcct)
+	}
+	return nil
+}
+
+func cloneTimePtrUTC(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }
 
 // ListPositions verifies ownership and demo posture and returns open positions from the broker adapter.

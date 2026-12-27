@@ -91,6 +91,46 @@ func (s *Service) handleTradingPreflight(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Service) handleTradingPreviewOrder(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	if ownerUID == "" || sessionID == "" {
+		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
+		return
+	}
+	if !s.requireExecutionEngine(w) {
+		return
+	}
+
+	var req execution.SubmitOrderRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		if hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key")); hdr != "" {
+			req.IdempotencyKey = hdr
+		}
+	}
+
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	if err != nil {
+		writeTradingErr(w, err, nil)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	resp, err := s.execution.PreviewOrder(ctx, sc, adapter, req)
+	if err != nil {
+		writeTradingPreviewRejection(w, err, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Service) handleTradingSubmitOrder(w http.ResponseWriter, r *http.Request) {
 	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
 	sessionID := strings.TrimSpace(r.PathValue("id"))
@@ -482,6 +522,30 @@ func writeTradingPreflightRejection(w http.ResponseWriter, err error, resp execu
 		"demoGate":         resp.DemoGate,
 		"validation":       resp.Validation,
 		"checkedAt":        resp.CheckedAt,
+	})
+}
+
+func writeTradingPreviewRejection(w http.ResponseWriter, err error, resp execution.OrderPreviewResponse) {
+	status, code := classifyTradingHTTPStatus(err)
+	writeJSON(w, status, map[string]interface{}{
+		"error":               err.Error(),
+		"code":                code,
+		"status":              status,
+		"readOnly":            resp.ReadOnly,
+		"dispatched":          resp.Dispatched,
+		"reservedIdempotency": resp.ReservedIdempotency,
+		"executionAllowed":    resp.ExecutionAllowed,
+		"valid":               resp.Valid,
+		"order":               resp.Order,
+		"validation":          resp.Validation,
+		"constraints":         resp.Constraints,
+		"estimatedMargin":     resp.EstimatedMargin,
+		"slTp":                resp.SLTP,
+		"demoGate":            resp.DemoGate,
+		"warnings":            resp.Warnings,
+		"rejectionReasons":    resp.RejectionReasons,
+		"rejectionReason":     resp.RejectionReason,
+		"checkedAt":           resp.CheckedAt,
 	})
 }
 

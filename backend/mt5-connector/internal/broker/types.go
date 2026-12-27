@@ -302,6 +302,7 @@ type Deal struct {
 // OrderRequest captures normalized parameters for market and pending order submission.
 type OrderRequest struct {
 	IdempotencyKey string        `json:"idempotencyKey"`
+	SessionID      string        `json:"sessionId,omitempty"`
 	Symbol         string        `json:"symbol"`
 	Side           OrderSide     `json:"side"`
 	Type           OrderType     `json:"type"`
@@ -317,6 +318,7 @@ type OrderRequest struct {
 	Magic          int64         `json:"magic,omitempty"`
 	Comment        string        `json:"comment,omitempty"`
 	ExpiresAt      *time.Time    `json:"expiresAt,omitempty"`
+	CreatedAt      *time.Time    `json:"createdAt,omitempty"`
 }
 
 // ModifyPositionRequest updates stop loss and/or take profit on an existing position.

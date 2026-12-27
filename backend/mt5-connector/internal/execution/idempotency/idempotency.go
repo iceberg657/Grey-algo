@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"greyalpha/backend/mt5-connector/internal/broker"
 	"greyalpha/backend/mt5-connector/internal/execution/audit"
@@ -24,6 +25,7 @@ type HashParams struct {
 	SL           *float64
 	TP           *float64
 	TargetTicket int64
+	ExpiresAt    *time.Time
 }
 
 // ComputeRequestHash creates a deterministic SHA-256 hash over canonical request parameters.
@@ -51,6 +53,9 @@ func ComputeRequestHash(p HashParams) string {
 		tpVal,
 		p.TargetTicket,
 	)
+	if p.ExpiresAt != nil {
+		canonical += "|" + p.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
 }

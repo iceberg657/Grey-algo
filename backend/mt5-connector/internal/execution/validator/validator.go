@@ -36,6 +36,9 @@ var (
 	// ErrPendingSLTPUnverified indicates pending order SL/TP cannot be preserved because the broker
 	// does not report existing pending order stops, so omitted values would risk clearing them.
 	ErrPendingSLTPUnverified = fmt.Errorf("%w: pending order SL/TP cannot be verified from broker; specify both sl and tp explicitly (use 0 to clear)", broker.ErrInvalidOrder)
+
+	// ErrInvalidExpiration indicates a pending order expiration timestamp is zero, in the past, or supplied on a market order.
+	ErrInvalidExpiration = fmt.Errorf("%w: invalid order expiration", broker.ErrInvalidOrder)
 )
 
 const (
@@ -155,6 +158,15 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		QuoteAgeMs:                  -1,
 	}
 
+	// 0. Fail closed immediately if caller context is already cancelled or expired.
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			wrapped := fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err)
+			res.RejectionReason = wrapped.Error()
+			return res, wrapped
+		}
+	}
+
 	// 1. Telemetry-safety restriction: never derive unavailable metrics or enable % risk / auto-lot sizing blindly.
 	if !res.AccountMarginHealthVerified {
 		if in.AutoLotSize || sizingMode == "auto_lot" || sizingMode == "auto" {
@@ -174,10 +186,15 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		}
 	}
 
-	// 2. Require verified symbol specification.
+	// 2. Require verified symbol specification matching requested symbol.
 	sym := strings.TrimSpace(in.Request.Symbol)
 	if sym == "" {
 		err := fmt.Errorf("%w: symbol is required", broker.ErrInvalidOrder)
+		res.RejectionReason = err.Error()
+		return res, err
+	}
+	if specSym := strings.TrimSpace(in.Spec.Name); specSym != "" && !strings.EqualFold(sym, specSym) {
+		err := fmt.Errorf("%w: symbol spec %q does not match requested symbol %q", ErrMissingSymbolSpec, specSym, sym)
 		res.RejectionReason = err.Error()
 		return res, err
 	}
@@ -221,14 +238,27 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		return res, err
 	}
 
-	// 7. Validate filling mode against declared broker metadata (fail closed if explicit mode cannot be verified).
+	// 7. Validate pending-order expiration rules (rejected on market orders).
+	if err := validateExpiration(orderType, in.Request.ExpiresAt, now); err != nil {
+		res.RejectionReason = err.Error()
+		return res, err
+	}
+
+	// 8. Validate filling mode against declared broker metadata (fail closed if explicit mode cannot be verified).
 	if err := validateFillingMode(in.Request.FillingMode, in.Spec.SupportedFillingModes, in.Spec.FillingModesAvailable); err != nil {
 		res.RejectionReason = err.Error()
 		return res, err
 	}
 
-	// 8. Broker-side margin / order preflight check when supported by the broker adapter.
+	// 9. Broker-side margin / order preflight check when supported by the broker adapter.
 	if in.BrokerPreflightFn != nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				wrapped := fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err)
+				res.RejectionReason = wrapped.Error()
+				return res, wrapped
+			}
+		}
 		reqCopy := in.Request
 		reqCopy.Volume = normVol
 		if err := in.BrokerPreflightFn(ctx, reqCopy, in.Spec, in.Quote); err != nil {
@@ -550,6 +580,9 @@ func validateOrderDirectionAndPrice(req broker.OrderRequest, spec broker.SymbolS
 
 	point, _ := requireLoadedSpec(spec)
 	if ot == broker.OrderTypeMarket {
+		if math.IsNaN(req.Price) || math.IsInf(req.Price, 0) || req.Price < 0 {
+			return "", "", 0, fmt.Errorf("%w: market order price must be non-negative and finite", ErrInvalidPrice)
+		}
 		switch side {
 		case broker.OrderSideBuy:
 			return broker.OrderSideBuy, broker.OrderTypeMarket, q.Ask, nil
@@ -576,6 +609,9 @@ func validatePendingPrice(ot broker.OrderType, price float64, spec broker.Symbol
 	}
 	if !hasPricePrecision(price, spec.Digits) {
 		return "", "", 0, fmt.Errorf("%w: pending price precision exceeds symbol digits (%d)", ErrInvalidPrice, spec.Digits)
+	}
+	if !hasTickSizeAlignment(price, spec.TickSize) {
+		return "", "", 0, fmt.Errorf("%w: pending price %.8g is not aligned to symbol tickSize %.8g", ErrInvalidPrice, price, spec.TickSize)
 	}
 	minDist := float64(spec.StopsLevel) * point
 
@@ -630,6 +666,9 @@ func validateOrderSLTP(side broker.OrderSide, ot broker.OrderType, entryPrice fl
 		if !hasPricePrecision(v, spec.Digits) {
 			return fmt.Errorf("%w: sl precision exceeds symbol digits (%d)", ErrInvalidStops, spec.Digits)
 		}
+		if !hasTickSizeAlignment(v, spec.TickSize) {
+			return fmt.Errorf("%w: sl %.8g is not aligned to symbol tickSize %.8g", ErrInvalidStops, v, spec.TickSize)
+		}
 		if side == broker.OrderSideBuy {
 			if v >= q.Bid {
 				return fmt.Errorf("%w: buy sl (%.5f) must be below current bid (%.5f)", ErrInvalidStops, v, q.Bid)
@@ -653,6 +692,9 @@ func validateOrderSLTP(side broker.OrderSide, ot broker.OrderType, entryPrice fl
 		}
 		if !hasPricePrecision(v, spec.Digits) {
 			return fmt.Errorf("%w: tp precision exceeds symbol digits (%d)", ErrInvalidStops, spec.Digits)
+		}
+		if !hasTickSizeAlignment(v, spec.TickSize) {
+			return fmt.Errorf("%w: tp %.8g is not aligned to symbol tickSize %.8g", ErrInvalidStops, v, spec.TickSize)
 		}
 		if side == broker.OrderSideBuy {
 			if v <= q.Ask {
@@ -683,6 +725,9 @@ func validatePendingSLTP(side broker.OrderSide, targetPrice float64, sl, tp *flo
 		if !hasPricePrecision(v, spec.Digits) {
 			return fmt.Errorf("%w: sl precision exceeds symbol digits (%d)", ErrInvalidStops, spec.Digits)
 		}
+		if !hasTickSizeAlignment(v, spec.TickSize) {
+			return fmt.Errorf("%w: sl %.8g is not aligned to symbol tickSize %.8g", ErrInvalidStops, v, spec.TickSize)
+		}
 		if side == broker.OrderSideBuy {
 			if v >= targetPrice {
 				return fmt.Errorf("%w: buy sl (%.5f) must be below pending entry price (%.5f)", ErrInvalidStops, v, targetPrice)
@@ -706,6 +751,9 @@ func validatePendingSLTP(side broker.OrderSide, targetPrice float64, sl, tp *flo
 		}
 		if !hasPricePrecision(v, spec.Digits) {
 			return fmt.Errorf("%w: tp precision exceeds symbol digits (%d)", ErrInvalidStops, spec.Digits)
+		}
+		if !hasTickSizeAlignment(v, spec.TickSize) {
+			return fmt.Errorf("%w: tp %.8g is not aligned to symbol tickSize %.8g", ErrInvalidStops, v, spec.TickSize)
 		}
 		if side == broker.OrderSideBuy {
 			if v <= targetPrice {
@@ -739,6 +787,30 @@ func validateFillingMode(mode broker.FillingMode, supported []broker.FillingMode
 		}
 	}
 	return fmt.Errorf("%w: fillingMode %q is not supported by symbol", broker.ErrInvalidOrder, mode)
+}
+
+func validateExpiration(ot broker.OrderType, expiresAt *time.Time, now time.Time) error {
+	if expiresAt == nil {
+		return nil
+	}
+	if ot == broker.OrderTypeMarket {
+		return fmt.Errorf("%w: expiresAt is not permitted on market orders", ErrInvalidExpiration)
+	}
+	if expiresAt.IsZero() {
+		return fmt.Errorf("%w: expiresAt must be a valid non-zero UTC timestamp", ErrInvalidExpiration)
+	}
+	if !expiresAt.UTC().After(now.UTC()) {
+		return fmt.Errorf("%w: expiresAt (%s) must be in the future", ErrInvalidExpiration, expiresAt.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func hasTickSizeAlignment(v, tickSize float64) bool {
+	if math.IsNaN(tickSize) || math.IsInf(tickSize, 0) || tickSize <= 0 {
+		return true
+	}
+	ticks := v / tickSize
+	return math.Abs(ticks-math.Round(ticks)) < 1e-4
 }
 
 func hasPricePrecision(v float64, digits int) bool {
