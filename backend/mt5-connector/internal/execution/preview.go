@@ -16,56 +16,56 @@ import (
 // BrokerOrderConstraints exposes authoritative symbol and engine constraints relevant to an order preview.
 // Fields that are absent from the broker specification remain explicitly flagged as unavailable.
 type BrokerOrderConstraints struct {
-	Symbol                  string               `json:"symbol"`
-	Digits                  int                  `json:"digits"`
-	Point                   float64              `json:"point,omitempty"`
-	TickSize                float64              `json:"tickSize,omitempty"`
-	TickValue               float64              `json:"tickValue,omitempty"`
-	ContractSize            float64              `json:"contractSize,omitempty"`
-	VolumeUnit              broker.VolumeUnit    `json:"volumeUnit,omitempty"`
-	MinVolume               float64              `json:"minVolume,omitempty"`
-	MaxVolume               float64              `json:"maxVolume,omitempty"`
-	VolumeStep              float64              `json:"volumeStep,omitempty"`
-	VolumeLimitsAvailable   bool                 `json:"volumeLimitsAvailable"`
-	DemoMaxFixedVolume      float64              `json:"demoMaxFixedVolume"`
-	StopsLevel              int                  `json:"stopsLevel,omitempty"`
-	StopsLevelAvailable     bool                 `json:"stopsLevelAvailable"`
-	MinStopDistancePrice    float64              `json:"minStopDistancePrice,omitempty"`
-	FreezeLevel             int                  `json:"freezeLevel,omitempty"`
-	FreezeLevelAvailable    bool                 `json:"freezeLevelAvailable"`
-	ExecutionMode           broker.ExecutionMode `json:"executionMode,omitempty"`
-	ExecutionModeAvailable  bool                 `json:"executionModeAvailable"`
-	SupportedFillingModes   []broker.FillingMode `json:"supportedFillingModes,omitempty"`
-	FillingModesAvailable   bool                 `json:"fillingModesAvailable"`
-	MaxQuoteAgeMs           int64                `json:"maxQuoteAgeMs"`
-	SpecLoaded              bool                 `json:"specLoaded"`
+	Symbol                 string               `json:"symbol"`
+	Digits                 int                  `json:"digits"`
+	Point                  float64              `json:"point,omitempty"`
+	TickSize               float64              `json:"tickSize,omitempty"`
+	TickValue              float64              `json:"tickValue,omitempty"`
+	ContractSize           float64              `json:"contractSize,omitempty"`
+	VolumeUnit             broker.VolumeUnit    `json:"volumeUnit,omitempty"`
+	MinVolume              float64              `json:"minVolume,omitempty"`
+	MaxVolume              float64              `json:"maxVolume,omitempty"`
+	VolumeStep             float64              `json:"volumeStep,omitempty"`
+	VolumeLimitsAvailable  bool                 `json:"volumeLimitsAvailable"`
+	DemoMaxFixedVolume     float64              `json:"demoMaxFixedVolume"`
+	StopsLevel             int                  `json:"stopsLevel,omitempty"`
+	StopsLevelAvailable    bool                 `json:"stopsLevelAvailable"`
+	MinStopDistancePrice   float64              `json:"minStopDistancePrice,omitempty"`
+	FreezeLevel            int                  `json:"freezeLevel,omitempty"`
+	FreezeLevelAvailable   bool                 `json:"freezeLevelAvailable"`
+	ExecutionMode          broker.ExecutionMode `json:"executionMode,omitempty"`
+	ExecutionModeAvailable bool                 `json:"executionModeAvailable"`
+	SupportedFillingModes  []broker.FillingMode `json:"supportedFillingModes,omitempty"`
+	FillingModesAvailable  bool                 `json:"fillingModesAvailable"`
+	MaxQuoteAgeMs          int64                `json:"maxQuoteAgeMs"`
+	SpecLoaded             bool                 `json:"specLoaded"`
 }
 
 // NormalizedOrderDetails holds the normalized server-side view of an order request.
 type NormalizedOrderDetails struct {
-	IdempotencyKey string           `json:"idempotencyKey,omitempty"`
-	SessionID      string           `json:"sessionId"`
-	Symbol         string           `json:"symbol"`
-	Side           broker.OrderSide `json:"side,omitempty"`
-	Type           broker.OrderType `json:"type"`
-	Volume         float64          `json:"volume"`
-	VolumeUnit     broker.VolumeUnit `json:"volumeUnit,omitempty"`
-	RequestedPrice float64          `json:"requestedPrice,omitempty"`
-	ReferencePrice float64          `json:"referencePrice,omitempty"`
+	IdempotencyKey string             `json:"idempotencyKey,omitempty"`
+	SessionID      string             `json:"sessionId"`
+	Symbol         string             `json:"symbol"`
+	Side           broker.OrderSide   `json:"side,omitempty"`
+	Type           broker.OrderType   `json:"type"`
+	Volume         float64            `json:"volume"`
+	VolumeUnit     broker.VolumeUnit  `json:"volumeUnit,omitempty"`
+	RequestedPrice float64            `json:"requestedPrice,omitempty"`
+	ReferencePrice float64            `json:"referencePrice,omitempty"`
 	FillingMode    broker.FillingMode `json:"fillingMode,omitempty"`
-	ExpiresAt      *time.Time       `json:"expiresAt,omitempty"`
-	CreatedAt      *time.Time       `json:"createdAt,omitempty"`
-	Comment        string           `json:"comment,omitempty"`
+	ExpiresAt      *time.Time         `json:"expiresAt,omitempty"`
+	CreatedAt      *time.Time         `json:"createdAt,omitempty"`
+	Comment        string             `json:"comment,omitempty"`
 }
 
 // OrderSLTPInfo summarizes requested SL/TP levels and distances relative to the reference entry price.
 type OrderSLTPInfo struct {
-	SL               *float64 `json:"sl,omitempty"`
-	TP               *float64 `json:"tp,omitempty"`
-	SLDistancePrice  *float64 `json:"slDistancePrice,omitempty"`
-	TPDistancePrice  *float64 `json:"tpDistancePrice,omitempty"`
-	MinStopDistance  float64  `json:"minStopDistance,omitempty"`
-	StopsLevelKnown  bool     `json:"stopsLevelKnown"`
+	SL              *float64 `json:"sl,omitempty"`
+	TP              *float64 `json:"tp,omitempty"`
+	SLDistancePrice *float64 `json:"slDistancePrice,omitempty"`
+	TPDistancePrice *float64 `json:"tpDistancePrice,omitempty"`
+	MinStopDistance float64  `json:"minStopDistance,omitempty"`
+	StopsLevelKnown bool     `json:"stopsLevelKnown"`
 }
 
 // MarginEstimateInfo reports an estimated margin strictly when provided by an authoritative broker adapter.
@@ -168,9 +168,9 @@ func (e *Engine) PreviewOrder(ctx context.Context, sc SessionContext, adapter br
 		return resp, err
 	}
 
-	compatErr := checkAccountCompatibility(sc, acct, adapter)
 	id := e.toGateIdentity(sc, acct, adapter)
 	gateDec, gateErr := e.demoGate.Authorize(id)
+	compatErr := checkAccountCompatibility(sc, acct, adapter)
 	gateLockErr := e.GateCheck()
 	resp.DemoGate = gateDec
 
@@ -185,8 +185,8 @@ func (e *Engine) PreviewOrder(ctx context.Context, sc SessionContext, adapter br
 		}
 	}
 
-	recordRejection(compatErr)
 	recordRejection(gateErr)
+	recordRejection(compatErr)
 	recordRejection(gateLockErr)
 
 	// Read-only duplicate/in-flight idempotency check (never reserves or writes to the ledger).

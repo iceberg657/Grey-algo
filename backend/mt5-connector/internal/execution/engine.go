@@ -394,13 +394,13 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	if err != nil {
 		return ExecutionOutcome{}, err
 	}
-	if compatErr := checkAccountCompatibility(sc, acct, adapter); compatErr != nil {
-		return ExecutionOutcome{}, compatErr
-	}
 	id := e.toGateIdentity(sc, acct, adapter)
 	gateDec, gateErr := e.demoGate.Authorize(id)
 	if gateErr != nil {
 		return ExecutionOutcome{}, gateErr
+	}
+	if compatErr := checkAccountCompatibility(sc, acct, adapter); compatErr != nil {
+		return ExecutionOutcome{}, compatErr
 	}
 	if lockErr := e.GateCheck(); lockErr != nil {
 		return ExecutionOutcome{}, lockErr

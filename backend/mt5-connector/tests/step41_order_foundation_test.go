@@ -653,6 +653,57 @@ func TestStep41_OwnershipCompatibilityGatesAndIntegrity(t *testing.T) {
 		}); !errors.Is(err, broker.ErrInvalidOrder) {
 			t.Fatalf("expected ErrInvalidOrder for account mismatch, got %v", err)
 		}
+
+		// Live session server against a demo adapter must still be rejected by demo_gate with ErrLiveAccountBlocked
+		// in both SubmitOrder and PreviewOrder (never masked as ErrInvalidOrder).
+		liveServerSC := validSC
+		liveServerSC.Server = "MetaQuotes-Live"
+		if _, err := eng.SubmitOrder(context.Background(), liveServerSC, spy, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{IdempotencyKey: "live-srv-1", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01},
+		}); !errors.Is(err, broker.ErrLiveAccountBlocked) {
+			t.Fatalf("expected ErrLiveAccountBlocked for MetaQuotes-Live session server in SubmitOrder, got %v", err)
+		}
+		if prevResp, err := eng.PreviewOrder(context.Background(), liveServerSC, spy, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{IdempotencyKey: "live-srv-prev", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01},
+		}); !errors.Is(err, broker.ErrLiveAccountBlocked) || prevResp.Dispatched || prevResp.ExecutionAllowed {
+			t.Fatalf("expected ErrLiveAccountBlocked and non-dispatching preview for MetaQuotes-Live, got err=%v resp=%+v", err, prevResp)
+		}
+
+		// Unallowlisted demo account must still return ErrAccountNotAllowlisted before compatibility checks.
+		unallowlistedSC := validSC
+		unallowlistedSC.AccountID = "99998888"
+		if _, err := eng.SubmitOrder(context.Background(), unallowlistedSC, spy, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{IdempotencyKey: "unallow-1", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01},
+		}); !errors.Is(err, broker.ErrAccountNotAllowlisted) {
+			t.Fatalf("expected ErrAccountNotAllowlisted, got %v", err)
+		}
+
+		// Mismatched demo server (both valid demo servers) must still be rejected by checkAccountCompatibility.
+		mismatchSrvAcct := newStep41Account()
+		mismatchSrvAcct.Server = "FTMO-Demo"
+		mismatchSrvSpy := &step41SpyAdapter{BrokerAdapter: baseAdapter, customAcct: &mismatchSrvAcct, customSpec: &spec, customQuote: &quote}
+		if _, err := eng.SubmitOrder(context.Background(), validSC, mismatchSrvSpy, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{IdempotencyKey: "srv-mis-1", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01},
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("expected ErrInvalidOrder for mismatched demo server, got %v", err)
+		}
+
+		// Mismatched demo broker ID must still be rejected by checkAccountCompatibility.
+		mismatchBrokerAcct := newStep41Account()
+		mismatchBrokerAcct.BrokerID = "ftmo-demo"
+		mismatchBrokerSpy := &step41SpyAdapter{BrokerAdapter: baseAdapter, customAcct: &mismatchBrokerAcct, customSpec: &spec, customQuote: &quote}
+		if _, err := eng.SubmitOrder(context.Background(), validSC, mismatchBrokerSpy, execution.SubmitOrderRequest{
+			OrderRequest: broker.OrderRequest{IdempotencyKey: "brk-mis-1", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01},
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("expected ErrInvalidOrder for mismatched demo broker ID, got %v", err)
+		}
+
+		client.tradeMu.Lock()
+		buyCalls := client.buyCalls
+		client.tradeMu.Unlock()
+		if buyCalls != 0 {
+			t.Fatalf("expected 0 broker Buy calls across all rejected ownership/gate/compatibility cases, got %d", buyCalls)
+		}
 	})
 
 	t.Run("locked_flags_block_dispatch_in_submit_order", func(t *testing.T) {
