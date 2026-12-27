@@ -129,35 +129,35 @@ type OrderSnapshot struct {
 // Raw cmd-3 diagnostic offset dumps are strictly server-log-only (MT5_DEBUG_RAW_ACCOUNT=1)
 // and are never included in API responses.
 type AccountSnapshot struct {
-	Login                   int64              `json:"login"`
-	Balance                 float64            `json:"balance"`
-	Credit                  float64            `json:"credit"`
-	CreditAvailable         bool               `json:"creditAvailable"`
-	Equity                  float64            `json:"equity"`
-	EquityAvailable         bool               `json:"equityAvailable"`
-	Margin                  float64            `json:"margin"`
-	MarginAvailable         bool               `json:"marginAvailable"`
-	FreeMargin              float64            `json:"freeMargin"`
-	FreeMarginAvailable     bool               `json:"freeMarginAvailable"`
-	MarginLevel             *float64           `json:"marginLevel,omitempty"`
-	MarginLevelAvailable    bool               `json:"marginLevelAvailable"`
-	Currency                string             `json:"currency"`
-	Group                   string             `json:"group"`
-	Leverage                int                `json:"leverage"`
-	Server                  string             `json:"server"`
-	Profit                  float64            `json:"profit"`
-	FloatingProfit          float64            `json:"floatingProfit"`
-	FloatingProfitAvailable bool               `json:"floatingProfitAvailable"`
-	AccountFromCache        bool               `json:"accountFromCache"`
-	AccountFetchedAt        *time.Time         `json:"accountFetchedAt,omitempty"`
-	PositionsFetchedAt      *time.Time         `json:"positionsFetchedAt,omitempty"`
-	OrdersFetchedAt         *time.Time         `json:"ordersFetchedAt,omitempty"`
-	TelemetryNote           string             `json:"telemetryNote,omitempty"`
-	IsDemo                  bool               `json:"isDemo"`
-	OpenPositionsCount      int                `json:"openPositionsCount"`
-	PendingOrdersCount      int                `json:"pendingOrdersCount"`
-	PositionsLoaded         bool               `json:"positionsLoaded"`
-	OrdersLoaded            bool               `json:"ordersLoaded"`
+	Login                   int64                         `json:"login"`
+	Balance                 float64                       `json:"balance"`
+	Credit                  float64                       `json:"credit"`
+	CreditAvailable         bool                          `json:"creditAvailable"`
+	Equity                  float64                       `json:"equity"`
+	EquityAvailable         bool                          `json:"equityAvailable"`
+	Margin                  float64                       `json:"margin"`
+	MarginAvailable         bool                          `json:"marginAvailable"`
+	FreeMargin              float64                       `json:"freeMargin"`
+	FreeMarginAvailable     bool                          `json:"freeMarginAvailable"`
+	MarginLevel             *float64                      `json:"marginLevel,omitempty"`
+	MarginLevelAvailable    bool                          `json:"marginLevelAvailable"`
+	Currency                string                        `json:"currency"`
+	Group                   string                        `json:"group"`
+	Leverage                int                           `json:"leverage"`
+	Server                  string                        `json:"server"`
+	Profit                  float64                       `json:"profit"`
+	FloatingProfit          float64                       `json:"floatingProfit"`
+	FloatingProfitAvailable bool                          `json:"floatingProfitAvailable"`
+	AccountFromCache        bool                          `json:"accountFromCache"`
+	AccountFetchedAt        *time.Time                    `json:"accountFetchedAt,omitempty"`
+	PositionsFetchedAt      *time.Time                    `json:"positionsFetchedAt,omitempty"`
+	OrdersFetchedAt         *time.Time                    `json:"ordersFetchedAt,omitempty"`
+	TelemetryNote           string                        `json:"telemetryNote,omitempty"`
+	IsDemo                  bool                          `json:"isDemo"`
+	OpenPositionsCount      int                           `json:"openPositionsCount"`
+	PendingOrdersCount      int                           `json:"pendingOrdersCount"`
+	PositionsLoaded         bool                          `json:"positionsLoaded"`
+	OrdersLoaded            bool                          `json:"ordersLoaded"`
 	Positions               []PositionSnapshot            `json:"positions,omitempty"`
 	Orders                  []OrderSnapshot               `json:"orders,omitempty"`
 	Intelligence            *account.IntelligenceSnapshot `json:"intelligence,omitempty"`
@@ -355,5 +355,3 @@ type BrokerSymbolSpecResponse struct {
 	TradingSessionsNote      string              `json:"tradingSessionsNote"`
 	FetchedAt                time.Time           `json:"fetchedAt"`
 }
-
-

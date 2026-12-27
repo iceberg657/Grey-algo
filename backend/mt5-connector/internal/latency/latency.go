@@ -35,25 +35,25 @@ var blockedCIDRs []*net.IPNet
 
 func init() {
 	rawCIDRs := []string{
-		"0.0.0.0/8",       // "This" network (RFC 1122)
-		"10.0.0.0/8",      // Private RFC 1918
-		"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598) & Alibaba metadata 100.100.100.200
-		"127.0.0.0/8",     // IPv4 Loopback
-		"169.254.0.0/16",  // Link-local & AWS/GCP/Azure metadata (169.254.169.254)
-		"172.16.0.0/12",   // Private RFC 1918
-		"192.0.0.0/24",    // IETF Protocol Assignments
-		"192.168.0.0/16",  // Private RFC 1918
-		"198.18.0.0/15",   // Benchmarking
-		"224.0.0.0/4",     // Multicast
-		"240.0.0.0/4",     // Reserved / Broadcast
-		"::/128",          // IPv6 Unspecified
-		"::1/128",         // IPv6 Loopback
-		"64:ff9b::/96",    // NAT64
-		"100::/64",        // Discard-Only
-		"2001:db8::/32",   // Documentation
-		"fc00::/7",        // IPv6 Unique Local (includes AWS fd00:ec2::254)
-		"fe80::/10",       // IPv6 Link-local
-		"ff00::/8",        // IPv6 Multicast
+		"0.0.0.0/8",      // "This" network (RFC 1122)
+		"10.0.0.0/8",     // Private RFC 1918
+		"100.64.0.0/10",  // Shared Address Space / CGNAT (RFC 6598) & Alibaba metadata 100.100.100.200
+		"127.0.0.0/8",    // IPv4 Loopback
+		"169.254.0.0/16", // Link-local & AWS/GCP/Azure metadata (169.254.169.254)
+		"172.16.0.0/12",  // Private RFC 1918
+		"192.0.0.0/24",   // IETF Protocol Assignments
+		"192.168.0.0/16", // Private RFC 1918
+		"198.18.0.0/15",  // Benchmarking
+		"224.0.0.0/4",    // Multicast
+		"240.0.0.0/4",    // Reserved / Broadcast
+		"::/128",         // IPv6 Unspecified
+		"::1/128",        // IPv6 Loopback
+		"64:ff9b::/96",   // NAT64
+		"100::/64",       // Discard-Only
+		"2001:db8::/32",  // Documentation
+		"fc00::/7",       // IPv6 Unique Local (includes AWS fd00:ec2::254)
+		"fe80::/10",      // IPv6 Link-local
+		"ff00::/8",       // IPv6 Multicast
 	}
 	for _, cidr := range rawCIDRs {
 		_, ipNet, err := net.ParseCIDR(cidr)

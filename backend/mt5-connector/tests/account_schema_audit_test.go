@@ -35,22 +35,22 @@ func putF64(dst []byte, offset int, v float64) {
 
 func buildSyntheticFTMOAccountPacket() []byte {
 	pkt := make([]byte, 816)
-	pkt[0] = 1                                                      // f0 @0 (u8)
-	binary.LittleEndian.PutUint32(pkt[1:5], uint32(99887766))       // f1 @1 (i32) internal id - MUST be redacted
-	binary.LittleEndian.PutUint32(pkt[5:9], uint32(42))             // f2 @5 (i32)
-	putF64(pkt, 9, 100000.0)                                        // f3 @9 (f64) Balance
-	putF64(pkt, 17, 0.0)                                            // f4 @17 (f64) Raw Equity = 0
-	putUTF16LE(pkt, 25, 64, "USD")                                  // f5 @25 (str64) Currency - MUST be redacted
-	binary.LittleEndian.PutUint32(pkt[89:93], uint32(1))            // f6 @89 (u32)
-	binary.LittleEndian.PutUint32(pkt[93:97], uint32(100))          // f7 @93 (u32) Leverage
-	putUTF16LE(pkt, 97, 256, `demo\FTMO-Demo-Sensitive`)            // f8 @97 (str256) Group - MUST be redacted
-	binary.LittleEndian.PutUint16(pkt[353:355], uint16(5830))       // f9 @353 (u16) server build
-	putUTF16LE(pkt, 355, 128, "FTMO-Demo")                          // f10 @355 (str128) Server - MUST be redacted
-	putUTF16LE(pkt, 483, 256, "SensitiveAccountHolderName")         // f11 @483 (str256) - MUST be redacted
-	binary.LittleEndian.PutUint32(pkt[744:748], uint32(2))          // f14 @744 (u32) mapped to Credit in upstream
-	putF64(pkt, 752, 100.0)                                         // f16 @752 (f64) mapped to Profit in upstream
-	putF64(pkt, 760, 50.0)                                          // f17 @760 (f64) mapped to Margin in upstream
-	putF64(pkt, 772, 12345.5)                                       // f19 @772 (f64) undecoded candidate
+	pkt[0] = 1                                                // f0 @0 (u8)
+	binary.LittleEndian.PutUint32(pkt[1:5], uint32(99887766)) // f1 @1 (i32) internal id - MUST be redacted
+	binary.LittleEndian.PutUint32(pkt[5:9], uint32(42))       // f2 @5 (i32)
+	putF64(pkt, 9, 100000.0)                                  // f3 @9 (f64) Balance
+	putF64(pkt, 17, 0.0)                                      // f4 @17 (f64) Raw Equity = 0
+	putUTF16LE(pkt, 25, 64, "USD")                            // f5 @25 (str64) Currency - MUST be redacted
+	binary.LittleEndian.PutUint32(pkt[89:93], uint32(1))      // f6 @89 (u32)
+	binary.LittleEndian.PutUint32(pkt[93:97], uint32(100))    // f7 @93 (u32) Leverage
+	putUTF16LE(pkt, 97, 256, `demo\FTMO-Demo-Sensitive`)      // f8 @97 (str256) Group - MUST be redacted
+	binary.LittleEndian.PutUint16(pkt[353:355], uint16(5830)) // f9 @353 (u16) server build
+	putUTF16LE(pkt, 355, 128, "FTMO-Demo")                    // f10 @355 (str128) Server - MUST be redacted
+	putUTF16LE(pkt, 483, 256, "SensitiveAccountHolderName")   // f11 @483 (str256) - MUST be redacted
+	binary.LittleEndian.PutUint32(pkt[744:748], uint32(2))    // f14 @744 (u32) mapped to Credit in upstream
+	putF64(pkt, 752, 100.0)                                   // f16 @752 (f64) mapped to Profit in upstream
+	putF64(pkt, 760, 50.0)                                    // f17 @760 (f64) mapped to Margin in upstream
+	putF64(pkt, 772, 12345.5)                                 // f19 @772 (f64) undecoded candidate
 	return pkt
 }
 

@@ -54,12 +54,12 @@ type BrokerTLSProfile struct {
 
 // verifiedBrokerTLSRegistry is the explicit, manually audited allowlist of MT5 servers
 // permitted for Stage 3 connection setup.
-// - MetaQuotes-Demo: SearchMQ is_demo=true; cert SAN *.metatrader5.com / metatrader5.com (DigiCert/RapidSSL).
-// - FTMO-Demo: Empirically audited via SearchMQ + live TLS handshake across all 5 :443 endpoints
-//   (193.30.23.133, 34.105.253.13, 34.89.51.27, 34.140.33.92, 185.212.82.24); cert SAN mt5demowebterminal.ftmo.com (Let's Encrypt YE2).
-//   Note: SearchMQ sets is_demo=false on FTMO-Demo; DemoServerVerified=true permits directory check while
-//   post-login VerifyDemoAccount still unconditionally blocks any real/live account group.
-// - FTMO-Server..FTMO-Server5, FTMO-Demo2, Exness, IC Markets, etc. remain explicitly excluded until audited.
+//   - MetaQuotes-Demo: SearchMQ is_demo=true; cert SAN *.metatrader5.com / metatrader5.com (DigiCert/RapidSSL).
+//   - FTMO-Demo: Empirically audited via SearchMQ + live TLS handshake across all 5 :443 endpoints
+//     (193.30.23.133, 34.105.253.13, 34.89.51.27, 34.140.33.92, 185.212.82.24); cert SAN mt5demowebterminal.ftmo.com (Let's Encrypt YE2).
+//     Note: SearchMQ sets is_demo=false on FTMO-Demo; DemoServerVerified=true permits directory check while
+//     post-login VerifyDemoAccount still unconditionally blocks any real/live account group.
+//   - FTMO-Server..FTMO-Server5, FTMO-Demo2, Exness, IC Markets, etc. remain explicitly excluded until audited.
 var verifiedBrokerTLSRegistry = map[string]BrokerTLSProfile{
 	"metaquotes-demo": {
 		Server:       "MetaQuotes-Demo",

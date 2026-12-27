@@ -141,29 +141,29 @@ type AuthCredentials struct {
 // Fields that are absent, undecoded, or unverified for a broker/server must be marked *Available=false
 // rather than fabricated or silently derived.
 type NormalizedAccount struct {
-	BrokerID                string      `json:"brokerId"`
-	Protocol                ProtocolID  `json:"protocol"`
-	Server                  string      `json:"server"`
-	AccountID               string      `json:"accountId"`
-	Currency                string      `json:"currency"`
-	Group                   string      `json:"group,omitempty"`
-	Leverage                int         `json:"leverage"`
-	Environment             Environment `json:"environment"`
-	AccountMode             AccountMode `json:"accountMode"`
-	Balance                 float64     `json:"balance"`
-	BalanceAvailable        bool        `json:"balanceAvailable"`
-	Credit                  float64     `json:"credit"`
-	CreditAvailable         bool        `json:"creditAvailable"`
-	Equity                  float64     `json:"equity"`
-	EquityAvailable         bool        `json:"equityAvailable"`
-	Margin                  float64     `json:"margin"`
-	MarginAvailable         bool        `json:"marginAvailable"`
-	FreeMargin              float64     `json:"freeMargin"`
-	FreeMarginAvailable     bool        `json:"freeMarginAvailable"`
-	MarginLevel             *float64    `json:"marginLevel,omitempty"`
-	MarginLevelAvailable    bool        `json:"marginLevelAvailable"`
-	FloatingProfit          float64     `json:"floatingProfit"`
-	FloatingProfitAvailable bool        `json:"floatingProfitAvailable"`
+	BrokerID                string                        `json:"brokerId"`
+	Protocol                ProtocolID                    `json:"protocol"`
+	Server                  string                        `json:"server"`
+	AccountID               string                        `json:"accountId"`
+	Currency                string                        `json:"currency"`
+	Group                   string                        `json:"group,omitempty"`
+	Leverage                int                           `json:"leverage"`
+	Environment             Environment                   `json:"environment"`
+	AccountMode             AccountMode                   `json:"accountMode"`
+	Balance                 float64                       `json:"balance"`
+	BalanceAvailable        bool                          `json:"balanceAvailable"`
+	Credit                  float64                       `json:"credit"`
+	CreditAvailable         bool                          `json:"creditAvailable"`
+	Equity                  float64                       `json:"equity"`
+	EquityAvailable         bool                          `json:"equityAvailable"`
+	Margin                  float64                       `json:"margin"`
+	MarginAvailable         bool                          `json:"marginAvailable"`
+	FreeMargin              float64                       `json:"freeMargin"`
+	FreeMarginAvailable     bool                          `json:"freeMarginAvailable"`
+	MarginLevel             *float64                      `json:"marginLevel,omitempty"`
+	MarginLevelAvailable    bool                          `json:"marginLevelAvailable"`
+	FloatingProfit          float64                       `json:"floatingProfit"`
+	FloatingProfitAvailable bool                          `json:"floatingProfitAvailable"`
 	FromCache               bool                          `json:"fromCache"`
 	FetchedAt               time.Time                     `json:"fetchedAt"`
 	TelemetryNote           string                        `json:"telemetryNote,omitempty"`
@@ -369,13 +369,13 @@ type CancelOrderRequest struct {
 type ExecutionStatus string
 
 const (
-	ExecutionStatusFilled     ExecutionStatus = "filled"
-	ExecutionStatusPartial    ExecutionStatus = "partial"
-	ExecutionStatusAccepted   ExecutionStatus = "accepted"
-	ExecutionStatusModified   ExecutionStatus = "modified"
-	ExecutionStatusCancelled  ExecutionStatus = "cancelled"
-	ExecutionStatusRejected   ExecutionStatus = "rejected"
-	ExecutionStatusAmbiguous  ExecutionStatus = "ambiguous"
+	ExecutionStatusFilled    ExecutionStatus = "filled"
+	ExecutionStatusPartial   ExecutionStatus = "partial"
+	ExecutionStatusAccepted  ExecutionStatus = "accepted"
+	ExecutionStatusModified  ExecutionStatus = "modified"
+	ExecutionStatusCancelled ExecutionStatus = "cancelled"
+	ExecutionStatusRejected  ExecutionStatus = "rejected"
+	ExecutionStatusAmbiguous ExecutionStatus = "ambiguous"
 )
 
 // ExecutionReport is the normalized result of a submitted trade lifecycle operation.

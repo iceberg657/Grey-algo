@@ -784,13 +784,13 @@ func TestStage3SessionHTTPAuthorizationAndIsolation(t *testing.T) {
 	defer sm.Shutdown()
 
 	cfg := &config.Config{
-		Host:            "127.0.0.1",
-		Port:            8085,
-		InternalSecret:  testInternalSecret,
-		IsProduction:    true,
-		TradingEnabled:  false,
-		DefaultTimeout:  5 * time.Second,
-		DirectoryTTL:    time.Hour,
+		Host:           "127.0.0.1",
+		Port:           8085,
+		InternalSecret: testInternalSecret,
+		IsProduction:   true,
+		TradingEnabled: false,
+		DefaultTimeout: 5 * time.Second,
+		DirectoryTTL:   time.Hour,
 	}
 	svc := connector.NewServiceWithSessionManager(cfg, disc, prober, sm)
 	mux := http.NewServeMux()
