@@ -11,6 +11,7 @@ import (
 	"github.com/voorz/mtapi"
 	"greyalpha/backend/mt5-connector/internal/discovery"
 	"greyalpha/backend/mt5-connector/internal/latency"
+	"greyalpha/backend/mt5-connector/internal/registry"
 	"greyalpha/backend/mt5-connector/internal/security"
 )
 
@@ -170,18 +171,25 @@ func PrepareSecureDialConfig(
 		timeout = 10 * time.Second
 	}
 
-	// 6. Pin mtapi.Config.Host strictly to the SSRF-validated literal public IP:443 and set Config.Directory nil.
+	// 6. Enforce broker execution policy (fail closed: DisableRequoteRetry=true unless profile explicitly enables auto-retry).
+	disableRequoteRetry := true
+	if brokerProfile, regErr := registry.LookupProfile(profile.Server); regErr == nil {
+		disableRequoteRetry = !brokerProfile.ExecutionQuirks.AutoRetryRequotes
+	}
+
+	// 7. Pin mtapi.Config.Host strictly to the SSRF-validated literal public IP:443 and set Config.Directory nil.
 	// Note: mtapi.Config.resolveAddrs short-circuits immediately on non-empty Host without touching SearchMQ or DNS,
 	// while Config.Server is required by mtapi's CmdLogin payload and verified by ValidateSafeMTAPIConfig against the allowlist.
 	cfg := mtapi.Config{
-		Login:         req.Login,
-		Password:      req.Password,
-		Host:          selected,
-		Server:        profile.Server,
-		Directory:     nil,
-		Timeout:       timeout,
-		TLSConfig:     tlsCfg,
-		AutoReconnect: true,
+		Login:               req.Login,
+		Password:            req.Password,
+		Host:                selected,
+		Server:              profile.Server,
+		Directory:           nil,
+		Timeout:             timeout,
+		TLSConfig:           tlsCfg,
+		AutoReconnect:       true,
+		DisableRequoteRetry: disableRequoteRetry,
 	}
 
 	if err := ValidateSafeMTAPIConfig(cfg); err != nil {
@@ -243,6 +251,14 @@ func ValidateSafeMTAPIConfig(cfg mtapi.Config) error {
 	if !strings.EqualFold(cfg.TLSConfig.ServerName, profile.TLSHostname) {
 		return fmt.Errorf("%w: TLSConfig.ServerName %q does not match verified profile hostname %q",
 			ErrUnsafeDialConfig, cfg.TLSConfig.ServerName, profile.TLSHostname)
+	}
+	brokerProfile, regErr := registry.LookupProfile(cfg.Server)
+	if regErr != nil {
+		return fmt.Errorf("%w: %v", ErrUnsafeDialConfig, regErr)
+	}
+	if !brokerProfile.ExecutionQuirks.AutoRetryRequotes && !cfg.DisableRequoteRetry {
+		return fmt.Errorf("%w: Config.DisableRequoteRetry must be true for server %q (profile AutoRetryRequotes=false)",
+			ErrUnsafeDialConfig, cfg.Server)
 	}
 	return nil
 }

@@ -105,8 +105,50 @@ func TestPrepareSecureDialConfigFiltersUnsafeEndpointsAndPinsHost(t *testing.T) 
 	if plan.Config.TLSConfig.ServerName != "metatrader5.com" {
 		t.Fatalf("expected verified ServerName 'metatrader5.com', got %q", plan.Config.TLSConfig.ServerName)
 	}
+	if !plan.Config.DisableRequoteRetry {
+		t.Fatalf("expected mtapi.Config.DisableRequoteRetry=true per MetaQuotes-Demo AutoRetryRequotes=false policy")
+	}
 	if len(dialedTargets) != 1 || dialedTargets[0] != "194.164.179.214:443" {
 		t.Fatalf("unexpected dialed targets during probe: %v", dialedTargets)
+	}
+}
+
+func TestPrepareSecureDialConfigEnforcesFTMODisableRequoteRetry(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("mock listener failed: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	disc := discovery.NewServiceWithConfig(
+		time.Minute,
+		16,
+		mockServerClient("FTMO-Demo", false, []string{"193.30.23.133:443"}),
+	)
+	prober := latency.NewProberWithDeps(nil, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+	})
+
+	plan, err := connector.PrepareSecureDialConfig(context.Background(), disc, prober, connector.SecureDialRequest{
+		Server: "FTMO-Demo",
+	})
+	if err != nil {
+		t.Fatalf("FTMO-Demo PrepareSecureDialConfig failed: %v", err)
+	}
+	if !plan.Config.DisableRequoteRetry {
+		t.Fatalf("expected FTMO-Demo plan.Config.DisableRequoteRetry=true (profile AutoRetryRequotes=false)")
+	}
+	if err := connector.ValidateSafeMTAPIConfig(plan.Config); err != nil {
+		t.Fatalf("expected FTMO-Demo plan.Config to pass ValidateSafeMTAPIConfig, got %v", err)
 	}
 }
 
@@ -160,10 +202,20 @@ func TestValidateSafeMTAPIConfigInvariantsAndGuardedDial(t *testing.T) {
 		t.Fatalf("BuildVerifiedBrokerTLSConfig failed: %v", err)
 	}
 
+	ftmoTLS, err := security.BuildVerifiedBrokerTLSConfig("193.30.23.133:443", &security.BrokerTLSProfile{
+		Server:       "FTMO-Demo",
+		TLSHostname:  "mt5demowebterminal.ftmo.com",
+		RequiredPort: "443",
+	})
+	if err != nil {
+		t.Fatalf("BuildVerifiedBrokerTLSConfig (FTMO-Demo) failed: %v", err)
+	}
+
 	validCfg := mtapi.Config{
-		Host:      "194.164.179.214:443",
-		Server:    "MetaQuotes-Demo",
-		TLSConfig: validTLS,
+		Host:                "194.164.179.214:443",
+		Server:              "MetaQuotes-Demo",
+		TLSConfig:           validTLS,
+		DisableRequoteRetry: true,
 	}
 	if err := connector.ValidateSafeMTAPIConfig(validCfg); err != nil {
 		t.Fatalf("expected valid config to pass ValidateSafeMTAPIConfig, got %v", err)
@@ -178,16 +230,18 @@ func TestValidateSafeMTAPIConfigInvariantsAndGuardedDial(t *testing.T) {
 		name string
 		cfg  mtapi.Config
 	}{
-		{"Empty Host with Server (SearchMQ bypass)", mtapi.Config{Server: "MetaQuotes-Demo", Host: "", TLSConfig: validTLS}},
-		{"Unapproved broker Server", mtapi.Config{Server: "ExnessCY-Demo", Host: "194.164.179.214:443", TLSConfig: validTLS}},
-		{"Directory non-nil", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", Directory: mtapi.NewDirectoryCache(time.Minute), TLSConfig: validTLS}},
-		{"Hostname instead of literal IP", mtapi.Config{Server: "MetaQuotes-Demo", Host: "web.metatrader5.com:443", TLSConfig: validTLS}},
-		{"Private IP in Host", mtapi.Config{Server: "MetaQuotes-Demo", Host: "10.0.0.1:443", TLSConfig: validTLS}},
-		{"Metadata IP in Host", mtapi.Config{Server: "MetaQuotes-Demo", Host: "169.254.169.254:443", TLSConfig: validTLS}},
-		{"Non-443 port", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:1950", TLSConfig: validTLS}},
-		{"Nil TLSConfig", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: nil}},
-		{"InsecureSkipVerify=true", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "metatrader5.com"}}},
-		{"Mismatched TLS ServerName", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: &tls.Config{InsecureSkipVerify: false, ServerName: "evil.example.com"}}},
+		{"Empty Host with Server (SearchMQ bypass)", mtapi.Config{Server: "MetaQuotes-Demo", Host: "", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Unapproved broker Server", mtapi.Config{Server: "ExnessCY-Demo", Host: "194.164.179.214:443", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Directory non-nil", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", Directory: mtapi.NewDirectoryCache(time.Minute), TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Hostname instead of literal IP", mtapi.Config{Server: "MetaQuotes-Demo", Host: "web.metatrader5.com:443", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Private IP in Host", mtapi.Config{Server: "MetaQuotes-Demo", Host: "10.0.0.1:443", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Metadata IP in Host", mtapi.Config{Server: "MetaQuotes-Demo", Host: "169.254.169.254:443", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Non-443 port", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:1950", TLSConfig: validTLS, DisableRequoteRetry: true}},
+		{"Nil TLSConfig", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: nil, DisableRequoteRetry: true}},
+		{"InsecureSkipVerify=true", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "metatrader5.com"}, DisableRequoteRetry: true}},
+		{"Mismatched TLS ServerName", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: &tls.Config{InsecureSkipVerify: false, ServerName: "evil.example.com"}, DisableRequoteRetry: true}},
+		{"DisableRequoteRetry=false for MetaQuotes-Demo", mtapi.Config{Server: "MetaQuotes-Demo", Host: "194.164.179.214:443", TLSConfig: validTLS, DisableRequoteRetry: false}},
+		{"DisableRequoteRetry=false for FTMO-Demo", mtapi.Config{Server: "FTMO-Demo", Host: "193.30.23.133:443", TLSConfig: ftmoTLS, DisableRequoteRetry: false}},
 	}
 
 	for _, tc := range unsafeCases {

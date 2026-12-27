@@ -3,6 +3,8 @@ package mtapi_test
 import (
 	"context"
 	"errors"
+	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -460,5 +462,178 @@ func TestSendTrade_PreSubmitCanceledWrapsErrNotSubmitted(t *testing.T) {
 	fake.mu.Unlock()
 	if count != 0 {
 		t.Fatalf("expected 0 wire sends for pre-canceled context, got %d", count)
+	}
+}
+
+func TestPendingOrderAndStopValidationRejectsInvalidPrices(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, nil, mtapi.ExecutionAuto)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+
+	badPrices := []float64{0, -1.08, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, p := range badPrices {
+		if _, err := client.BuyLimit(ctx, "EURUSD", 0.01, p, mtapi.TradeOptions{}); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("BuyLimit price=%v: want ErrNotSubmitted, got %v", p, err)
+		}
+		if _, err := client.SellStop(ctx, "EURUSD", 0.01, p, mtapi.TradeOptions{}); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("SellStop price=%v: want ErrNotSubmitted, got %v", p, err)
+		}
+		if _, err := client.BuyStopLimit(ctx, "EURUSD", 0.01, p, 1.09, mtapi.TradeOptions{}); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("BuyStopLimit trigger=%v: want ErrNotSubmitted, got %v", p, err)
+		}
+		pv := p
+		if _, err := client.ModifyOrder(ctx, 900002, &pv, nil, nil); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("ModifyOrder price=%v: want ErrNotSubmitted, got %v", p, err)
+		}
+	}
+
+	badStops := []float64{-0.01, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, s := range badStops {
+		sv := s
+		if _, err := client.BuyLimit(ctx, "EURUSD", 0.01, 1.08, mtapi.TradeOptions{SL: s}); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("BuyLimit sl=%v: want ErrNotSubmitted, got %v", s, err)
+		}
+		if _, err := client.ModifyPosition(ctx, 900001, &sv, nil, nil); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("ModifyPosition sl=%v: want ErrNotSubmitted, got %v", s, err)
+		}
+		if _, err := client.ModifyOrder(ctx, 900002, nil, nil, &sv); !errors.Is(err, mtapi.ErrNotSubmitted) {
+			t.Fatalf("ModifyOrder tp=%v: want ErrNotSubmitted, got %v", s, err)
+		}
+	}
+
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 wire sends for invalid prices/stops, got %d", count)
+	}
+}
+
+func TestPreSubmitCancelAcrossTradeMethods(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, nil, mtapi.ExecutionAuto)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	sl := 1.07
+	price := 1.08
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"BuyLimit", func() error { _, e := client.BuyLimit(canceledCtx, "EURUSD", 0.01, 1.08, mtapi.TradeOptions{}); return e }()},
+		{"ModifyPosition", func() error { _, e := client.ModifyPosition(canceledCtx, 900001, &sl, nil, nil); return e }()},
+		{"ModifyOrder", func() error { _, e := client.ModifyOrder(canceledCtx, 900002, &price, nil, nil); return e }()},
+		{"CancelOrder", func() error { _, e := client.CancelOrder(canceledCtx, 900002, nil); return e }()},
+	}
+	for _, tc := range cases {
+		if !errors.Is(tc.err, mtapi.ErrNotSubmitted) || !errors.Is(tc.err, context.Canceled) {
+			t.Fatalf("%s: expected ErrNotSubmitted wrapping context.Canceled, got %v", tc.name, tc.err)
+		}
+	}
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 wire sends for pre-canceled trade methods, got %d", count)
+	}
+}
+
+func TestRequoteWaitRespectsCancellation(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, func(f *fakeMT5) {
+		f.requoteCloses = 2
+	}, mtapi.ExecutionAuto)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+	if _, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{}); err != nil {
+		t.Fatalf("Buy: %v", err)
+	}
+
+	closeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	requoted := make(chan struct{})
+	var reqOnce sync.Once
+	client.OnTrade(func(ev mtapi.TradeEvent) {
+		if ev.Retcode == mtapi.RetcodeRequote {
+			reqOnce.Do(func() { close(requoted) })
+		}
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.ClosePosition(closeCtx, 900001, nil, mtapi.TradeOptions{})
+		errCh <- err
+	}()
+
+	select {
+	case <-requoted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for requote event")
+	}
+	// Allow sendTrade to consume the buffered 10004 event and enter the 800ms requote wait.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	err := <-errCh
+	if !errors.Is(err, mtapi.ErrNotSubmitted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrNotSubmitted wrapping context.Canceled during requote wait, got %v", err)
+	}
+
+	fake.mu.Lock()
+	count := len(fake.tradeActions)
+	fake.mu.Unlock()
+	// 1 buy + 1 close attempt (retry aborted by cancellation during requote wait)
+	if count != 2 {
+		t.Fatalf("expected 2 total wire sends (no retry after cancel during requote wait), got %d", count)
+	}
+}
+
+func TestConcurrentExecutionModeLearning(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, func(f *fakeMT5) {
+		f.marketOnly = true
+	}, mtapi.ExecutionAuto)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatalf("SubscribeQuote: %v", err)
+	}
+
+	const workers = 6
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.Retcode != mtapi.RetcodeDone {
+				errs <- errors.New("unexpected non-DONE retcode")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Buy failed: %v", err)
+	}
+
+	// Follow-up trade must directly use learned MARKET action (3) without probing INSTANT (2).
+	fake.mu.Lock()
+	before := len(fake.tradeActions)
+	fake.mu.Unlock()
+	if _, err := client.Buy(ctx, "EURUSD", 0.01, mtapi.TradeOptions{}); err != nil {
+		t.Fatalf("follow-up Buy failed: %v", err)
+	}
+	fake.mu.Lock()
+	afterActions := append([]uint32(nil), fake.tradeActions[before:]...)
+	fake.mu.Unlock()
+	if len(afterActions) != 1 || afterActions[0] != 3 {
+		t.Fatalf("expected single learned MARKET action [3], got %v", afterActions)
 	}
 }

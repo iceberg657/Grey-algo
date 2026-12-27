@@ -75,6 +75,14 @@ const (
 	adapterStepTolerance  = 1e-5
 )
 
+func isInvalidPositivePrice(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0) || v <= 0
+}
+
+func isInvalidOptionalStop(v *float64) bool {
+	return v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0)
+}
+
 func preSubmitContextErr(idempotencyKey, symbol string, err error) (broker.ExecutionReport, error) {
 	report := broker.ExecutionReport{
 		IdempotencyKey: idempotencyKey,
@@ -119,8 +127,11 @@ func (e *ExecutionAdapter) PlaceMarketOrder(ctx context.Context, req broker.Orde
 		return broker.ExecutionReport{}, err
 	}
 	sym := strings.TrimSpace(req.Symbol)
-	if sym == "" || req.Volume <= 0 {
-		return broker.ExecutionReport{}, fmt.Errorf("%w: symbol and positive volume are required", broker.ErrInvalidOrder)
+	if sym == "" || isInvalidPositivePrice(req.Volume) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: symbol and positive finite volume are required", broker.ErrInvalidOrder)
+	}
+	if isInvalidOptionalStop(req.SL) || isInvalidOptionalStop(req.TP) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: SL/TP must be non-negative finite numbers", broker.ErrInvalidOrder)
 	}
 	if req.Type != "" && req.Type != broker.OrderTypeMarket {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: PlaceMarketOrder requires order type market", broker.ErrInvalidOrder)
@@ -157,8 +168,11 @@ func (e *ExecutionAdapter) PlacePendingOrder(ctx context.Context, req broker.Ord
 		return broker.ExecutionReport{}, err
 	}
 	sym := strings.TrimSpace(req.Symbol)
-	if sym == "" || req.Volume <= 0 || req.Price <= 0 {
-		return broker.ExecutionReport{}, fmt.Errorf("%w: symbol, positive volume, and entry price are required", broker.ErrInvalidOrder)
+	if sym == "" || isInvalidPositivePrice(req.Volume) || isInvalidPositivePrice(req.Price) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: symbol, positive finite volume, and positive finite entry price are required", broker.ErrInvalidOrder)
+	}
+	if isInvalidOptionalStop(req.SL) || isInvalidOptionalStop(req.TP) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: SL/TP must be non-negative finite numbers", broker.ErrInvalidOrder)
 	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, sym, err)
@@ -198,6 +212,9 @@ func (e *ExecutionAdapter) ModifyPosition(ctx context.Context, req broker.Modify
 	ticket, err := parseTicket(req.Ticket, req.PositionID)
 	if err != nil {
 		return broker.ExecutionReport{}, err
+	}
+	if isInvalidOptionalStop(req.SL) || isInvalidOptionalStop(req.TP) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: SL/TP must be non-negative finite numbers", broker.ErrInvalidOrder)
 	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
@@ -292,6 +309,12 @@ func (e *ExecutionAdapter) ModifyPendingOrder(ctx context.Context, req broker.Mo
 	// would silently overwrite existing broker-side stops with 0.
 	if req.SL == nil || req.TP == nil {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: pending order SL/TP must both be explicitly specified on MT5 WebTerminal (use 0 to clear)", broker.ErrInvalidOrder)
+	}
+	if req.Price != nil && isInvalidPositivePrice(*req.Price) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: pending order price must be a positive finite number", broker.ErrInvalidOrder)
+	}
+	if isInvalidOptionalStop(req.SL) || isInvalidOptionalStop(req.TP) {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: SL/TP must be non-negative finite numbers", broker.ErrInvalidOrder)
 	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)

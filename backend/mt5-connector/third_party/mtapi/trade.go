@@ -135,13 +135,48 @@ func (c *Client) SellStopLimit(ctx context.Context, symbol string, volume, stopP
 // placeOrder implements the quote-priced order placements (market and
 // pending). dirType is the order's direction (TypeBuy/TypeSell),
 // opType is the trade_type written to the Op record.
+func validateFinitePositive(label string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return fmt.Errorf("%w: invalid %s %v (must be positive finite)", ErrNotSubmitted, label, v)
+	}
+	return nil
+}
+
+func validateFiniteNonNegative(label string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%w: invalid %s %v (must be non-negative finite)", ErrNotSubmitted, label, v)
+	}
+	return nil
+}
+
 func (c *Client) placeOrder(ctx context.Context, action uint32, dirType int, opType uint32, symbol string, volume, price, trigger float64, opts TradeOptions) (TradeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	if err := validateFinitePositive("volume", volume); err != nil {
+		return TradeResult{}, err
+	}
+	if err := validateFiniteNonNegative("SL", opts.SL); err != nil {
+		return TradeResult{}, err
+	}
+	if err := validateFiniteNonNegative("TP", opts.TP); err != nil {
+		return TradeResult{}, err
+	}
+	if action == wire.TradePending {
+		if err := validateFinitePositive("pending price", price); err != nil {
+			return TradeResult{}, err
+		}
+		if opType == wire.TypeBuyStopLimit || opType == wire.TypeSellStopLimit {
+			if err := validateFinitePositive("stop-limit trigger price", trigger); err != nil {
+				return TradeResult{}, err
+			}
+		}
+	}
 	sym, ok := c.Symbol(symbol)
 	if !ok {
 		return TradeResult{}, fmt.Errorf("%w: %s", ErrSymbolNotFound, symbol)
 	}
-	q, ok := c.Quote(symbol)
-	if !ok {
+	if _, ok := c.Quote(symbol); !ok {
 		return TradeResult{}, fmt.Errorf("%w: %s", ErrNoQuote, symbol)
 	}
 	filling := uint32(wire.FillFOK)
@@ -171,9 +206,6 @@ func (c *Client) placeOrder(ctx context.Context, action uint32, dirType int, opT
 	var result TradeResult
 	var err error
 	if action == wire.TradePending {
-		if price == 0 {
-			price = dirPrice(q, dirType)
-		}
 		result, err = c.doTrade(ctx, build(action, price))
 	} else {
 		priceFor := func() (float64, bool) {
@@ -236,6 +268,14 @@ func (c *Client) PartialClose(ctx context.Context, ticket int64, volume float64,
 }
 
 func (c *Client) closePosition(ctx context.Context, ticket int64, closeVolume float64, ref *PositionRef, opts TradeOptions) (TradeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	if closeVolume != 0 {
+		if err := validateFinitePositive("close volume", closeVolume); err != nil {
+			return TradeResult{}, err
+		}
+	}
 	pos, err := c.resolvePosition(ctx, ticket, ref)
 	if err != nil {
 		return TradeResult{}, err
@@ -315,6 +355,19 @@ func dirPrice(q Quote, dirType int) float64 {
 // ModifyPosition changes a position's stop-loss and/or take-profit. A
 // nil sl or tp keeps the position's current value.
 func (c *Client) ModifyPosition(ctx context.Context, ticket int64, sl, tp *float64, ref *PositionRef) (TradeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	if sl != nil {
+		if err := validateFiniteNonNegative("SL", *sl); err != nil {
+			return TradeResult{}, err
+		}
+	}
+	if tp != nil {
+		if err := validateFiniteNonNegative("TP", *tp); err != nil {
+			return TradeResult{}, err
+		}
+	}
 	pos, err := c.resolvePosition(ctx, ticket, ref)
 	if err != nil {
 		return TradeResult{}, err
@@ -360,6 +413,9 @@ func (c *Client) ModifyPosition(ctx context.Context, ticket int64, sl, tp *float
 // CancelOrder cancels a pending order. ref may supply the order's
 // fields directly to bypass the order-list lookup (see OrderRef).
 func (c *Client) CancelOrder(ctx context.Context, ticket int64, ref *OrderRef) (TradeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
 	order, err := c.resolveOrder(ctx, ticket, ref)
 	if err != nil {
 		return TradeResult{}, err
@@ -396,9 +452,27 @@ func (c *Client) CancelOrder(ctx context.Context, ticket int64, ref *OrderRef) (
 // the zero values the order was parsed with, exactly as in the
 // reference).
 func (c *Client) ModifyOrder(ctx context.Context, ticket int64, price, sl, tp *float64) (TradeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	if price != nil {
+		if err := validateFinitePositive("pending price", *price); err != nil {
+			return TradeResult{}, err
+		}
+	}
+	if sl != nil {
+		if err := validateFiniteNonNegative("SL", *sl); err != nil {
+			return TradeResult{}, err
+		}
+	}
+	if tp != nil {
+		if err := validateFiniteNonNegative("TP", *tp); err != nil {
+			return TradeResult{}, err
+		}
+	}
 	orders, err := c.Orders(ctx)
 	if err != nil {
-		return TradeResult{}, err
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
 	}
 	var order *Order
 	for i := range orders {
@@ -458,7 +532,12 @@ func (c *Client) resolvePosition(ctx context.Context, ticket int64, ref *Positio
 	if ok {
 		return pos, nil
 	}
-	if positions, err := c.Positions(ctx); err == nil {
+	positions, err := c.Positions(ctx)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Position{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+		}
+	} else {
 		for _, p := range positions {
 			if p.Ticket == ticket {
 				return p, nil
@@ -481,7 +560,12 @@ func (c *Client) resolveOrder(ctx context.Context, ticket int64, ref *OrderRef) 
 	if ok {
 		return order, nil
 	}
-	if orders, err := c.Orders(ctx); err == nil {
+	orders, err := c.Orders(ctx)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Order{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+		}
+	} else {
 		for _, o := range orders {
 			if o.Ticket == ticket {
 				return o, nil
@@ -516,6 +600,12 @@ func (c *Client) marketAction(symbol string) (action uint32, mayFallback bool) {
 }
 
 func (c *Client) learnExecAction(symbol string, action uint32) {
+	if c.cfg.Execution != ExecutionAuto {
+		return
+	}
+	if action != wire.TradeMarket && action != wire.TradeInstant {
+		return
+	}
 	c.stateMu.Lock()
 	c.execLearned[symbol] = action
 	c.stateMu.Unlock()
@@ -551,6 +641,9 @@ func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(a
 	if err != nil || !mayFallback || res.Retcode != RetcodeInvalid || !isUnambiguousNoExecution(res) {
 		return res, err
 	}
+	if err := ctx.Err(); err != nil {
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
 	var other uint32 = wire.TradeMarket
 	if action == wire.TradeMarket {
 		other = wire.TradeInstant
@@ -579,14 +672,20 @@ func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, actio
 				if q, ok := c.Quote(symbol); ok && q.Time.After(usedQuoteTime) {
 					break
 				}
+				timer := time.NewTimer(50 * time.Millisecond)
 				select {
-				case <-time.After(50 * time.Millisecond):
+				case <-timer.C:
 				case <-ctx.Done():
+					timer.Stop()
 					return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, ctx.Err())
 				case <-c.done:
+					timer.Stop()
 					return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, ErrClosed)
 				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
 		}
 		if q, ok := c.Quote(symbol); ok {
 			usedQuoteTime = q.Time
@@ -650,7 +749,7 @@ drain:
 	if err != nil {
 		return TradeResult{}, fmt.Errorf("%w: %w", ErrNotSubmitted, err)
 	}
-	if err := c.sendEncryptedOn(sess, wire.CmdTrade, op); err != nil {
+	if err := c.sendTradeEncryptedOn(ctx, sess, wire.CmdTrade, op); err != nil {
 		return TradeResult{}, err
 	}
 

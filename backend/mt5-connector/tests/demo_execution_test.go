@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1382,5 +1383,55 @@ func TestMt5webAdapter_VolumeLimitsDefenseInDepth(t *testing.T) {
 		IdempotencyKey: "lim-ok-part", Ticket: 7002, Volume: ptrF(0.04),
 	}); err != nil || rep.Status != broker.ExecutionStatusFilled || rep.Symbol != "EURUSD" {
 		t.Fatalf("valid partial close failed: status=%s symbol=%q err=%v", rep.Status, rep.Symbol, err)
+	}
+}
+
+func TestMt5webAdapter_InvalidPriceAndStopRejection(t *testing.T) {
+	cfg := unlockedDemoConfig(t, []string{"FTMO-Demo:15110022"})
+	eng, err := execution.NewEngine(cfg, cfg.StateEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	prof, _ := registry.LookupProfile("FTMO-Demo")
+	client := newStubExecClient("FTMO-Demo", 15110022, "demo\\ftmo")
+	adapter, _ := mt5web.NewAdapterWithGate(client, *prof, nil, eng.GateCheck)
+	execAd, _ := adapter.ExecutionAdapter()
+
+	badPrices := []float64{0, -1.08, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, p := range badPrices {
+		if _, err := execAd.PlacePendingOrder(context.Background(), broker.OrderRequest{
+			IdempotencyKey: "bad-pend-price", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeBuyLimit, Volume: 0.01, Price: p,
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("PlacePendingOrder price=%v: expected ErrInvalidOrder, got %v", p, err)
+		}
+		if _, err := execAd.ModifyPendingOrder(context.Background(), broker.ModifyOrderRequest{
+			IdempotencyKey: "bad-mod-pend-price", Ticket: 8001, Symbol: "EURUSD", Price: ptrF(p), SL: ptrF(0), TP: ptrF(0),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("ModifyPendingOrder price=%v: expected ErrInvalidOrder, got %v", p, err)
+		}
+	}
+
+	badStops := []float64{-0.01, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, s := range badStops {
+		if _, err := execAd.PlaceMarketOrder(context.Background(), broker.OrderRequest{
+			IdempotencyKey: "bad-mkt-sl", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeMarket, Volume: 0.01, SL: ptrF(s),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("PlaceMarketOrder sl=%v: expected ErrInvalidOrder, got %v", s, err)
+		}
+		if _, err := execAd.PlacePendingOrder(context.Background(), broker.OrderRequest{
+			IdempotencyKey: "bad-pend-tp", Symbol: "EURUSD", Side: broker.OrderSideBuy, Type: broker.OrderTypeBuyLimit, Volume: 0.01, Price: 1.08, TP: ptrF(s),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("PlacePendingOrder tp=%v: expected ErrInvalidOrder, got %v", s, err)
+		}
+		if _, err := execAd.ModifyPosition(context.Background(), broker.ModifyPositionRequest{
+			IdempotencyKey: "bad-mod-pos-sl", Ticket: 7001, Symbol: "EURUSD", SL: ptrF(s),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("ModifyPosition sl=%v: expected ErrInvalidOrder, got %v", s, err)
+		}
+		if _, err := execAd.ModifyPendingOrder(context.Background(), broker.ModifyOrderRequest{
+			IdempotencyKey: "bad-mod-pend-sl", Ticket: 8001, Symbol: "EURUSD", SL: ptrF(s), TP: ptrF(0),
+		}); !errors.Is(err, broker.ErrInvalidOrder) {
+			t.Fatalf("ModifyPendingOrder sl=%v: expected ErrInvalidOrder, got %v", s, err)
+		}
 	}
 }

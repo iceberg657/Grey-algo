@@ -512,6 +512,39 @@ func (c *Client) sendEncryptedOn(sess *session, cmdID uint16, payload []byte) er
 	return nil
 }
 
+// sendTradeEncryptedOn builds, encrypts, and writes a trade command only if
+// the session is live and ctx has not been canceled before acquiring sendMu.
+// Any failure before sess.conn.Send wraps ErrNotSubmitted so callers never
+// treat pre-send cancellation as an ambiguous execution outcome.
+func (c *Client) sendTradeEncryptedOn(ctx context.Context, sess *session, cmdID uint16, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	var rb [2]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	plain := wire.BuildCommand(rb[0], rb[1], cmdID, payload)
+	enc, err := cryptox.AESEncrypt(sess.key, plain)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSubmitted, err)
+	}
+	select {
+	case <-sess.dead:
+		return fmt.Errorf("%w: %w", ErrNotSubmitted, connError(errors.New("session is down")))
+	default:
+	}
+	if err := sess.conn.Send(wire.PackWire(enc)); err != nil {
+		return connError(err)
+	}
+	return nil
+}
+
 // sendEncrypted sends one command on the live session, waiting for
 // a reconnect when the client is configured for it.
 func (c *Client) sendEncrypted(ctx context.Context, cmdID uint16, payload []byte) error {
@@ -565,6 +598,9 @@ func (c *Client) sendAndWaitOnce(ctx context.Context, cmdID uint16, payload []by
 	}()
 
 	if err := c.sendEncryptedOn(sess, cmdID, payload); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		if c.cfg.AutoReconnect && !c.isDone() {
 			return nil, true, nil
 		}
@@ -577,6 +613,9 @@ func (c *Client) sendAndWaitOnce(ctx context.Context, cmdID uint16, payload []by
 	case resp := <-ch:
 		return resp, false, nil
 	case <-sess.dead:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		if c.cfg.AutoReconnect && !c.isDone() {
 			return nil, true, nil
 		}
@@ -780,9 +819,11 @@ func (c *Client) reconnectSupervisor() {
 				c.sessMu.Unlock()
 				return
 			}
+			timer := time.NewTimer(backoff)
 			select {
-			case <-time.After(backoff):
+			case <-timer.C:
 			case <-c.done:
+				timer.Stop()
 				return
 			}
 			if backoff < 30*time.Second {
