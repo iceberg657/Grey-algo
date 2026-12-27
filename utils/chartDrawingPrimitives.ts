@@ -736,9 +736,17 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
     this.requestUpdateFn?.();
   }
 
-  hitTestDrawing(x: number, y: number, containerWidth: number, containerHeight: number): DrawingHitResult | null {
+  hitTestDrawing(
+    x: number,
+    y: number,
+    containerWidth: number,
+    containerHeight: number,
+    isTouch: boolean = false
+  ): DrawingHitResult | null {
     if (!this.chart || !this.series) return null;
-    const threshold = 10;
+    const threshold = isTouch ? 18 : 10;
+    const handlePad = isTouch ? 6 : 2;
+    const bodyPad = isTouch ? 10 : 4;
 
     const toPx = (pt: DrawingAnchorPoint): PixelPoint | null => {
       const py = this.series!.priceToCoordinate(pt.price);
@@ -769,7 +777,7 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
               hy = p.y;
             }
           }
-          if (hx !== null && hy !== null && Math.hypot(x - hx, y - hy) <= threshold + 2) {
+          if (hx !== null && hy !== null && Math.hypot(x - hx, y - hy) <= threshold + handlePad) {
             return { drawingId: d.id, handleIndex: hIdx };
           }
         }
@@ -780,10 +788,10 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
         const p2 = toPx(d.points[1]);
         const p3 = toPx(d.points[2]);
         if (p1 && p2 && p3) {
-          const minX = Math.min(p1.x, p2.x, p3.x) - 4;
-          const maxX = Math.max(p1.x + 80, p2.x, p3.x) + 4;
-          const minY = Math.min(p1.y, p2.y, p3.y) - 6;
-          const maxY = Math.max(p1.y, p2.y, p3.y) + 6;
+          const minX = Math.min(p1.x, p2.x, p3.x) - bodyPad;
+          const maxX = Math.max(p1.x + 80, p2.x, p3.x) + bodyPad;
+          const minY = Math.min(p1.y, p2.y, p3.y) - bodyPad;
+          const maxY = Math.max(p1.y, p2.y, p3.y) + bodyPad;
           if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
             return { drawingId: d.id, handleIndex: null };
           }

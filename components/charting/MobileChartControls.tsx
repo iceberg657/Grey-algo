@@ -267,7 +267,7 @@ export const MobileChartControls: React.FC<MobileChartControlsProps> = ({
 
       {/* Bottom Floating Navigation Bar (reference-inspired: left Asset+Timeframe pill, right Pen / Indicators / 3-Dots pill) */}
       <div
-        className={`shrink-0 z-30 px-3 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-2 border-t ${
+        className={`shrink-0 z-30 px-3 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-2 border-t touch-manipulation ${
           isLight
             ? 'bg-slate-100/95 border-slate-200'
             : 'bg-[#05080d] border-slate-900'
@@ -406,7 +406,7 @@ export const MobileChartControls: React.FC<MobileChartControlsProps> = ({
                     value={assetQuery}
                     onChange={(e) => setAssetQuery(e.target.value)}
                     placeholder="Search EURUSD, XAUUSD, BTCUSD, US30..."
-                    className={`w-full pl-9 pr-3 py-2.5 rounded-xl border text-sm ${
+                    className={`w-full pl-9 pr-3 py-2.5 rounded-xl border text-base sm:text-sm ${
                       isLight
                         ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder:text-slate-400'
                         : 'bg-slate-900 border-slate-700 text-white placeholder:text-slate-500'

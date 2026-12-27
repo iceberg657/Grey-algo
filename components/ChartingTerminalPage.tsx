@@ -1152,7 +1152,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`h-[100dvh] w-screen overflow-hidden flex flex-col ${isLight ? 'bg-slate-100 text-slate-900' : 'bg-[#080b11] text-slate-100'} select-none`}
+      className={`h-[100dvh] w-screen overflow-hidden flex flex-col overscroll-none touch-manipulation ${isLight ? 'bg-slate-100 text-slate-900' : 'bg-[#080b11] text-slate-100'} select-none`}
     >
       {/* Top Terminal Header (desktop only — mobile uses floating reference header + bottom bar) */}
       {!isMobileViewport && (

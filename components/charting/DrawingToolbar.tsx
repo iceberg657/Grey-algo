@@ -19,6 +19,7 @@ import {
   Unlock,
   PlayCircle,
   Palette,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useTheme } from '../contexts/ThemeContext';
 import {
@@ -219,6 +220,8 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
   const { theme } = useTheme();
   const [fibPopoverOpen, setFibPopoverOpen] = useState(false);
   const [colorPopoverOpen, setColorPopoverOpen] = useState(false);
+  const [morePopoverOpen, setMorePopoverOpen] = useState(false);
+  const [stylePopoverOpen, setStylePopoverOpen] = useState(false);
 
   const isPosition =
     (drawing.tool === 'long_position' || drawing.tool === 'short_position') && drawing.points.length >= 3;
@@ -270,11 +273,12 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
 
     return (
       <div
-        className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
+        className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-2 py-1 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
           theme === 'light'
             ? 'bg-white/95 border-slate-300 text-slate-800 shadow-slate-300/40'
             : 'bg-[#0d1424]/95 border-slate-700/80 text-slate-200'
         }`}
+        onPointerDown={(e) => e.stopPropagation()}
       >
         <span
           className={`font-mono text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded whitespace-nowrap ${
@@ -284,55 +288,21 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
           {side}
         </span>
 
-        <label className={`flex items-center gap-1 text-[11px] ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>
-          <span>Entry</span>
-          <input
-            type="number"
-            step="any"
-            value={Number(entry.toFixed(precision))}
-            onChange={(e) => updatePointPrice(0, e.target.value)}
-            className={`w-20 !px-1.5 !py-0.5 !text-[11px] font-mono tabular-nums !rounded border ${
-              theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
-            }`}
-          />
-        </label>
-
-        <label className="flex items-center gap-1 text-[11px] text-rose-500 dark:text-rose-400">
-          <span>SL</span>
-          <input
-            type="number"
-            step="any"
-            value={Number(sl.toFixed(precision))}
-            onChange={(e) => updatePointPrice(1, e.target.value)}
-            className={`w-20 !px-1.5 !py-0.5 !text-[11px] font-mono tabular-nums !rounded border ${
-              theme === 'light' ? '!bg-rose-50/80 !border-rose-200 text-rose-900' : '!bg-slate-900 !border-slate-700 text-rose-200'
-            }`}
-          />
-        </label>
-
-        <label className="flex items-center gap-1 text-[11px] text-emerald-500 dark:text-emerald-400">
-          <span>TP</span>
-          <input
-            type="number"
-            step="any"
-            value={Number(tp.toFixed(precision))}
-            onChange={(e) => updatePointPrice(2, e.target.value)}
-            className={`w-20 !px-1.5 !py-0.5 !text-[11px] font-mono tabular-nums !rounded border ${
-              theme === 'light' ? '!bg-emerald-50/80 !border-emerald-200 text-emerald-900' : '!bg-slate-900 !border-slate-700 text-emerald-200'
-            }`}
-          />
-        </label>
-
-        {/* Customizable Target & Stop Colors + Shading Opacity Popover */}
+        {/* Color Tab Popover */}
         <div className="relative">
           <button
             type="button"
-            onClick={() => setColorPopoverOpen((v) => !v)}
-            title="Customize Target & Stop colors, shading opacity, and borders"
-            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
-              theme === 'light'
-                ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
-                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+            onClick={() => {
+              setColorPopoverOpen((v) => !v);
+              setMorePopoverOpen(false);
+            }}
+            title="Change Target & Stop colors, opacity, and borders"
+            className={`inline-flex items-center gap-1.5 min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+              colorPopoverOpen
+                ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-300'
+                : theme === 'light'
+                  ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
             }`}
           >
             <div className="flex items-center -space-x-1">
@@ -340,20 +310,20 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
               <span className="w-2.5 h-2.5 rounded-full border border-black/40" style={{ backgroundColor: stopColor }} />
             </div>
             <Palette size={12} className="text-blue-500 dark:text-blue-400" />
-            <span className="hidden sm:inline">Colors</span>
+            <span>Color</span>
           </button>
 
           {colorPopoverOpen && (
             <div
-              className={`absolute left-0 top-8 w-72 rounded-xl border p-3 shadow-2xl space-y-3 z-50 text-xs ${
+              className={`fixed sm:absolute left-1/2 sm:left-0 -translate-x-1/2 sm:translate-x-0 top-24 sm:top-9 w-[min(18rem,calc(100vw-1.5rem))] rounded-xl border p-3 shadow-2xl space-y-3 z-50 text-xs ${
                 theme === 'light'
                   ? 'bg-white border-slate-200 text-slate-800 shadow-slate-300/60'
                   : 'bg-[#0d1424] border-slate-700 text-slate-100'
               }`}
               onPointerDown={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center justify-between pb-1.5 border-b border-slate-700/50">
-                <span className="font-bold text-[11px] uppercase tracking-wider">Position Colors &amp; Shading</span>
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-500/25">
+                <span className="font-bold text-[11px] uppercase tracking-wider">Position Colors</span>
                 <button
                   type="button"
                   onClick={() => setColorPopoverOpen(false)}
@@ -363,7 +333,6 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                 </button>
               </div>
 
-              {/* Target (TP) Color */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[11px] flex items-center gap-1.5">
@@ -374,8 +343,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                     type="color"
                     value={targetColor}
                     onChange={(e) => onUpdate({ ...drawing, targetColor: e.target.value, updatedAt: Date.now() })}
-                    className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent"
-                    title="Custom hex color"
+                    className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent"
                   />
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -384,7 +352,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                       key={c}
                       type="button"
                       onClick={() => onUpdate({ ...drawing, targetColor: c, updatedAt: Date.now() })}
-                      className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
+                      className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
                         targetColor === c ? 'border-white scale-110 ring-2 ring-emerald-500/50' : 'border-black/30 hover:scale-105'
                       }`}
                       style={{ backgroundColor: c }}
@@ -394,7 +362,6 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                 </div>
               </div>
 
-              {/* Stop (SL) Color */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[11px] flex items-center gap-1.5">
@@ -405,8 +372,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                     type="color"
                     value={stopColor}
                     onChange={(e) => onUpdate({ ...drawing, stopColor: e.target.value, updatedAt: Date.now() })}
-                    className="w-5 h-5 rounded cursor-pointer border-0 bg-transparent"
-                    title="Custom hex color"
+                    className="w-6 h-6 rounded cursor-pointer border-0 bg-transparent"
                   />
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -415,7 +381,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                       key={c}
                       type="button"
                       onClick={() => onUpdate({ ...drawing, stopColor: c, updatedAt: Date.now() })}
-                      className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
+                      className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
                         stopColor === c ? 'border-white scale-110 ring-2 ring-rose-500/50' : 'border-black/30 hover:scale-105'
                       }`}
                       style={{ backgroundColor: c }}
@@ -425,16 +391,15 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                 </div>
               </div>
 
-              {/* Shading Opacity */}
               <div className="space-y-1.5">
-                <span className="font-semibold text-[11px] block">Zone Shading Opacity</span>
+                <span className="font-semibold text-[11px] block">Zone Opacity</span>
                 <div className="flex items-center gap-1">
                   {[0.1, 0.18, 0.25, 0.35, 0.5].map((op) => (
                     <button
                       key={op}
                       type="button"
                       onClick={() => onUpdate({ ...drawing, fillOpacity: op, updatedAt: Date.now() })}
-                      className={`flex-1 py-1 rounded text-[10px] font-mono font-semibold cursor-pointer ${
+                      className={`flex-1 py-1.5 rounded text-[10px] font-mono font-semibold cursor-pointer ${
                         fillOpacity === op
                           ? 'bg-blue-600 text-white'
                           : theme === 'light'
@@ -448,96 +413,186 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
                 </div>
               </div>
 
-              {/* Borderline (Removed by default) */}
-              <label className="flex items-center justify-between cursor-pointer pt-1 border-t border-slate-700/50 text-[11px]">
+              <label className="flex items-center justify-between cursor-pointer pt-1.5 border-t border-slate-500/25 text-[11px]">
                 <span>Show Borderlines</span>
                 <input
                   type="checkbox"
                   checked={showBorder}
                   onChange={(e) => onUpdate({ ...drawing, showBorder: e.target.checked, updatedAt: Date.now() })}
-                  className="w-3.5 h-3.5 accent-blue-500 cursor-pointer"
+                  className="w-4 h-4 accent-blue-500 cursor-pointer"
                 />
               </label>
             </div>
           )}
         </div>
 
-        <div className={`w-px h-4 ${theme === 'light' ? 'bg-slate-300' : 'bg-slate-700/70'}`} />
-
-        <label className={`flex items-center gap-1 text-[11px] ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>
-          <span>Bal</span>
-          <input
-            type="number"
-            min="10"
-            step="100"
-            value={cfg.accountBalance}
-            onChange={(e) => {
-              const v = parseFloat(e.target.value);
-              if (Number.isFinite(v) && v > 0) updateRiskConfig({ accountBalance: v });
-            }}
-            className={`w-20 !px-1.5 !py-0.5 !text-[11px] font-mono tabular-nums !rounded border ${
-              theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
-            }`}
-          />
-        </label>
-
-        <label className={`flex items-center gap-1 text-[11px] ${theme === 'light' ? 'text-slate-600' : 'text-slate-400'}`}>
-          <span>Risk%</span>
-          <input
-            type="number"
-            min="0.1"
-            max="50"
-            step="0.25"
-            value={cfg.riskPercent}
-            onChange={(e) => {
-              const v = parseFloat(e.target.value);
-              if (Number.isFinite(v) && v > 0) updateRiskConfig({ riskMode: 'percent', riskPercent: v });
-            }}
-            className={`w-14 !px-1.5 !py-0.5 !text-[11px] font-mono tabular-nums !rounded border ${
-              theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
-            }`}
-          />
-        </label>
-
-        <div className={`flex items-center gap-2 font-mono text-[11px] tabular-nums px-2 py-0.5 rounded border whitespace-nowrap ${
-          theme === 'light' ? 'bg-slate-100 border-slate-300 text-slate-800' : 'bg-slate-900/90 border-slate-800 text-slate-200'
-        }`}>
-          <span className={theme === 'light' ? 'text-slate-700 font-bold' : 'text-slate-300'}>{metrics.lots.toFixed(2)} lots</span>
-          <span className="text-slate-400 dark:text-slate-500">•</span>
-          <span className="text-blue-500 dark:text-blue-400 font-bold">{metrics.riskRewardRatio.toFixed(2)}R</span>
-          <span className="text-slate-400 dark:text-slate-500">•</span>
-          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">+{metrics.potentialProfit.toFixed(2)}</span>
-          <span className="text-rose-600 dark:text-rose-400 font-semibold">{metrics.potentialLoss.toFixed(2)}</span>
-        </div>
-
-        {replayActive && onSimulatePosition && (
+        {/* More Popover (Entry, SL, TP, Balance, Risk%, Lock, Sim Trade) */}
+        <div className="relative">
           <button
             type="button"
-            onClick={() => onSimulatePosition(drawing)}
-            title="Log this position as a simulated Bar Replay trade"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+            onClick={() => {
+              setMorePopoverOpen((v) => !v);
+              setColorPopoverOpen(false);
+            }}
+            className={`inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+              morePopoverOpen
+                ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-300'
+                : theme === 'light'
+                  ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+            }`}
           >
-            <PlayCircle size={12} />
-            <span>Sim Trade</span>
+            <SlidersHorizontal size={12} />
+            <span>More</span>
           </button>
-        )}
 
-        <button
-          type="button"
-          onClick={() => onUpdate({ ...drawing, locked: !drawing.locked, updatedAt: Date.now() })}
-          title={drawing.locked ? 'Unlock Position' : 'Lock Position'}
-          className={`p-1 rounded cursor-pointer ${
-            theme === 'light' ? 'hover:bg-slate-200' : 'hover:bg-slate-800'
-          } ${drawing.locked ? 'text-amber-500' : 'text-slate-400'}`}
-        >
-          {drawing.locked ? <Lock size={14} /> : <Unlock size={14} />}
-        </button>
+          {morePopoverOpen && (
+            <div
+              className={`fixed sm:absolute left-1/2 sm:left-auto sm:right-0 -translate-x-1/2 sm:translate-x-0 top-24 sm:top-9 w-[min(19rem,calc(100vw-1.5rem))] rounded-xl border p-3 shadow-2xl space-y-3 z-50 text-xs ${
+                theme === 'light'
+                  ? 'bg-white border-slate-200 text-slate-800 shadow-slate-300/60'
+                  : 'bg-[#0d1424] border-slate-700 text-slate-100'
+              }`}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between pb-1.5 border-b border-slate-500/25">
+                <span className="font-bold text-[11px] uppercase tracking-wider">{side} Levels &amp; Risk</span>
+                <button
+                  type="button"
+                  onClick={() => setMorePopoverOpen(false)}
+                  className="p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <label className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400">Entry Price</span>
+                  <input
+                    type="number"
+                    step="any"
+                    value={Number(entry.toFixed(precision))}
+                    onChange={(e) => updatePointPrice(0, e.target.value)}
+                    className={`w-28 !px-2 !py-1.5 !text-base sm:!text-xs font-mono tabular-nums !rounded-lg border ${
+                      theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
+                    }`}
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-rose-500 dark:text-rose-400">Stop Loss (SL)</span>
+                  <input
+                    type="number"
+                    step="any"
+                    value={Number(sl.toFixed(precision))}
+                    onChange={(e) => updatePointPrice(1, e.target.value)}
+                    className={`w-28 !px-2 !py-1.5 !text-base sm:!text-xs font-mono tabular-nums !rounded-lg border ${
+                      theme === 'light' ? '!bg-rose-50/80 !border-rose-200 text-rose-900' : '!bg-slate-900 !border-slate-700 text-rose-200'
+                    }`}
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-emerald-500 dark:text-emerald-400">Take Profit (TP)</span>
+                  <input
+                    type="number"
+                    step="any"
+                    value={Number(tp.toFixed(precision))}
+                    onChange={(e) => updatePointPrice(2, e.target.value)}
+                    className={`w-28 !px-2 !py-1.5 !text-base sm:!text-xs font-mono tabular-nums !rounded-lg border ${
+                      theme === 'light' ? '!bg-emerald-50/80 !border-emerald-200 text-emerald-900' : '!bg-slate-900 !border-slate-700 text-emerald-200'
+                    }`}
+                  />
+                </label>
+              </div>
+
+              <div className="pt-2 border-t border-slate-500/25 grid grid-cols-2 gap-2">
+                <label className="space-y-1 text-[10px]">
+                  <span className="text-slate-500 dark:text-slate-400 font-semibold block">Balance</span>
+                  <input
+                    type="number"
+                    min="10"
+                    step="100"
+                    value={cfg.accountBalance}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (Number.isFinite(v) && v > 0) updateRiskConfig({ accountBalance: v });
+                    }}
+                    className={`w-full !px-2 !py-1.5 !text-base sm:!text-xs font-mono tabular-nums !rounded-lg border ${
+                      theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
+                    }`}
+                  />
+                </label>
+
+                <label className="space-y-1 text-[10px]">
+                  <span className="text-slate-500 dark:text-slate-400 font-semibold block">Risk %</span>
+                  <input
+                    type="number"
+                    min="0.1"
+                    max="50"
+                    step="0.25"
+                    value={cfg.riskPercent}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (Number.isFinite(v) && v > 0) updateRiskConfig({ riskMode: 'percent', riskPercent: v });
+                    }}
+                    className={`w-full !px-2 !py-1.5 !text-base sm:!text-xs font-mono tabular-nums !rounded-lg border ${
+                      theme === 'light' ? '!bg-slate-50 !border-slate-300 text-slate-900' : '!bg-slate-900 !border-slate-700 text-white'
+                    }`}
+                  />
+                </label>
+              </div>
+
+              <div className={`flex items-center justify-between font-mono text-[10px] tabular-nums px-2.5 py-1.5 rounded-lg border ${
+                theme === 'light' ? 'bg-slate-100 border-slate-200 text-slate-800' : 'bg-slate-900/90 border-slate-800 text-slate-200'
+              }`}>
+                <span className="font-bold">{metrics.lots.toFixed(2)} lots</span>
+                <span className="text-blue-500 font-bold">{metrics.riskRewardRatio.toFixed(2)}R</span>
+                <span className="text-emerald-500 font-semibold">+{metrics.potentialProfit.toFixed(2)}</span>
+                <span className="text-rose-500 font-semibold">{metrics.potentialLoss.toFixed(2)}</span>
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ ...drawing, locked: !drawing.locked, updatedAt: Date.now() })}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                    drawing.locked
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-500'
+                      : theme === 'light'
+                        ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
+                        : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {drawing.locked ? <Lock size={12} /> : <Unlock size={12} />}
+                  <span>{drawing.locked ? 'Locked' : 'Lock'}</span>
+                </button>
+
+                {replayActive && onSimulatePosition && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSimulatePosition(drawing);
+                      setMorePopoverOpen(false);
+                    }}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <PlayCircle size={12} />
+                    <span>Sim Trade</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
           onClick={onDelete}
           title="Delete Position"
-          className="p-1 rounded text-rose-500 hover:bg-rose-500/20 cursor-pointer"
+          aria-label="Delete Position"
+          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/20 cursor-pointer"
         >
           <Trash2 size={14} />
         </button>
@@ -559,126 +614,205 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
   };
 
   return (
-    <div className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
-      theme === 'light' ? 'bg-white/95 border-slate-300 text-slate-800 shadow-slate-300/40' : 'bg-[#0d1424]/95 border-slate-700/80 text-slate-200'
-    }`}>
-      <span className="font-mono text-[10px] uppercase tracking-wider text-blue-400 pr-1 border-r border-slate-700/70 whitespace-nowrap">
+    <div
+      className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
+        theme === 'light'
+          ? 'bg-white/95 border-slate-300 text-slate-800 shadow-slate-300/40'
+          : 'bg-[#0d1424]/95 border-slate-700/80 text-slate-200'
+      }`}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-blue-500 dark:text-blue-400 pr-1.5 border-r border-slate-500/25 whitespace-nowrap">
         {drawing.tool.replace('_', ' ')}
       </span>
 
-      <div className="flex items-center gap-1">
-        {SWATCH_COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            onClick={() => onUpdate({ ...drawing, color: c, updatedAt: Date.now() })}
-            className={`w-4 h-4 rounded-full border transition-transform cursor-pointer ${
-              drawing.color === c ? 'border-white scale-110' : 'border-slate-700 hover:scale-105'
-            }`}
-            style={{ backgroundColor: c }}
-            aria-label={`Color ${c}`}
+      {/* Hidden Color / Thickness / Line Style / Fib / Text Popover */}
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => {
+            setStylePopoverOpen((v) => !v);
+            setFibPopoverOpen(false);
+          }}
+          title="Style, color, thickness, and options"
+          aria-label="Drawing style options"
+          className={`inline-flex items-center gap-1.5 min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+            stylePopoverOpen
+              ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-300'
+              : theme === 'light'
+                ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+          }`}
+        >
+          <span
+            className="w-2.5 h-2.5 rounded-full border border-black/30 shrink-0"
+            style={{ backgroundColor: drawing.color }}
           />
-        ))}
-      </div>
+          <SlidersHorizontal size={12} />
+          <span>Style</span>
+        </button>
 
-      <div className="w-px h-4 bg-slate-700/70" />
-
-      <div className="flex items-center gap-1">
-        {[1, 2, 3].map((w) => (
-          <button
-            key={w}
-            type="button"
-            onClick={() => onUpdate({ ...drawing, lineWidth: w, updatedAt: Date.now() })}
-            className={`px-1.5 py-0.5 rounded font-mono text-[11px] cursor-pointer ${
-              drawing.lineWidth === w ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
+        {stylePopoverOpen && (
+          <div
+            className={`fixed sm:absolute left-1/2 sm:left-0 -translate-x-1/2 sm:translate-x-0 top-24 sm:top-9 w-[min(17.5rem,calc(100vw-1.5rem))] rounded-xl border p-3 shadow-2xl space-y-3 z-50 text-xs ${
+              theme === 'light'
+                ? 'bg-white border-slate-200 text-slate-800 shadow-slate-300/60'
+                : 'bg-[#0d1424] border-slate-700 text-slate-100'
             }`}
+            onPointerDown={(e) => e.stopPropagation()}
           >
-            {w}px
-          </button>
-        ))}
-      </div>
+            <div className="flex items-center justify-between pb-1.5 border-b border-slate-500/25">
+              <span className="font-bold text-[11px] uppercase tracking-wider">Drawing Style</span>
+              <button
+                type="button"
+                onClick={() => setStylePopoverOpen(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
 
-      <div className="flex items-center gap-1">
-        {(['solid', 'dashed', 'dotted'] as const).map((st) => (
-          <button
-            key={st}
-            type="button"
-            onClick={() => onUpdate({ ...drawing, lineStyle: st, updatedAt: Date.now() })}
-            className={`px-1.5 py-0.5 rounded text-[11px] capitalize cursor-pointer ${
-              drawing.lineStyle === st ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
-            }`}
-          >
-            {st}
-          </button>
-        ))}
-      </div>
-
-      {(drawing.tool === 'text' || drawing.tool === 'price_label' || drawing.tool === 'horizontal_line') && (
-        <>
-          <div className="w-px h-4 bg-slate-700/70" />
-          <input
-            type="text"
-            value={drawing.text || ''}
-            onChange={(e) => onUpdate({ ...drawing, text: e.target.value, updatedAt: Date.now() })}
-            placeholder="Annotation label..."
-            className="w-36 !px-2 !py-1 !text-xs !rounded-lg !bg-slate-900 !border-slate-700 text-white"
-          />
-        </>
-      )}
-
-      {isFib && (
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => setFibPopoverOpen((v) => !v)}
-            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-blue-300 text-[11px] font-semibold cursor-pointer"
-          >
-            Fib Levels
-          </button>
-          {fibPopoverOpen && (
-            <div className="absolute right-0 top-8 w-52 rounded-xl bg-[#0d1424] border border-slate-700 p-2.5 shadow-2xl space-y-1.5 z-50">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 pb-1 border-b border-slate-800">
-                Active Ratio Levels
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {activeFibLevels.map((lvl) => (
-                  <label
-                    key={lvl.ratio}
-                    className="flex items-center gap-1.5 text-xs font-mono text-slate-300 cursor-pointer hover:text-white"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={lvl.enabled}
-                      onChange={() => toggleFibRatio(lvl.ratio)}
-                      className="accent-blue-500"
-                    />
-                    <span>{lvl.ratio}</span>
-                  </label>
+            {/* Color Swatches */}
+            <div className="space-y-1.5">
+              <span className="font-semibold text-[11px] block">Color</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {SWATCH_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => onUpdate({ ...drawing, color: c, updatedAt: Date.now() })}
+                    className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
+                      drawing.color === c ? 'border-white scale-110 ring-2 ring-blue-500/50' : 'border-black/30 hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: c }}
+                    aria-label={`Color ${c}`}
+                  />
                 ))}
               </div>
             </div>
-          )}
-        </div>
-      )}
 
-      <div className="w-px h-4 bg-slate-700/70" />
+            {/* Thickness (px) */}
+            <div className="space-y-1.5">
+              <span className="font-semibold text-[11px] block">Thickness</span>
+              <div className="flex items-center gap-1.5">
+                {[1, 2, 3].map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => onUpdate({ ...drawing, lineWidth: w, updatedAt: Date.now() })}
+                    className={`flex-1 py-1.5 rounded-lg font-mono text-[11px] font-semibold cursor-pointer ${
+                      drawing.lineWidth === w
+                        ? 'bg-blue-600 text-white'
+                        : theme === 'light'
+                          ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          : 'bg-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {w}px
+                  </button>
+                ))}
+              </div>
+            </div>
 
-      <button
-        type="button"
-        onClick={() => onUpdate({ ...drawing, locked: !drawing.locked, updatedAt: Date.now() })}
-        title={drawing.locked ? 'Unlock Drawing' : 'Lock Position'}
-        className={`p-1 rounded hover:bg-slate-800 cursor-pointer ${
-          drawing.locked ? 'text-amber-400' : 'text-slate-400'
-        }`}
-      >
-        {drawing.locked ? <Lock size={14} /> : <Unlock size={14} />}
-      </button>
+            {/* Line Style */}
+            <div className="space-y-1.5">
+              <span className="font-semibold text-[11px] block">Line Style</span>
+              <div className="flex items-center gap-1.5">
+                {(['solid', 'dashed', 'dotted'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => onUpdate({ ...drawing, lineStyle: st, updatedAt: Date.now() })}
+                    className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold capitalize cursor-pointer ${
+                      drawing.lineStyle === st
+                        ? 'bg-blue-600 text-white'
+                        : theme === 'light'
+                          ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          : 'bg-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(drawing.tool === 'text' || drawing.tool === 'price_label' || drawing.tool === 'horizontal_line') && (
+              <div className="space-y-1.5 pt-1.5 border-t border-slate-500/25">
+                <span className="font-semibold text-[11px] block">Label</span>
+                <input
+                  type="text"
+                  value={drawing.text || ''}
+                  onChange={(e) => onUpdate({ ...drawing, text: e.target.value, updatedAt: Date.now() })}
+                  placeholder="Annotation label..."
+                  className={`w-full !px-2.5 !py-1.5 !text-base sm:!text-xs !rounded-lg border ${
+                    theme === 'light'
+                      ? '!bg-slate-50 !border-slate-300 text-slate-900'
+                      : '!bg-slate-900 !border-slate-700 text-white'
+                  }`}
+                />
+              </div>
+            )}
+
+            {isFib && (
+              <div className="space-y-1.5 pt-1.5 border-t border-slate-500/25">
+                <button
+                  type="button"
+                  onClick={() => setFibPopoverOpen((v) => !v)}
+                  className={`w-full py-1.5 px-2.5 rounded-lg text-[11px] font-semibold text-left flex items-center justify-between cursor-pointer ${
+                    theme === 'light'
+                      ? 'bg-slate-100 hover:bg-slate-200 text-blue-700'
+                      : 'bg-slate-800 hover:bg-slate-700 text-blue-300'
+                  }`}
+                >
+                  <span>Fib Ratio Levels</span>
+                  <span>{fibPopoverOpen ? '▾' : '▸'}</span>
+                </button>
+                {fibPopoverOpen && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    {activeFibLevels.map((lvl) => (
+                      <label
+                        key={lvl.ratio}
+                        className="flex items-center gap-1.5 text-xs font-mono cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={lvl.enabled}
+                          onChange={() => toggleFibRatio(lvl.ratio)}
+                          className="accent-blue-500"
+                        />
+                        <span>{lvl.ratio}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onUpdate({ ...drawing, locked: !drawing.locked, updatedAt: Date.now() })}
+              className={`w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                drawing.locked
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-500'
+                  : theme === 'light'
+                    ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+              }`}
+            >
+              {drawing.locked ? <Lock size={12} /> : <Unlock size={12} />}
+              <span>{drawing.locked ? 'Locked' : 'Lock Position'}</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       <button
         type="button"
         onClick={onDelete}
         title="Delete Drawing"
-        className="p-1 rounded text-rose-400 hover:bg-rose-500/20 cursor-pointer"
+        aria-label="Delete Drawing"
+        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/20 cursor-pointer"
       >
         <Trash2 size={14} />
       </button>

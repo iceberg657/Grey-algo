@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react';
-import { ArrowRightToLine, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { ArrowRightToLine, Check, RotateCcw, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   CandlestickSeries,
   ColorType,
@@ -43,7 +43,7 @@ import {
   computeSmaSeriesPoints,
 } from '../../utils/technicalIndicators';
 import type { ComputedCustomOverlayBundle } from '../../utils/chartCustomIndicators';
-import { ChartDrawingPrimitiveManager, resolveXToTime } from '../../utils/chartDrawingPrimitives';
+import { ChartDrawingPrimitiveManager, resolveTimeToX, resolveXToTime } from '../../utils/chartDrawingPrimitives';
 import { IndicatorLegendChips } from './IndicatorLegendChips';
 
 interface ChartCanvasProps {
@@ -145,9 +145,11 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   const customPriceLinesRef = useRef<IPriceLine[]>([]);
 
   const lastDatasetKeyRef = useRef<string>('');
+  const renderedDatasetKeyRef = useRef<string>('');
   const lastCandleCountRef = useRef<number>(0);
   const lastFirstBarTimeRef = useRef<number>(0);
   const lastBarTimeRef = useRef<number>(0);
+  const snapFrameRef = useRef<number | null>(null);
 
   const candlesRef = useRef<ChartCandle[]>(candles);
   candlesRef.current = candles;
@@ -157,6 +159,8 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   precisionRef.current = precision;
   const drawingsRef = useRef<ChartDrawing[]>(drawings);
   drawingsRef.current = drawings;
+  const selectedDrawingIdRef = useRef<string | null>(selectedDrawingId);
+  selectedDrawingIdRef.current = selectedDrawingId;
   const onCrosshairTimeChangeRef = useRef<((timeSec: number | null) => void) | undefined>(onCrosshairTimeChange);
   onCrosshairTimeChangeRef.current = onCrosshairTimeChange;
   const isApplyingSyncedCrosshairRef = useRef<boolean>(false);
@@ -260,27 +264,28 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       if (Math.abs(nextSpan - currentSpan) < 0.25) return;
 
       const lastIdx = data.length - 1;
-      const nearLatestEdge = range.to >= lastIdx - 1;
+      const targetRightGap = Math.max(2, Math.min(10, Math.round(nextSpan * 0.08)));
+      // Keep zoom anchored to the live candle whenever near the right edge or zooming out past it
+      const nearLatestEdge = range.to >= lastIdx - Math.max(10, currentSpan * 0.15);
 
       let newFrom: number;
       let newTo: number;
 
       if (nearLatestEdge) {
-        const currentRightGap = Math.max(1, Math.min(10, range.to - lastIdx));
-        const targetRightGap = Math.min(currentRightGap, Math.max(2, nextSpan * 0.12));
         newTo = lastIdx + targetRightGap;
         newFrom = newTo - nextSpan;
+        timeScale.applyOptions({ rightOffset: targetRightGap });
       } else {
         const center = (range.from + range.to) / 2;
         newFrom = center - nextSpan / 2;
         newTo = center + nextSpan / 2;
-        if (newFrom < -5) {
-          newFrom = -5;
-          newTo = newFrom + nextSpan;
-        }
-        if (newTo > data.length + 12) {
-          newTo = data.length + 12;
+        if (newTo >= lastIdx - 2) {
+          newTo = lastIdx + targetRightGap;
           newFrom = newTo - nextSpan;
+          timeScale.applyOptions({ rightOffset: targetRightGap });
+        } else if (newFrom < -5) {
+          newFrom = -5;
+          newTo = Math.min(lastIdx + targetRightGap, newFrom + nextSpan);
         }
       }
 
@@ -305,7 +310,17 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     syncNavState();
   }, [syncNavState]);
 
-  // Dragging state for existing drawings
+  // Active pointer capture & dragging state for already-selected drawings
+  const activePointerIdRef = useRef<number | null>(null);
+  const isDraggingPinpointRef = useRef<boolean>(false);
+  const pendingTapRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    hitDrawingId: string | null;
+    moved: boolean;
+    downAt: number;
+  } | null>(null);
   const dragStateRef = useRef<{
     drawingId: string;
     handleIndex: number | null;
@@ -314,21 +329,239 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     initialPoints: DrawingAnchorPoint[];
   } | null>(null);
 
-  // Clear draft if tool switches
+  // Per-object delete badge coordinates synced to the live chart viewport
+  const [drawingDeleteBadges, setDrawingDeleteBadges] = useState<
+    Array<{ id: string; x: number; y: number; tool: DrawingToolType }>
+  >([]);
+  const badgeRafRef = useRef<number | null>(null);
+
+  const recomputeDeleteBadges = useCallback(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const list = drawingsRef.current;
+    const data = candlesRef.current;
+    if (!chart || !candleSeries || list.length === 0) {
+      setDrawingDeleteBadges([]);
+      return;
+    }
+
+    let paneSize = { width: 0, height: 0 };
+    try {
+      paneSize = chart.paneSize(0);
+    } catch {
+      return;
+    }
+    const { width: paneW, height: paneH } = paneSize;
+    if (paneW <= 0 || paneH <= 0) return;
+
+    const next: Array<{ id: string; x: number; y: number; tool: DrawingToolType }> = [];
+    const gran = granularityRef.current;
+
+    for (const d of list) {
+      if (!d.points || d.points.length === 0) continue;
+
+      const x0 = resolveTimeToX(chart, data, gran, d.points[0].time);
+      const y0 = candleSeries.priceToCoordinate(d.points[0].price);
+
+      let bx: number | null = null;
+      let by: number | null = null;
+
+      if ((d.tool === 'long_position' || d.tool === 'short_position') && d.points.length >= 3) {
+        const x1 = resolveTimeToX(chart, data, gran, d.points[1].time);
+        const y1 = candleSeries.priceToCoordinate(d.points[1].price);
+        const y2 = candleSeries.priceToCoordinate(d.points[2].price);
+        if (x0 !== null && x1 !== null && y1 !== null && y2 !== null) {
+          const left = Math.min(x0, x1);
+          const right = Math.max(x0, x1);
+          const top = Math.min(y1, y2);
+          const bottom = Math.max(y1, y2);
+          if (right >= -20 && left <= paneW + 20 && bottom >= -20 && top <= paneH + 20) {
+            bx = Math.max(16, Math.min(paneW - 16, right - 12));
+            by = Math.max(16, Math.min(paneH - 16, top + 12));
+          }
+        }
+      } else if (d.tool === 'horizontal_line') {
+        if (y0 !== null && y0 >= -10 && y0 <= paneH + 10) {
+          bx = Math.max(20, paneW - 32);
+          by = Math.max(16, Math.min(paneH - 16, y0 - 14));
+        }
+      } else if (d.tool === 'vertical_line') {
+        if (x0 !== null && x0 >= -10 && x0 <= paneW + 10) {
+          bx = Math.max(16, Math.min(paneW - 16, x0 + 14));
+          by = Math.max(24, Math.min(paneH - 24, 52));
+        }
+      } else if (d.tool === 'text' || d.tool === 'price_label') {
+        if (x0 !== null && y0 !== null && x0 >= -20 && x0 <= paneW + 20 && y0 >= -20 && y0 <= paneH + 20) {
+          bx = Math.max(16, Math.min(paneW - 16, x0 + 18));
+          by = Math.max(16, Math.min(paneH - 16, y0 - 16));
+        }
+      } else if (d.points.length >= 2) {
+        const x1 = resolveTimeToX(chart, data, gran, d.points[1].time);
+        const y1 = candleSeries.priceToCoordinate(d.points[1].price);
+        if (x0 !== null && x1 !== null && y0 !== null && y1 !== null) {
+          const left = Math.min(x0, x1);
+          const right = Math.max(x0, x1);
+          const top = Math.min(y0, y1);
+          const bottom = Math.max(y0, y1);
+          if (right >= -20 && left <= paneW + 20 && bottom >= -20 && top <= paneH + 20) {
+            if (d.tool === 'rectangle' || d.tool === 'fib_retracement' || d.tool === 'fib_extension') {
+              bx = Math.max(16, Math.min(paneW - 16, right - 12));
+              by = Math.max(16, Math.min(paneH - 16, top + 12));
+            } else {
+              // trendline / ray: place neatly above the second anchor point
+              bx = Math.max(16, Math.min(paneW - 16, x1));
+              by = Math.max(16, Math.min(paneH - 16, y1 - 18));
+            }
+          }
+        }
+      }
+
+      if (bx !== null && by !== null && Number.isFinite(bx) && Number.isFinite(by)) {
+        next.push({ id: d.id, x: Math.round(bx), y: Math.round(by), tool: d.tool });
+      }
+    }
+
+    setDrawingDeleteBadges(next);
+  }, []);
+
+  const scheduleDeleteBadgeSync = useCallback(() => {
+    if (badgeRafRef.current !== null) return;
+    badgeRafRef.current = window.requestAnimationFrame(() => {
+      badgeRafRef.current = null;
+      recomputeDeleteBadges();
+    });
+  }, [recomputeDeleteBadges]);
+
+  // Pinpoint crosshair state for Long / Short position placement
+  const [positionPinpoint, setPositionPinpoint] = useState<{
+    x: number;
+    y: number;
+    paneW: number;
+    paneH: number;
+    time: number;
+    price: number;
+  } | null>(null);
+  const positionPinpointRef = useRef(positionPinpoint);
+  positionPinpointRef.current = positionPinpoint;
+
+  const isPositionTool = activeTool === 'long_position' || activeTool === 'short_position';
+
+  // Reusable ATR-based 1:2 R:R position placement helper
+  const placePositionAtAnchor = useCallback(
+    (anchor: DrawingAnchorPoint, tool: 'long_position' | 'short_position') => {
+      const now = Date.now();
+      const tail = candlesRef.current.slice(-16);
+      const avgRange =
+        tail.length > 0
+          ? tail.reduce((acc, c) => acc + Math.max(0, c.high - c.low), 0) / tail.length
+          : anchor.price * 0.0025;
+      const riskDist = Math.max(avgRange * 1.4, anchor.price * 0.0012);
+      const rewardDist = riskDist * 2;
+      const isLong = tool === 'long_position';
+      const entryPrice = Number(anchor.price.toFixed(precisionRef.current));
+      const slPrice = Number((isLong ? entryPrice - riskDist : entryPrice + riskDist).toFixed(precisionRef.current));
+      const tpPrice = Number((isLong ? entryPrice + rewardDist : entryPrice - rewardDist).toFixed(precisionRef.current));
+      const rightEdgeTime = anchor.time + granularityRef.current * 24;
+
+      const created: ChartDrawing = {
+        id: `drw_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol,
+        tool,
+        points: [
+          { time: anchor.time, price: entryPrice },
+          { time: rightEdgeTime, price: slPrice },
+          { time: rightEdgeTime, price: tpPrice },
+        ],
+        color: isLong ? '#10b981' : '#ef4444',
+        targetColor: '#10b981',
+        stopColor: '#ef4444',
+        fillOpacity: 0.18,
+        showBorder: false,
+        lineWidth: 1,
+        lineStyle: 'solid',
+        positionConfig: {
+          accountBalance: defaultAccountBalance,
+          accountCurrency: defaultAccountCurrency,
+          riskMode: 'percent',
+          riskPercent: defaultRiskPercent,
+          riskFixedAmount: (defaultAccountBalance * defaultRiskPercent) / 100,
+          lotSize: instrument?.lotSize ?? 100000,
+          pipPosition: instrument?.pipPosition ?? Math.max(0, precisionRef.current - 1),
+          digits: instrument?.digits ?? precisionRef.current,
+        },
+        createdAt: now,
+        updatedAt: now,
+      };
+      setPositionPinpoint(null);
+      isDraggingPinpointRef.current = false;
+      onAddDrawing(created);
+      onSelectDrawing(null);
+      onToolComplete();
+    },
+    [
+      symbol,
+      defaultAccountBalance,
+      defaultAccountCurrency,
+      defaultRiskPercent,
+      instrument,
+      onAddDrawing,
+      onSelectDrawing,
+      onToolComplete,
+    ]
+  );
+
+  // Clear draft if tool switches & initialize pinpoint crosshair at pane center for position tools
   useEffect(() => {
     setDraftDrawing(null);
-  }, [activeTool, symbol, timeframe]);
+    isDraggingPinpointRef.current = false;
 
-  // Keyboard shortcuts (Escape / Delete / Backspace)
+    if (!isPositionTool) {
+      setPositionPinpoint(null);
+      return;
+    }
+
+    const initCenterPinpoint = () => {
+      const chart = chartRef.current;
+      const candleSeries = candleSeriesRef.current;
+      if (!chart || !candleSeries) return false;
+      const paneSize = chart.paneSize(0);
+      if (paneSize.width <= 0 || paneSize.height <= 0) return false;
+      const cx = Math.round(paneSize.width * 0.5);
+      const cy = Math.round(paneSize.height * 0.48);
+      const price = candleSeries.coordinateToPrice(cy);
+      const time = resolveXToTime(chart, candlesRef.current, granularityRef.current, cx);
+      if (price === null || time === null) return false;
+      setPositionPinpoint({ x: cx, y: cy, paneW: paneSize.width, paneH: paneSize.height, time, price });
+      return true;
+    };
+
+    if (!initCenterPinpoint()) {
+      const raf = window.requestAnimationFrame(() => {
+        initCenterPinpoint();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [activeTool, isPositionTool, symbol, timeframe]);
+
+  // Keyboard shortcuts (Enter / Escape / Delete / Backspace)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
 
-      if (e.key === 'Escape') {
+      if (e.key === 'Enter' && isPositionTool && positionPinpointRef.current) {
+        e.preventDefault();
+        const pt = positionPinpointRef.current;
+        placePositionAtAnchor(
+          { time: pt.time, price: pt.price },
+          activeTool as 'long_position' | 'short_position'
+        );
+      } else if (e.key === 'Escape') {
         if (draftDrawingRef.current) {
           setDraftDrawing(null);
         } else {
+          setPositionPinpoint(null);
+          isDraggingPinpointRef.current = false;
           onSelectDrawing(null);
           onToolComplete();
         }
@@ -339,7 +572,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedDrawingId, onDeleteDrawing, onSelectDrawing, onToolComplete]);
+  }, [activeTool, isPositionTool, placePositionAtAnchor, selectedDrawingId, onDeleteDrawing, onSelectDrawing, onToolComplete]);
 
   // 1. Initialize Lightweight Charts v5 instance
   useEffect(() => {
@@ -391,7 +624,14 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         borderColor: isLight ? 'rgba(203, 213, 225, 0.9)' : 'rgba(51, 65, 85, 0.6)',
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 10,
+        rightOffset: 8,
+        rightBarStaysOnScroll: true,
+      },
+      handleScale: {
+        mouseWheel: true,
+        pinch: true,
+        axisPressedMouseMove: true,
+        axisDoubleClickReset: true,
       },
     });
 
@@ -454,6 +694,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
       if (!logicalRange) return;
       syncNavState();
+      scheduleDeleteBadgeSync();
       if (rangeDebounce) window.clearTimeout(rangeDebounce);
       rangeDebounce = window.setTimeout(() => {
         const data = candlesRef.current;
@@ -483,6 +724,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
           chart.resize(Math.floor(width), Math.floor(height));
+          scheduleDeleteBadgeSync();
         }
       }
     });
@@ -502,6 +744,14 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       chartRef.current = null;
       candleSeriesRef.current = null;
       primitiveRef.current = null;
+      if (snapFrameRef.current !== null) {
+        window.cancelAnimationFrame(snapFrameRef.current);
+        snapFrameRef.current = null;
+      }
+      if (badgeRafRef.current !== null) {
+        window.cancelAnimationFrame(badgeRafRef.current);
+        badgeRafRef.current = null;
+      }
       markersPluginRef.current = null;
     };
   }, []);
@@ -641,6 +891,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     if (candles.length === 0) {
       candleSeries.setData([]);
       lastDatasetKeyRef.current = datasetKey;
+      renderedDatasetKeyRef.current = '';
       lastCandleCountRef.current = 0;
       lastFirstBarTimeRef.current = 0;
       lastBarTimeRef.current = 0;
@@ -650,11 +901,14 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     const firstBar = candles[0];
     const latestBar = candles[candles.length - 1];
     const isHistoryPrepended =
-      lastDatasetKeyRef.current === datasetKey &&
+      renderedDatasetKeyRef.current === datasetKey &&
       lastFirstBarTimeRef.current > 0 &&
       firstBar.time < lastFirstBarTimeRef.current;
 
+    const isNewDataset = renderedDatasetKeyRef.current !== datasetKey;
+
     const isFullReset =
+      isNewDataset ||
       lastDatasetKeyRef.current !== datasetKey ||
       lastCandleCountRef.current === 0 ||
       candles.length < lastCandleCountRef.current ||
@@ -672,14 +926,30 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
           close: c.close,
         }))
       );
-      if (lastDatasetKeyRef.current !== datasetKey) {
-        const visibleCount = Math.min(candles.length, 140);
-        chart.timeScale().setVisibleLogicalRange({
-          from: Math.max(0, candles.length - visibleCount),
-          to: candles.length + 8,
+      if (isNewDataset && !isHistoryPrepended) {
+        const snapToCurrent = () => {
+          const activeChart = chartRef.current;
+          const liveData = candlesRef.current;
+          if (!activeChart || liveData.length === 0) return;
+          const visibleCount = Math.min(liveData.length, compact ? 90 : 120);
+          const rightGap = Math.max(4, Math.min(10, Math.round(visibleCount * 0.08)));
+          activeChart.priceScale('right').applyOptions({ autoScale: true });
+          activeChart.timeScale().applyOptions({ rightOffset: rightGap });
+          activeChart.timeScale().setVisibleLogicalRange({
+            from: Math.max(0, liveData.length - visibleCount),
+            to: liveData.length - 1 + rightGap,
+          });
+          syncNavState();
+        };
+        snapToCurrent();
+        if (snapFrameRef.current !== null) window.cancelAnimationFrame(snapFrameRef.current);
+        snapFrameRef.current = window.requestAnimationFrame(() => {
+          snapFrameRef.current = null;
+          snapToCurrent();
         });
       }
       lastDatasetKeyRef.current = datasetKey;
+      renderedDatasetKeyRef.current = datasetKey;
     } else {
       candleSeries.update({
         time: latestBar.time as Time,
@@ -694,7 +964,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     lastFirstBarTimeRef.current = firstBar.time;
     lastBarTimeRef.current = latestBar.time;
     syncNavState();
-  }, [candles, symbol, timeframe, seriesRevision, syncNavState]);
+  }, [candles, symbol, timeframe, seriesRevision, compact, syncNavState]);
 
   // 4. Sync Technical Indicators (Overlays on Pane 0 + Dynamic Oscillator Panes)
   useEffect(() => {
@@ -973,10 +1243,11 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       precision,
       instrument,
     });
-  }, [drawings, draftDrawing, selectedDrawingId, customOverlays.zones, candles, granularitySec, precision, instrument]);
+    scheduleDeleteBadgeSync();
+  }, [drawings, draftDrawing, selectedDrawingId, customOverlays.zones, candles, granularitySec, precision, instrument, scheduleDeleteBadgeSync]);
 
-  // Helper: convert mouse event client coords into price/time anchor
-  const coordsToAnchor = useCallback((clientX: number, clientY: number): {
+  // Helper: convert pointer client coords into price/time anchor (with optional edge clamping during active drags)
+  const coordsToAnchor = useCallback((clientX: number, clientY: number, clampToPane = false): {
     x: number;
     y: number;
     paneW: number;
@@ -989,10 +1260,17 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     if (!container || !chart || !candleSeries) return null;
 
     const rect = container.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
     const paneSize = chart.paneSize(0);
-    if (x < 0 || y < 0 || x > paneSize.width || y > paneSize.height) return null;
+    if (paneSize.width <= 0 || paneSize.height <= 0) return null;
+
+    let x = clientX - rect.left;
+    let y = clientY - rect.top;
+    if (clampToPane) {
+      x = Math.max(2, Math.min(paneSize.width - 2, x));
+      y = Math.max(2, Math.min(paneSize.height - 2, y));
+    } else if (x < 0 || y < 0 || x > paneSize.width || y > paneSize.height) {
+      return null;
+    }
 
     const price = candleSeries.coordinateToPrice(y);
     const time = resolveXToTime(chart, candlesRef.current, granularityRef.current, x);
@@ -1000,26 +1278,55 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     return { x, y, paneW: paneSize.width, paneH: paneSize.height, anchor: { time, price } };
   }, []);
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const resolved = coordsToAnchor(e.clientX, e.clientY);
+  // Capture-phase pointer down intercepts touches before Lightweight Charts' canvas can steal them
+  const handlePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    // Never hijack clicks/taps on floating buttons or toolbars overlaid on the chart
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, [role="toolbar"], input, select, textarea')) return;
+
+    const resolved = coordsToAnchor(e.clientX, e.clientY, false);
     if (!resolved) return;
 
     const { x, y, paneW, paneH, anchor } = resolved;
 
     if (replayPickMode && onReplaySelectBar) {
+      e.stopPropagation();
+      e.preventDefault();
       onReplaySelectBar(anchor.time);
       return;
     }
 
+    // Long / Short position precision pinpoint mode: move reticle smoothly with pointer capture
+    if (isPositionTool) {
+      e.stopPropagation();
+      e.preventDefault();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        activePointerIdRef.current = e.pointerId;
+      } catch {}
+      isDraggingPinpointRef.current = true;
+      setPositionPinpoint({ x, y, paneW, paneH, time: anchor.time, price: anchor.price });
+      return;
+    }
+
     if (activeTool === 'cursor' || activeTool === 'crosshair') {
-      const hit = primitiveRef.current?.hitTestDrawing(x, y, paneW, paneH);
-      if (hit) {
-        onSelectDrawing(hit.drawingId);
+      const hit = primitiveRef.current?.hitTestDrawing(x, y, paneW, paneH, e.pointerType === 'touch');
+
+      // Only drag if this exact drawing is ALREADY selected — never hijack chart scrolling/panning
+      if (hit && hit.drawingId === selectedDrawingIdRef.current) {
         const found = drawingsRef.current.find((d) => d.id === hit.drawingId);
         if (found && !found.locked) {
+          e.stopPropagation();
+          e.preventDefault();
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            activePointerIdRef.current = e.pointerId;
+          } catch {}
           chartRef.current?.applyOptions({
-            handleScroll: { pressedMouseMove: false, horzTouchDrag: false, vertTouchDrag: false },
+            handleScroll: { mouseWheel: true, pressedMouseMove: false, horzTouchDrag: false, vertTouchDrag: false },
+            handleScale: { pinch: false },
           });
           dragStateRef.current = {
             drawingId: found.id,
@@ -1028,65 +1335,28 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
             startPrice: anchor.price,
             initialPoints: found.points.map((p) => ({ ...p })),
           };
+          pendingTapRef.current = null;
+          return;
         }
-      } else {
-        onSelectDrawing(null);
       }
+
+      // For unselected drawings or empty space: let Lightweight Charts pan/zoom completely freely!
+      // Only select/deselect if the user performs a clean stationary tap (not a scroll drag).
+      pendingTapRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        hitDrawingId: hit?.drawingId ?? null,
+        moved: false,
+        downAt: Date.now(),
+      };
       return;
     }
 
     // Active Drawing Tool Placement
+    e.stopPropagation();
+    e.preventDefault();
     const now = Date.now();
-
-    if (activeTool === 'long_position' || activeTool === 'short_position') {
-      // Compute default ATR-proportional SL & TP (1:2 Risk/Reward)
-      const tail = candlesRef.current.slice(-16);
-      const avgRange =
-        tail.length > 0
-          ? tail.reduce((acc, c) => acc + Math.max(0, c.high - c.low), 0) / tail.length
-          : anchor.price * 0.0025;
-      const riskDist = Math.max(avgRange * 1.4, anchor.price * 0.0012);
-      const rewardDist = riskDist * 2;
-      const isLong = activeTool === 'long_position';
-      const entryPrice = Number(anchor.price.toFixed(precisionRef.current));
-      const slPrice = Number((isLong ? entryPrice - riskDist : entryPrice + riskDist).toFixed(precisionRef.current));
-      const tpPrice = Number((isLong ? entryPrice + rewardDist : entryPrice - rewardDist).toFixed(precisionRef.current));
-      const rightEdgeTime = anchor.time + granularityRef.current * 24;
-
-      const created: ChartDrawing = {
-        id: `drw_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        symbol,
-        tool: activeTool,
-        points: [
-          { time: anchor.time, price: entryPrice },
-          { time: rightEdgeTime, price: slPrice },
-          { time: rightEdgeTime, price: tpPrice },
-        ],
-        color: isLong ? '#10b981' : '#ef4444',
-        targetColor: '#10b981',
-        stopColor: '#ef4444',
-        fillOpacity: 0.18,
-        showBorder: false,
-        lineWidth: 1,
-        lineStyle: 'solid',
-        positionConfig: {
-          accountBalance: defaultAccountBalance,
-          accountCurrency: defaultAccountCurrency,
-          riskMode: 'percent',
-          riskPercent: defaultRiskPercent,
-          riskFixedAmount: (defaultAccountBalance * defaultRiskPercent) / 100,
-          lotSize: instrument?.lotSize ?? 100000,
-          pipPosition: instrument?.pipPosition ?? Math.max(0, precisionRef.current - 1),
-          digits: instrument?.digits ?? precisionRef.current,
-        },
-        createdAt: now,
-        updatedAt: now,
-      };
-      onAddDrawing(created);
-      onSelectDrawing(created.id);
-      onToolComplete();
-      return;
-    }
 
     if (
       activeTool === 'horizontal_line' ||
@@ -1114,7 +1384,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         updatedAt: now,
       };
       onAddDrawing(created);
-      onSelectDrawing(created.id);
+      onSelectDrawing(null);
       onToolComplete();
       return;
     }
@@ -1157,17 +1427,44 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       };
       setDraftDrawing(null);
       onAddDrawing(committed);
-      onSelectDrawing(committed.id);
+      onSelectDrawing(null);
       onToolComplete();
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const resolved = coordsToAnchor(e.clientX, e.clientY);
-    if (!resolved) return;
-    const { anchor } = resolved;
+    // Detect scroll/pan movement so pending taps never fire after scrolling across the chart
+    if (pendingTapRef.current && pendingTapRef.current.pointerId === e.pointerId) {
+      if (!pendingTapRef.current.moved) {
+        const dx = e.clientX - pendingTapRef.current.startX;
+        const dy = e.clientY - pendingTapRef.current.startY;
+        if (Math.hypot(dx, dy) > 8) {
+          pendingTapRef.current.moved = true;
+        }
+      }
+      if (pendingTapRef.current.moved && drawingsRef.current.length > 0) {
+        scheduleDeleteBadgeSync();
+      }
+    }
+
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+
+    if (isDraggingPinpointRef.current && isPositionTool) {
+      e.stopPropagation();
+      e.preventDefault();
+      const resolved = coordsToAnchor(e.clientX, e.clientY, true);
+      if (!resolved) return;
+      const { x, y, paneW, paneH, anchor } = resolved;
+      setPositionPinpoint({ x, y, paneW, paneH, time: anchor.time, price: anchor.price });
+      return;
+    }
 
     if (dragStateRef.current) {
+      e.stopPropagation();
+      e.preventDefault();
+      const resolved = coordsToAnchor(e.clientX, e.clientY, true);
+      if (!resolved) return;
+      const { anchor } = resolved;
       const drag = dragStateRef.current;
       const target = drawingsRef.current.find((d) => d.id === drag.drawingId);
       if (!target) return;
@@ -1224,20 +1521,45 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     }
 
     if (draftDrawingRef.current) {
+      const resolved = coordsToAnchor(e.clientX, e.clientY, true);
+      if (!resolved) return;
       const d = draftDrawingRef.current;
       const nextPts = [...d.points];
-      nextPts[nextPts.length - 1] = anchor;
+      nextPts[nextPts.length - 1] = resolved.anchor;
       setDraftDrawing({ ...d, points: nextPts });
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Handle clean tap-to-select / tap-to-deselect (ignored if the user scrolled or gesture was cancelled)
+    if (pendingTapRef.current && pendingTapRef.current.pointerId === e.pointerId) {
+      const tap = pendingTapRef.current;
+      pendingTapRef.current = null;
+      if (e.type !== 'pointercancel' && !tap.moved && Date.now() - tap.downAt < 450) {
+        onSelectDrawing(tap.hitDrawingId);
+      }
+    }
+
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
+
+    if (activePointerIdRef.current !== null) {
+      try {
+        if (e.currentTarget.hasPointerCapture(activePointerIdRef.current)) {
+          e.currentTarget.releasePointerCapture(activePointerIdRef.current);
+        }
+      } catch {}
+      activePointerIdRef.current = null;
+    }
+
+    isDraggingPinpointRef.current = false;
+
     if (dragStateRef.current) {
       dragStateRef.current = null;
       const isDrawingTool = activeTool !== 'cursor' && activeTool !== 'crosshair';
       if (!isDrawingTool) {
         chartRef.current?.applyOptions({
-          handleScroll: { pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+          handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+          handleScale: { pinch: true },
         });
       }
     }
@@ -1251,13 +1573,13 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
 
   return (
     <div
-      className={`relative w-full h-full overflow-hidden select-none ${
+      className={`relative w-full h-full overflow-hidden select-none touch-none overscroll-none ${
         isDrawingMode || replayPickMode ? 'cursor-crosshair' : ''
       }`}
-      onPointerDown={handlePointerDown}
+      onPointerDownCapture={handlePointerDownCapture}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerLeave={handlePointerUp}
+      onPointerCancel={handlePointerUp}
     >
       {/* Background Watermark */}
       {appearance.showSessionWatermark && (
@@ -1358,37 +1680,177 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         </div>
       )}
 
-      {/* Active Drawing Prompt Hint */}
-      {isDrawingMode && !replayPickMode && (
+      {/* Precision Pinpoint Crosshair Overlay for Long / Short Position Placement */}
+      {isPositionTool && positionPinpoint && !replayPickMode && (
+        <>
+          <div className="pointer-events-none absolute inset-0 z-25 overflow-hidden">
+            {/* Horizontal dashed line */}
+            <div
+              className={`absolute left-0 border-t border-dashed ${
+                activeTool === 'long_position' ? 'border-emerald-500/90' : 'border-rose-500/90'
+              }`}
+              style={{ top: `${positionPinpoint.y}px`, width: `${positionPinpoint.paneW}px` }}
+            />
+            {/* Vertical dashed line */}
+            <div
+              className={`absolute top-0 border-l border-dashed ${
+                activeTool === 'long_position' ? 'border-emerald-500/90' : 'border-rose-500/90'
+              }`}
+              style={{ left: `${positionPinpoint.x}px`, height: `${positionPinpoint.paneH}px` }}
+            />
+            {/* Center target reticle */}
+            <div
+              className={`absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 flex items-center justify-center shadow-lg ${
+                activeTool === 'long_position'
+                  ? 'border-emerald-400 bg-emerald-500/15'
+                  : 'border-rose-400 bg-rose-500/15'
+              }`}
+              style={{ left: `${positionPinpoint.x}px`, top: `${positionPinpoint.y}px` }}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  activeTool === 'long_position' ? 'bg-emerald-400' : 'bg-rose-400'
+                }`}
+              />
+            </div>
+            {/* Exact price readout badge pinned to right edge of pane */}
+            <div
+              className={`absolute px-1.5 py-0.5 rounded text-[11px] font-mono font-bold tabular-nums text-white shadow-md -translate-y-1/2 ${
+                activeTool === 'long_position' ? 'bg-emerald-600' : 'bg-rose-600'
+              }`}
+              style={{
+                left: `${Math.max(4, positionPinpoint.paneW - 4)}px`,
+                top: `${Math.max(12, Math.min(positionPinpoint.paneH - 12, positionPinpoint.y))}px`,
+                transform: 'translate(-100%, -50%)',
+              }}
+            >
+              {positionPinpoint.price.toFixed(precision)}
+            </div>
+          </div>
+
+          {/* Floating Confirm Bar */}
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className={`absolute bottom-20 sm:bottom-22 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border backdrop-blur-md shadow-2xl max-w-[calc(100%-1.5rem)] ${
+              isLightCanvas
+                ? 'bg-white/95 border-slate-300 text-slate-900 shadow-slate-400/30'
+                : 'bg-[#080b11]/95 border-slate-700/90 text-slate-100 shadow-black/50'
+            }`}
+          >
+            <div className="flex flex-col leading-tight pl-1 pr-1.5">
+              <span className={`text-[10px] font-semibold uppercase tracking-wide ${isLightCanvas ? 'text-slate-500' : 'text-slate-400'}`}>
+                Drag crosshair
+              </span>
+              <span className="text-xs font-mono font-bold tabular-nums">
+                @{positionPinpoint.price.toFixed(precision)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                placePositionAtAnchor(
+                  { time: positionPinpoint.time, price: positionPinpoint.price },
+                  activeTool as 'long_position' | 'short_position'
+                )
+              }
+              className={`min-h-[38px] px-3.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-bold text-white shadow-sm active:scale-95 transition-all cursor-pointer whitespace-nowrap ${
+                activeTool === 'long_position'
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-rose-600 hover:bg-rose-500'
+              }`}
+            >
+              <Check size={14} strokeWidth={2.5} />
+              Place {activeTool === 'long_position' ? 'LONG' : 'SHORT'}
+            </button>
+
+            <button
+              type="button"
+              aria-label="Cancel placement"
+              onClick={() => {
+                setPositionPinpoint(null);
+                isDraggingPinpointRef.current = false;
+                onToolComplete();
+              }}
+              className={`min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+                isLightCanvas
+                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  : 'text-slate-300 hover:text-white hover:bg-slate-800'
+              }`}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Active Drawing Prompt Hint (hidden during position pinpoint mode to avoid overlap) */}
+      {isDrawingMode && !isPositionTool && !replayPickMode && (
         <div className="pointer-events-none absolute bottom-20 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-lg bg-blue-600/90 text-white text-xs font-medium shadow-lg">
           {draftDrawing
             ? draftDrawing.tool === 'fib_extension' && draftDrawing.points.length < 3
               ? 'Click anchor point 2 (impulse end), then point 3 (retracement base)'
               : 'Click on chart to place final anchor point (Esc to cancel)'
-            : activeTool === 'long_position' || activeTool === 'short_position'
-              ? `Click on chart to place ${activeTool.replace('_', ' ')} entry & R:R box (Esc to cancel)`
-              : `Tool: ${activeTool.replace('_', ' ')} — click on chart to draw (Esc to cancel)`}
+            : `Tool: ${activeTool.replace('_', ' ')} — click on chart to draw (Esc to cancel)`}
+        </div>
+      )}
+
+      {/* Per-object quick delete icon badges for every placed drawing */}
+      {drawingDeleteBadges.length > 0 && !isPositionTool && !replayPickMode && (
+        <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
+          {drawingDeleteBadges.map((badge) => {
+            const isSelected = selectedDrawingId === badge.id;
+            return (
+              <button
+                key={badge.id}
+                type="button"
+                aria-label={`Delete ${badge.tool.replace('_', ' ')}`}
+                title={`Delete ${badge.tool.replace('_', ' ')}`}
+                onPointerDownCapture={(e) => {
+                  e.stopPropagation();
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteDrawing(badge.id);
+                }}
+                style={{ left: `${badge.x}px`, top: `${badge.y}px` }}
+                className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 w-6 h-6 sm:w-5 sm:h-5 rounded-full inline-flex items-center justify-center border shadow-md backdrop-blur-sm active:scale-90 transition-all cursor-pointer ${
+                  isSelected
+                    ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white'
+                    : isLightCanvas
+                      ? 'bg-white/90 hover:bg-rose-600 border-slate-300 hover:border-rose-500 text-rose-500 hover:text-white'
+                      : 'bg-[#0d1424]/85 hover:bg-rose-600 border-slate-700/80 hover:border-rose-500 text-rose-400 hover:text-white'
+                }`}
+              >
+                <Trash2 size={11} />
+              </button>
+            );
+          })}
         </div>
       )}
 
       {/* Lightweight Charts Container */}
-      <div ref={containerRef} className="w-full h-full relative z-10" />
+      <div ref={containerRef} className="w-full h-full relative z-10 touch-none" />
 
-      {/* Bottom-Left GreyAlpha Brand Mark */}
+      {/* Bottom-Left App Icon Mark */}
       {!compact && (
-        <div className={`pointer-events-none select-none absolute bottom-9 left-3 z-20 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border backdrop-blur-sm shadow-sm ${
-          isLightCanvas
-            ? 'bg-white/90 border-slate-300 text-slate-800 shadow-slate-300/40'
-            : 'bg-[#080b11]/75 border-slate-800/60 text-slate-300'
-        }`}>
+        <div
+          className={`pointer-events-none select-none absolute bottom-9 left-3 z-20 inline-flex items-center justify-center p-1 rounded-lg border backdrop-blur-sm shadow-sm ${
+            isLightCanvas
+              ? 'bg-white/90 border-slate-300 shadow-slate-300/40'
+              : 'bg-[#080b11]/75 border-slate-800/60'
+          }`}
+        >
           <img
             src="/icon.svg"
             alt="GreyAlpha"
-            className="w-4 h-4 rounded object-contain shrink-0"
+            className="w-5 h-5 rounded object-contain shrink-0"
           />
-          <span className={`text-[11px] font-bold tracking-tight ${isLightCanvas ? 'text-slate-800' : 'text-slate-300'}`}>
-            Grey<span className={isLightCanvas ? 'text-emerald-600' : 'text-emerald-400'}>Alpha</span>
-          </span>
         </div>
       )}
 
