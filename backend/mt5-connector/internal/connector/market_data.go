@@ -109,9 +109,9 @@ func (sess *managedSession) recordQuoteTick(client AccountClient, q mtapi.Quote)
 	if sym, ok := client.Symbol(q.Symbol); ok {
 		digits = sym.Digits
 	}
-	ts := q.Time.UTC()
-	if ts.IsZero() {
-		ts = time.Now().UTC()
+	var ts time.Time
+	if !q.Time.IsZero() {
+		ts = q.Time.UTC()
 	}
 	spreadPrice := 0.0
 	if q.Ask >= q.Bid && q.Bid > 0 {
@@ -240,9 +240,9 @@ func toBrokerQuoteSnapshot(server string, sym mtapi.Symbol, q mtapi.Quote) model
 			spreadPts = &pts
 		}
 	}
-	ts := q.Time.UTC()
-	if ts.IsZero() {
-		ts = time.Now().UTC()
+	var ts time.Time
+	if !q.Time.IsZero() {
+		ts = q.Time.UTC()
 	}
 	return models.BrokerQuoteSnapshot{
 		Symbol:       q.Symbol,

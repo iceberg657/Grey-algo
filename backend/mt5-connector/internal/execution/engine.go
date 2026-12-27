@@ -460,10 +460,13 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	}
 
 	rejectValidation := func(reasonErr error) (ExecutionOutcome, error) {
-		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.Error = reasonErr.Error()
 		}, "pre-submission validation rejected request")
+		if uErr != nil {
+			return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", reasonErr, uErr)
+		}
 		return ExecutionOutcome{Audit: updated}, reasonErr
 	}
 
@@ -509,12 +512,20 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 		return rejectValidation(execErr)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return rejectValidation(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
 	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StatePending
 		er.Volume = valRes.NormalizedVolume
 		er.RequestedPrice = valRes.EntryPrice
 	}, "validation passed; preparing broker submission"); uErr != nil {
 		return ExecutionOutcome{}, uErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return rejectValidation(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
 	}
 
 	nowSub := time.Now().UTC()
@@ -634,10 +645,13 @@ func (e *Engine) ModifyPosition(ctx context.Context, sc SessionContext, adapter 
 	}
 
 	reject := func(rErr error) (ExecutionOutcome, error) {
-		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.Error = rErr.Error()
 		}, "position modification validation failed")
+		if uErr != nil {
+			return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", rErr, uErr)
+		}
 		return ExecutionOutcome{Audit: updated}, rErr
 	}
 
@@ -676,14 +690,33 @@ func (e *Engine) ModifyPosition(ctx context.Context, sc SessionContext, adapter 
 		return reject(execErr)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StatePending
+		er.Symbol = target.Symbol
+		er.Side = target.Side
+		er.Volume = target.Volume
+	}, "validation passed; preparing position SL/TP modification"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
 	nowSub := time.Now().UTC()
-	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StateSubmitted
 		er.Symbol = target.Symbol
 		er.Side = target.Side
 		er.Volume = target.Volume
 		er.SubmittedAt = &nowSub
-	}, "submitting position SL/TP modification")
+	}, "submitting position SL/TP modification"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
 
 	req.Symbol = target.Symbol
 	req.Ticket = target.Ticket
@@ -762,10 +795,13 @@ func (e *Engine) ClosePosition(ctx context.Context, sc SessionContext, adapter b
 	}
 
 	reject := func(rErr error) (ExecutionOutcome, error) {
-		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.Error = rErr.Error()
 		}, "position close validation failed")
+		if uErr != nil {
+			return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", rErr, uErr)
+		}
 		return ExecutionOutcome{Audit: updated}, rErr
 	}
 
@@ -805,8 +841,29 @@ func (e *Engine) ClosePosition(ctx context.Context, sc SessionContext, adapter b
 		return reject(execErr)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StatePending
+		er.Operation = actualOp
+		er.Symbol = target.Symbol
+		er.Side = target.Side
+		er.Volume = closeVol
+		if closeVol == 0 {
+			er.Volume = target.Volume
+		}
+	}, "validation passed; preparing position close"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
 	nowSub := time.Now().UTC()
-	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StateSubmitted
 		er.Operation = actualOp
 		er.Symbol = target.Symbol
@@ -816,7 +873,9 @@ func (e *Engine) ClosePosition(ctx context.Context, sc SessionContext, adapter b
 			er.Volume = target.Volume
 		}
 		er.SubmittedAt = &nowSub
-	}, "submitting position close to broker")
+	}, "submitting position close to broker"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
 
 	req.Symbol = target.Symbol
 	req.Ticket = target.Ticket
@@ -902,10 +961,13 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 	}
 
 	reject := func(rErr error) (ExecutionOutcome, error) {
-		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.Error = rErr.Error()
 		}, "pending order modification validation failed")
+		if uErr != nil {
+			return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", rErr, uErr)
+		}
 		return ExecutionOutcome{Audit: updated}, rErr
 	}
 
@@ -938,7 +1000,7 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 	if err := validator.ValidateModifyOrder(req, *target, spec, q, hasQ, e.valCfg, time.Now().UTC()); err != nil {
 		if errors.Is(err, validator.ErrPendingSLTPUnverified) {
 			slDisp, tpDisp := pendingStopDispositions(req.SL, req.TP, target.SLTPKnown)
-			updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateRejected
 				er.Symbol = target.Symbol
 				er.OrderType = target.Type
@@ -947,6 +1009,9 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 				er.TPDisposition = tpDisp
 				er.Error = err.Error()
 			}, "pending order modification rejected: broker stops unknown")
+			if uErr != nil {
+				return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", err, uErr)
+			}
 			return ExecutionOutcome{Audit: updated}, err
 		}
 		return reject(err)
@@ -981,8 +1046,32 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StatePending
+		er.Symbol = target.Symbol
+		er.OrderType = target.Type
+		er.Volume = target.Volume
+		if targetPrice == 0 {
+			er.RequestedPrice = target.Price
+		}
+		er.SL = cloneFloatPtr(execReq.SL)
+		er.TP = cloneFloatPtr(execReq.TP)
+		er.SLDisposition = slDisp
+		er.TPDisposition = tpDisp
+	}, "validation passed; preparing pending order modification"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
 	nowSub := time.Now().UTC()
-	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StateSubmitted
 		er.Symbol = target.Symbol
 		er.OrderType = target.Type
@@ -995,7 +1084,9 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 		er.SLDisposition = slDisp
 		er.TPDisposition = tpDisp
 		er.SubmittedAt = &nowSub
-	}, "submitting pending order modification to broker")
+	}, "submitting pending order modification to broker"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
 
 	report, callErr := execAdapter.ModifyPendingOrder(ctx, execReq)
 	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
@@ -1085,10 +1176,13 @@ func (e *Engine) CancelPendingOrder(ctx context.Context, sc SessionContext, adap
 	}
 
 	reject := func(rErr error) (ExecutionOutcome, error) {
-		updated, _ := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.Error = rErr.Error()
 		}, "pending order cancellation failed")
+		if uErr != nil {
+			return ExecutionOutcome{}, fmt.Errorf("%w: audit persist failed: %v", rErr, uErr)
+		}
 		return ExecutionOutcome{Audit: updated}, rErr
 	}
 
@@ -1101,11 +1195,27 @@ func (e *Engine) CancelPendingOrder(ctx context.Context, sc SessionContext, adap
 		return reject(execErr)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+		er.State = audit.StatePending
+	}, "validation passed; preparing pending order cancellation"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
+
+	if err := ctx.Err(); err != nil {
+		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+
 	nowSub := time.Now().UTC()
-	_, _ = e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StateSubmitted
 		er.SubmittedAt = &nowSub
-	}, "submitting pending order cancellation to broker")
+	}, "submitting pending order cancellation to broker"); uErr != nil {
+		return ExecutionOutcome{}, uErr
+	}
 
 	report, callErr := execAdapter.CancelPendingOrder(ctx, req)
 	return e.finalizeExecutionOutcome(sc.CallerOwnerUID, rec.IdempotencyKey, report, callErr)
@@ -1166,7 +1276,7 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		if callErr != nil {
 			errMsg = callErr.Error()
 		}
-		updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateAmbiguous
 			er.BrokerRetcode = report.BrokerRetcode
 			er.BrokerCodeText = report.BrokerCodeText
@@ -1174,6 +1284,9 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		}, "execution outcome ambiguous; reconciliation required")
 		if callErr == nil {
 			callErr = broker.ErrAmbiguousOutcome
+		}
+		if uErr != nil {
+			return ExecutionOutcome{Record: report}, fmt.Errorf("%w: audit persist failed after ambiguous outcome: %v", callErr, uErr)
 		}
 		return ExecutionOutcome{Record: report, Audit: updated}, callErr
 	}
@@ -1185,7 +1298,7 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		} else if report.Comment != "" {
 			errMsg = report.Comment
 		}
-		updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+		updated, uErr := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
 			er.State = audit.StateRejected
 			er.BrokerRetcode = report.BrokerRetcode
 			er.BrokerCodeText = report.BrokerCodeText
@@ -1194,10 +1307,13 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		if callErr == nil {
 			callErr = fmt.Errorf("%w: retcode=%d (%s)", broker.ErrInvalidOrder, report.BrokerRetcode, report.BrokerCodeText)
 		}
+		if uErr != nil {
+			return ExecutionOutcome{Record: report}, fmt.Errorf("%w: audit persist failed after rejection: %v", broker.ErrAmbiguousOutcome, uErr)
+		}
 		return ExecutionOutcome{Record: report, Audit: updated}, callErr
 	}
 
-	updated, _ := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
+	updated, uErr := e.ledger.UpdateRecord(ownerUID, idempotencyKey, func(er *audit.ExecutionRecord) {
 		er.State = audit.StateConfirmed
 		er.OrderID = report.OrderID
 		er.DealID = report.DealID
@@ -1212,6 +1328,9 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		er.BrokerCodeText = report.BrokerCodeText
 		er.Error = ""
 	}, fmt.Sprintf("broker confirmed execution (%s)", report.Status))
+	if uErr != nil {
+		return ExecutionOutcome{Record: report}, fmt.Errorf("%w: audit persist failed after broker confirmation: %v", broker.ErrAmbiguousOutcome, uErr)
+	}
 
 	return ExecutionOutcome{Record: report, Audit: updated}, nil
 }

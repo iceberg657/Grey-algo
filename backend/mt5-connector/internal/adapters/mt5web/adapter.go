@@ -217,11 +217,11 @@ func (a *Adapter) Account(ctx context.Context) (broker.NormalizedAccount, error)
 		Environment:             a.profile.Environment,
 		AccountMode:             a.profile.Capabilities.AccountMode,
 		Balance:                 acct.Balance,
-		BalanceAvailable:        true,
+		BalanceAvailable:        intel.Balance.Availability,
 		Credit:                  acct.Credit,
 		CreditAvailable:         false,
 		Equity:                  acct.Equity,
-		EquityAvailable:         acct.RawEquityProvided,
+		EquityAvailable:         intel.Equity.Availability,
 		Margin:                  acct.Margin,
 		MarginAvailable:         false,
 		FreeMargin:              acct.FreeMargin,
@@ -581,9 +581,9 @@ func toQuote(server string, sym mtapi.Symbol, q mtapi.Quote) broker.Quote {
 			spreadPts = &pts
 		}
 	}
-	ts := q.Time.UTC()
-	if ts.IsZero() {
-		ts = time.Now().UTC()
+	var ts time.Time
+	if !q.Time.IsZero() {
+		ts = q.Time.UTC()
 	}
 	return broker.Quote{
 		Symbol:       q.Symbol,

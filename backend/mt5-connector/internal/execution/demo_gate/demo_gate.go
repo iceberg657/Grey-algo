@@ -53,14 +53,20 @@ func AccountKey(serverOrBroker, accountID string) string {
 }
 
 // NewPolicy builds a fail-closed demo gate policy from configured allowlist entries.
-// Entries may use "ServerName:123456" (preferred) or bare "123456".
+// Entries MUST be broker- or server-scoped ("ServerName:123456" or "broker-id:123456");
+// bare unscoped account IDs are ignored to prevent cross-broker collisions.
 func NewPolicy(allowlist []string) *Policy {
 	m := make(map[string]bool, len(allowlist))
 	for _, raw := range allowlist {
 		norm := strings.ToLower(strings.TrimSpace(raw))
-		if norm != "" {
-			m[norm] = true
+		if norm == "" {
+			continue
 		}
+		parts := strings.SplitN(norm, ":", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			continue
+		}
+		m[strings.TrimSpace(parts[0])+":"+strings.TrimSpace(parts[1])] = true
 	}
 	return &Policy{
 		AllowlistedAccounts: m,
@@ -78,7 +84,7 @@ func VerifyOwner(callerOwnerUID, sessionOwnerUID string) error {
 	return nil
 }
 
-// IsAllowlisted reports whether the normalized account key or broker+account matches the explicit demo allowlist.
+// IsAllowlisted reports whether the server-scoped or broker-scoped account key matches the explicit demo allowlist.
 func (p *Policy) IsAllowlisted(server, brokerID, accountID string) bool {
 	if p == nil || len(p.AllowlistedAccounts) == 0 {
 		return false
@@ -87,9 +93,6 @@ func (p *Policy) IsAllowlisted(server, brokerID, accountID string) bool {
 		return true
 	}
 	if k := AccountKey(brokerID, accountID); k != "" && p.AllowlistedAccounts[k] {
-		return true
-	}
-	if aid := strings.ToLower(strings.TrimSpace(accountID)); aid != "" && p.AllowlistedAccounts[aid] {
 		return true
 	}
 	return false

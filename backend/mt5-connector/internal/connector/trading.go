@@ -16,6 +16,18 @@ import (
 	"greyalpha/backend/mt5-connector/internal/security"
 )
 
+func (s *Service) requireExecutionEngine(w http.ResponseWriter) bool {
+	if s.execution != nil {
+		return true
+	}
+	if s.executionInitErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "durable execution ledger unavailable (fail-closed)")
+		return false
+	}
+	writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	return false
+}
+
 func (s *Service) handleTradingExecutionStatus(w http.ResponseWriter, r *http.Request) {
 	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
 	sessionID := strings.TrimSpace(r.PathValue("id"))
@@ -23,8 +35,7 @@ func (s *Service) handleTradingExecutionStatus(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -52,8 +63,7 @@ func (s *Service) handleTradingPreflight(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -88,8 +98,7 @@ func (s *Service) handleTradingSubmitOrder(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -129,8 +138,7 @@ func (s *Service) handleTradingListPositions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -171,8 +179,7 @@ func (s *Service) handleTradingModifyPosition(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid numeric position ticket")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -220,8 +227,7 @@ func (s *Service) handleTradingClosePosition(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid numeric position ticket")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -265,8 +271,7 @@ func (s *Service) handleTradingListPendingOrders(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -307,8 +312,7 @@ func (s *Service) handleTradingModifyPendingOrder(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "invalid numeric order ticket")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -356,8 +360,7 @@ func (s *Service) handleTradingCancelPendingOrder(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "invalid numeric order ticket")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -401,8 +404,7 @@ func (s *Service) handleTradingHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 
@@ -442,8 +444,7 @@ func (s *Service) handleTradingReconcile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header or session ID")
 		return
 	}
-	if s.execution == nil {
-		writeError(w, http.StatusServiceUnavailable, "execution engine unavailable")
+	if !s.requireExecutionEngine(w) {
 		return
 	}
 

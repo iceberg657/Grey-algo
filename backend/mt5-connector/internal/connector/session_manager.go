@@ -1492,12 +1492,7 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 		}
 	}
 
-	brokerProfile := "metaquotes-demo"
-	schemaProfile := "mt5_cmd3_baseline_unverified_offsets"
-	if strings.EqualFold(acct.Server, "FTMO-Demo") {
-		brokerProfile = "ftmo-demo"
-		schemaProfile = "mt5_cmd3_ftmo_audit_pending"
-	}
+	brokerProfile, schemaProfile := resolveAccountSchemaProfile(acct.Server)
 
 	var posInputs []account.PositionInput
 	if snap.PositionsLoaded && len(snap.Positions) > 0 {
@@ -1575,6 +1570,7 @@ func fetchAccountSnapshot(ctx context.Context, client AccountClient, acct mtapi.
 		OrdersFetchedAt:    ordTs,
 	})
 	snap.Intelligence = &intel
+	snap.EquityAvailable = intel.Equity.Availability
 
 	return snap
 }
@@ -1598,14 +1594,16 @@ func formatOrderType(t int) string {
 	}
 }
 
+func resolveAccountSchemaProfile(server string) (brokerProfile, schemaProfile string) {
+	if prof, err := registry.LookupProfile(server); err == nil && prof != nil {
+		return prof.BrokerID, prof.AccountSchemaProfile
+	}
+	return strings.ToLower(strings.TrimSpace(server)), "unknown_unverified_schema"
+}
+
 func toAccountSnapshot(acct mtapi.Account, isDemo bool, fromCache bool, fetchedAt time.Time) *models.AccountSnapshot {
 	ts := fetchedAt.UTC()
-	brokerProfile := "metaquotes-demo"
-	schemaProfile := "mt5_cmd3_baseline_unverified_offsets"
-	if strings.EqualFold(acct.Server, "FTMO-Demo") {
-		brokerProfile = "ftmo-demo"
-		schemaProfile = "mt5_cmd3_ftmo_audit_pending"
-	}
+	brokerProfile, schemaProfile := resolveAccountSchemaProfile(acct.Server)
 	intel := account.BuildIntelligence(account.DecodeInput{
 		BrokerID:          brokerProfile,
 		Server:            acct.Server,
@@ -1633,7 +1631,7 @@ func toAccountSnapshot(acct mtapi.Account, isDemo bool, fromCache bool, fetchedA
 		Credit:                  acct.Credit,
 		CreditAvailable:         false,
 		Equity:                  acct.Equity,
-		EquityAvailable:         acct.RawEquityProvided,
+		EquityAvailable:         intel.Equity.Availability,
 		Margin:                  acct.Margin,
 		MarginAvailable:         false,
 		FreeMargin:              acct.FreeMargin,

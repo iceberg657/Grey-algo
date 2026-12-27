@@ -153,22 +153,46 @@ func (d *FTMODemoDecoder) Decode(in DecodeInput) IntelligenceSnapshot {
 			}
 		} else {
 			sum := 0.0
+			nonFinite := false
 			for _, p := range in.Positions {
+				if math.IsNaN(p.Profit) || math.IsInf(p.Profit, 0) ||
+					math.IsNaN(p.Swap) || math.IsInf(p.Swap, 0) ||
+					math.IsNaN(p.Commission) || math.IsInf(p.Commission, 0) {
+					nonFinite = true
+					break
+				}
 				sum += p.Profit + p.Swap + p.Commission
+				if math.IsNaN(sum) || math.IsInf(sum, 0) {
+					nonFinite = true
+					break
+				}
 			}
 			posTs := ts
 			if !in.PositionsFetchedAt.IsZero() {
 				posTs = in.PositionsFetchedAt
 			}
-			snap.FloatingPL = Metric{
-				Value:         &sum,
-				Status:        StatusVerified,
-				Availability:  true,
-				Source:        SourcePositionsSummary,
-				Currency:      in.Currency,
-				LastUpdatedAt: posTs,
-				IsZero:        sum == 0,
-				Note:          fmt.Sprintf("Calculated from %d open positions (sum of profit, swap, commission)", len(in.Positions)),
+			if nonFinite {
+				snap.FloatingPL = Metric{
+					Value:         nil,
+					Status:        StatusUnavailable,
+					Availability:  false,
+					Source:        SourcePositionsSummary,
+					Currency:      in.Currency,
+					LastUpdatedAt: posTs,
+					IsZero:        false,
+					Note:          "Non-finite position floating P/L (NaN or Inf) rejected",
+				}
+			} else {
+				snap.FloatingPL = Metric{
+					Value:         &sum,
+					Status:        StatusVerified,
+					Availability:  true,
+					Source:        SourcePositionsSummary,
+					Currency:      in.Currency,
+					LastUpdatedAt: posTs,
+					IsZero:        sum == 0,
+					Note:          fmt.Sprintf("Calculated from %d open positions (sum of profit, swap, commission)", len(in.Positions)),
+				}
 			}
 		}
 	} else {

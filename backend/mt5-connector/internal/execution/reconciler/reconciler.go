@@ -24,8 +24,78 @@ func New(ledger *audit.Ledger) *Reconciler {
 	return &Reconciler{ledger: ledger}
 }
 
+type attributionSet struct {
+	positions map[string]string // positionID -> owning idempotencyKey
+	orders    map[string]string // orderID -> owning idempotencyKey
+	deals     map[string]string // dealID -> owning idempotencyKey
+}
+
+func newAttributionSet(existing []audit.ExecutionRecord) *attributionSet {
+	s := &attributionSet{
+		positions: make(map[string]string),
+		orders:    make(map[string]string),
+		deals:     make(map[string]string),
+	}
+	for _, r := range existing {
+		key := r.IdempotencyKey
+		if r.State != audit.StateConfirmed {
+			continue
+		}
+		if id := strings.TrimSpace(r.PositionID); id != "" && r.Operation == audit.OpMarketOrder {
+			s.positions[id] = key
+		}
+		if id := strings.TrimSpace(r.OrderID); id != "" && r.Operation == audit.OpPendingOrder {
+			s.orders[id] = key
+		}
+		if id := strings.TrimSpace(r.DealID); id != "" {
+			s.deals[id] = key
+		}
+	}
+	return s
+}
+
+func (s *attributionSet) positionClaimedByOther(id, key string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	owner, ok := s.positions[id]
+	return ok && owner != key
+}
+
+func (s *attributionSet) orderClaimedByOther(id, key string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	owner, ok := s.orders[id]
+	return ok && owner != key
+}
+
+func (s *attributionSet) dealClaimedByOther(id, key string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	owner, ok := s.deals[id]
+	return ok && owner != key
+}
+
+func (s *attributionSet) claim(rec audit.ExecutionRecord, out evalOutcome) {
+	if s == nil {
+		return
+	}
+	if out.dealID != "" {
+		s.deals[out.dealID] = rec.IdempotencyKey
+	}
+	if out.positionID != "" && rec.Operation == audit.OpMarketOrder {
+		s.positions[out.positionID] = rec.IdempotencyKey
+	}
+	if out.orderID != "" && rec.Operation == audit.OpPendingOrder {
+		s.orders[out.orderID] = rec.IdempotencyKey
+	}
+}
+
 // ReconcileSession queries live broker state via adapter and transitions any unresolved execution records
 // owned by ownerUID cleanly to CONFIRMED or REJECTED when broker state unambiguously verifies the outcome.
+// Absence from a snapshot never rejects an order on its own, and all ledger persistence errors are returned.
 func (r *Reconciler) ReconcileSession(ctx context.Context, ownerUID, sessionID, brokerID, accountID string, adapter broker.BrokerAdapter, since time.Time) (broker.ReconciliationResult, error) {
 	if adapter == nil {
 		return broker.ReconciliationResult{}, broker.ErrSessionNotConnected
@@ -54,6 +124,8 @@ func (r *Reconciler) ReconcileSession(ctx context.Context, ownerUID, sessionID, 
 		return result, nil
 	}
 
+	used := newAttributionSet(r.ledger.ListRecordsByOwner(ownerUID))
+
 	// Only reconcile records belonging strictly to ownerUID and sessionID (or matching account across restart when sessionID is provided).
 	candidates := r.ledger.ListAmbiguousByOwner(ownerUID, "")
 	for _, rec := range candidates {
@@ -66,24 +138,28 @@ func (r *Reconciler) ReconcileSession(ctx context.Context, ownerUID, sessionID, 
 			updated, err := r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateReconciling
 			}, "reconciliation inspection started against live broker state")
-			if err == nil {
-				rec = updated
+			if err != nil {
+				return result, fmt.Errorf("reconciler: failed persisting RECONCILING state for %q: %w", rec.IdempotencyKey, err)
 			}
+			rec = updated
 		}
 
 		if posErr != nil || ordErr != nil || !dealsReadable {
-			_, _ = r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			msg := fmt.Sprintf("reconciliation deferred: broker read incomplete (posErr=%v ordErr=%v dealsErr=%v)", posErr, ordErr, dealsErr)
+			if _, err := r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateAmbiguous
-				er.Error = fmt.Sprintf("reconciliation deferred: broker read incomplete (posErr=%v ordErr=%v dealsErr=%v)", posErr, ordErr, dealsErr)
-			}, "reconciliation deferred due to incomplete broker read")
+				er.Error = msg
+			}, "reconciliation deferred due to incomplete broker read"); err != nil {
+				return result, fmt.Errorf("reconciler: failed persisting deferred state for %q: %w", rec.IdempotencyKey, err)
+			}
 			result.UnresolvedKeys = append(result.UnresolvedKeys, rec.IdempotencyKey)
 			continue
 		}
 
-		outcome, msg := evaluateRecord(rec, positions, orders, deals, dealsSupported)
+		outcome, msg := evaluateRecord(rec, positions, orders, deals, dealsSupported, used)
 		switch outcome.resolution {
 		case resConfirmed:
-			_, _ = r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			if _, err := r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateConfirmed
 				er.Reconciled = true
 				er.Error = ""
@@ -102,20 +178,27 @@ func (r *Reconciler) ReconcileSession(ctx context.Context, ownerUID, sessionID, 
 				if outcome.filledPrice > 0 {
 					er.FilledPrice = outcome.filledPrice
 				}
-			}, msg)
+			}, msg); err != nil {
+				return result, fmt.Errorf("reconciler: failed persisting CONFIRMED state for %q: %w", rec.IdempotencyKey, err)
+			}
+			used.claim(rec, outcome)
 			result.ResolvedKeys = append(result.ResolvedKeys, rec.IdempotencyKey)
 		case resRejected:
-			_, _ = r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			if _, err := r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateRejected
 				er.Reconciled = true
 				er.Error = msg
-			}, msg)
+			}, msg); err != nil {
+				return result, fmt.Errorf("reconciler: failed persisting REJECTED state for %q: %w", rec.IdempotencyKey, err)
+			}
 			result.ResolvedKeys = append(result.ResolvedKeys, rec.IdempotencyKey)
 		default:
-			_, _ = r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
+			if _, err := r.ledger.UpdateRecord(ownerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
 				er.State = audit.StateAmbiguous
 				er.Error = msg
-			}, msg)
+			}, msg); err != nil {
+				return result, fmt.Errorf("reconciler: failed persisting AMBIGUOUS state for %q: %w", rec.IdempotencyKey, err)
+			}
 			result.UnresolvedKeys = append(result.UnresolvedKeys, rec.IdempotencyKey)
 		}
 	}
@@ -150,10 +233,13 @@ func sameAccount(recKey, accountID, recBroker, brokerID string) bool {
 	return strings.HasSuffix(strings.ToLower(recKey), ":"+strings.ToLower(strings.TrimSpace(accountID)))
 }
 
-func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orders []broker.PendingOrder, deals []broker.Deal, dealsSupported bool) (evalOutcome, string) {
+func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orders []broker.PendingOrder, deals []broker.Deal, dealsSupported bool, used *attributionSet) (evalOutcome, string) {
 	switch rec.Operation {
 	case audit.OpMarketOrder:
 		for _, p := range positions {
+			if used.positionClaimedByOther(p.ID, rec.IdempotencyKey) {
+				continue
+			}
 			if matchPositionForRecord(rec, p) {
 				return evalOutcome{
 					resolution:   resConfirmed,
@@ -165,6 +251,9 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 			}
 		}
 		for _, d := range deals {
+			if used.dealClaimedByOther(d.ID, rec.IdempotencyKey) {
+				continue
+			}
 			if matchDealForRecord(rec, d, "in") {
 				return evalOutcome{
 					resolution:   resConfirmed,
@@ -179,10 +268,14 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 		if !dealsSupported {
 			return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: position absent and broker deals history unsupported"
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_absent: no matching open position or executed deal found on broker"
+		// Never reject merely because a snapshot does not yet contain the order or deal.
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: no matching open position or executed deal present in current snapshot"
 
 	case audit.OpPendingOrder:
 		for _, o := range orders {
+			if used.orderClaimedByOther(o.ID, rec.IdempotencyKey) {
+				continue
+			}
 			if matchOrderForRecord(rec, o) {
 				return evalOutcome{
 					resolution:   resConfirmed,
@@ -194,6 +287,9 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 		}
 		// Pending order may already have triggered into an open position or closed deal.
 		for _, p := range positions {
+			if used.positionClaimedByOther(p.ID, rec.IdempotencyKey) {
+				continue
+			}
 			if rec.OrderID != "" && p.ID == rec.OrderID {
 				return evalOutcome{
 					resolution:   resConfirmed,
@@ -205,6 +301,9 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 			}
 		}
 		for _, d := range deals {
+			if used.dealClaimedByOther(d.ID, rec.IdempotencyKey) {
+				continue
+			}
 			if rec.OrderID != "" && d.OrderID == rec.OrderID {
 				return evalOutcome{
 					resolution:   resConfirmed,
@@ -219,41 +318,44 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 		if !dealsSupported {
 			return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: pending order absent and deals history unsupported"
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_absent: no matching pending order or triggered deal found on broker"
+		// Never reject merely because a snapshot does not yet contain the pending order.
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: no matching pending order or triggered deal present in current snapshot"
 
 	case audit.OpClosePosition:
 		ticketStr := ticketString(rec.TargetTicket, rec.PositionID)
-		stillOpen := false
 		for _, p := range positions {
 			if p.ID == ticketStr || (rec.TargetTicket > 0 && p.Ticket == rec.TargetTicket) {
-				stillOpen = true
-				break
+				return evalOutcome{resolution: resRejected}, "reconciliation_verified_not_closed: target position remains open on broker"
 			}
 		}
-		if !stillOpen {
-			for _, d := range deals {
-				if d.Entry == "out" && (d.PositionID == ticketStr || (rec.Symbol != "" && d.Symbol == rec.Symbol && !d.Time.Before(rec.CreatedAt.Add(-2*time.Minute)))) {
-					return evalOutcome{
-						resolution:   resConfirmed,
-						orderID:      d.OrderID,
-						positionID:   ticketStr,
-						dealID:       d.ID,
-						filledVolume: d.Volume,
-						filledPrice:  d.Price,
-					}, "reconciled: position closure deal verified on broker"
-				}
+		for _, d := range deals {
+			if used.dealClaimedByOther(d.ID, rec.IdempotencyKey) {
+				continue
 			}
-			return evalOutcome{
-				resolution: resConfirmed,
-				positionID: ticketStr,
-			}, "reconciled: position no longer active on broker"
+			if d.Entry == "out" && d.PositionID == ticketStr && ticketStr != "" {
+				return evalOutcome{
+					resolution:   resConfirmed,
+					orderID:      d.OrderID,
+					positionID:   ticketStr,
+					dealID:       d.ID,
+					filledVolume: d.Volume,
+					filledPrice:  d.Price,
+				}, "reconciled: position closure deal verified on broker"
+			}
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_not_closed: target position remains open on broker"
+		// Absence from open positions alone is insufficient evidence (external close, SL/TP, or missing deal history).
+		if !dealsSupported {
+			return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: position absent and deals history unsupported to verify closure"
+		}
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: position absent but no authoritative matching exit deal verified"
 
 	case audit.OpPartialClose:
 		ticketStr := ticketString(rec.TargetTicket, rec.PositionID)
 		for _, d := range deals {
-			if d.Entry == "out" && d.PositionID == ticketStr && math.Abs(d.Volume-rec.Volume) < 1e-5 && !d.Time.Before(rec.CreatedAt.Add(-2*time.Minute)) {
+			if used.dealClaimedByOther(d.ID, rec.IdempotencyKey) {
+				continue
+			}
+			if d.Entry == "out" && d.PositionID == ticketStr && ticketStr != "" && math.Abs(d.Volume-rec.Volume) < 1e-5 && !d.Time.Before(rec.CreatedAt.Add(-2*time.Minute)) {
 				return evalOutcome{
 					resolution:   resConfirmed,
 					orderID:      d.OrderID,
@@ -267,7 +369,8 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 		if !dealsSupported {
 			return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: deals history unavailable to verify partial close"
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_absent: no matching partial close deal found on broker"
+		// Never reject merely because a partial close deal is not yet present in the snapshot.
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: no matching unclaimed partial close deal found in current snapshot"
 
 	case audit.OpModifyPosition:
 		ticketStr := ticketString(rec.TargetTicket, rec.PositionID)
@@ -284,23 +387,33 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 				return evalOutcome{resolution: resRejected}, "reconciliation_verified_unmodified: position SL/TP does not match requested modification"
 			}
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_absent: target position not open on broker"
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: target position not present in current open positions snapshot"
 
 	case audit.OpModifyPending:
 		ticketStr := ticketString(rec.TargetTicket, rec.OrderID)
 		for _, o := range orders {
 			if o.ID == ticketStr || (rec.TargetTicket > 0 && o.Ticket == rec.TargetTicket) {
-				if rec.RequestedPrice == 0 || math.Abs(o.Price-rec.RequestedPrice) < 1e-5 {
-					return evalOutcome{
-						resolution:  resConfirmed,
-						orderID:     o.ID,
-						filledPrice: o.Price,
-					}, "reconciled: pending order modification verified on broker"
+				if rec.RequestedPrice != 0 && math.Abs(o.Price-rec.RequestedPrice) >= 1e-5 {
+					return evalOutcome{resolution: resRejected}, "reconciliation_verified_unmodified: pending order price does not match modification"
 				}
-				return evalOutcome{resolution: resRejected}, "reconciliation_verified_unmodified: pending order price does not match modification"
+				if rec.SL != nil || rec.TP != nil {
+					if !o.SLTPKnown {
+						return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: broker omits pending order SL/TP; requested stops cannot be verified"
+					}
+					slOk := rec.SL == nil || math.Abs(o.SL-*rec.SL) < 1e-5
+					tpOk := rec.TP == nil || math.Abs(o.TP-*rec.TP) < 1e-5
+					if !slOk || !tpOk {
+						return evalOutcome{resolution: resRejected}, "reconciliation_verified_unmodified: pending order SL/TP does not match requested modification"
+					}
+				}
+				return evalOutcome{
+					resolution:  resConfirmed,
+					orderID:     o.ID,
+					filledPrice: o.Price,
+				}, "reconciled: pending order modification verified on broker"
 			}
 		}
-		return evalOutcome{resolution: resRejected}, "reconciliation_verified_absent: target pending order not active on broker"
+		return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: target pending order not present in current working orders snapshot"
 
 	case audit.OpCancelPending:
 		ticketStr := ticketString(rec.TargetTicket, rec.OrderID)
@@ -309,10 +422,24 @@ func evaluateRecord(rec audit.ExecutionRecord, positions []broker.Position, orde
 				return evalOutcome{resolution: resRejected}, "reconciliation_verified_active: pending order remains active on broker"
 			}
 		}
+		// Detect pending orders that triggered into an open position or executed deal instead of being cancelled.
+		for _, p := range positions {
+			if ticketStr != "" && (p.ID == ticketStr || (rec.TargetTicket > 0 && p.Ticket == rec.TargetTicket)) {
+				return evalOutcome{resolution: resRejected}, "reconciliation_verified_triggered: pending order triggered into open position before cancel"
+			}
+		}
+		for _, d := range deals {
+			if ticketStr != "" && (d.OrderID == ticketStr || d.PositionID == ticketStr) {
+				return evalOutcome{resolution: resRejected}, "reconciliation_verified_filled: pending order executed deal found on broker"
+			}
+		}
+		if !dealsSupported {
+			return evalOutcome{resolution: resUnresolved}, "reconciliation inconclusive: pending order absent and deals history unavailable to rule out fill"
+		}
 		return evalOutcome{
 			resolution: resConfirmed,
 			orderID:    ticketStr,
-		}, "reconciled: pending order verified cancelled/absent on broker"
+		}, "reconciled: pending order verified cancelled/absent with no triggered position or deal"
 	}
 
 	return evalOutcome{resolution: resUnresolved}, "unknown operation type for reconciliation"

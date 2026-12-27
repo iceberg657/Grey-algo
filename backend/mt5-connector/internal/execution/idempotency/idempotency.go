@@ -87,26 +87,27 @@ func (g *Guard) Reserve(rec audit.ExecutionRecord) (existing *audit.ExecutionRec
 	}
 
 	if prev, ok := g.ledger.GetRecord(rec.OwnerUID, key); ok {
-		if prev.RequestHash != rec.RequestHash {
-			return &prev, broker.ErrIdempotencyMismatch
-		}
-		if prev.State == audit.StatePending || prev.State == audit.StateSubmitted ||
-			prev.State == audit.StateAmbiguous || prev.State == audit.StateReconciling {
-			return &prev, fmt.Errorf("%w: previous request with idempotencyKey %q is %s; reconcile before retrying",
-				broker.ErrAmbiguousOutcome, key, prev.State)
-		}
-		return &prev, broker.ErrDuplicateIdempotencyKey
+		return classifyExistingRecord(key, prev, rec)
 	}
 
 	rec.State = audit.StateValidating
 	if err := g.ledger.CreateRecord(rec, "validation started"); err != nil {
 		if prev, ok := g.ledger.GetRecord(rec.OwnerUID, key); ok {
-			if prev.RequestHash != rec.RequestHash {
-				return &prev, broker.ErrIdempotencyMismatch
-			}
-			return &prev, broker.ErrDuplicateIdempotencyKey
+			return classifyExistingRecord(key, prev, rec)
 		}
 		return nil, err
 	}
 	return nil, nil
+}
+
+func classifyExistingRecord(key string, prev, rec audit.ExecutionRecord) (*audit.ExecutionRecord, error) {
+	if prev.RequestHash != rec.RequestHash {
+		return &prev, broker.ErrIdempotencyMismatch
+	}
+	if prev.State == audit.StatePending || prev.State == audit.StateSubmitted ||
+		prev.State == audit.StateAmbiguous || prev.State == audit.StateReconciling {
+		return &prev, fmt.Errorf("%w: previous request with idempotencyKey %q is %s; reconcile before retrying",
+			broker.ErrAmbiguousOutcome, key, prev.State)
+	}
+	return &prev, broker.ErrDuplicateIdempotencyKey
 }

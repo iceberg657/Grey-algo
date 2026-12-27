@@ -21,7 +21,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	svc := connector.NewService(cfg)
+	svc, err := connector.NewServiceStrict(cfg)
+	if err != nil {
+		log.Fatalf("[MT5-Connector] Execution ledger initialization failed (fail-closed): %v", err)
+	}
 	handler := svc.RegisterRoutes(mux)
 
 	writeTimeout := cfg.LatencyRequestTimeout + 15*time.Second

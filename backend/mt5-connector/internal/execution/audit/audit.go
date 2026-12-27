@@ -219,9 +219,17 @@ func (l *Ledger) CreateRecord(rec ExecutionRecord, message string) error {
 		rec.State = StateValidating
 	}
 
+	prevSeq := l.nextSeq
+	prevEventsLen := len(l.events)
 	l.records[k] = cloneRecord(rec)
 	l.appendEventLocked(rec, "", rec.State, message)
-	return l.persistLocked()
+	if err := l.persistLocked(); err != nil {
+		delete(l.records, k)
+		l.events = l.events[:prevEventsLen]
+		l.nextSeq = prevSeq
+		return err
+	}
+	return nil
 }
 
 // UpdateRecord updates record state and appends an immutable transition event atomically.
@@ -236,6 +244,9 @@ func (l *Ledger) UpdateRecord(ownerUID, idempotencyKey string, mutate func(*Exec
 	}
 
 	prevState := rec.State
+	prevRec := cloneRecord(rec)
+	prevSeq := l.nextSeq
+	prevEventsLen := len(l.events)
 	updated := cloneRecord(rec)
 	mutate(&updated)
 	updated.UpdatedAt = time.Now().UTC()
@@ -243,6 +254,9 @@ func (l *Ledger) UpdateRecord(ownerUID, idempotencyKey string, mutate func(*Exec
 	l.records[k] = cloneRecord(updated)
 	l.appendEventLocked(updated, prevState, updated.State, message)
 	if err := l.persistLocked(); err != nil {
+		l.records[k] = prevRec
+		l.events = l.events[:prevEventsLen]
+		l.nextSeq = prevSeq
 		return ExecutionRecord{}, err
 	}
 	return cloneRecord(updated), nil

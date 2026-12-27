@@ -114,7 +114,7 @@ func (r *Reconciler) Reconcile(in DecodeInput) ReconciliationReport {
 
 		if posCount == 0 {
 			// Zero open positions: Cmd3 Profit and Margin MUST be scrutinized
-			if in.RawProfit != 0 && !math.IsNaN(in.RawProfit) {
+			if in.RawProfit != 0 && !math.IsNaN(in.RawProfit) && !math.IsInf(in.RawProfit, 0) {
 				inconsistentSnapshot = true
 				issues = append(issues, ReconciliationIssue{
 					Code:       "DISCREPANCY_CMD3_PROFIT_WITH_ZERO_POSITIONS",
@@ -125,7 +125,7 @@ func (r *Reconciler) Reconcile(in DecodeInput) ReconciliationReport {
 				discrepancyNotes = append(discrepancyNotes, fmt.Sprintf("Broker raw profit (%g) contradicts 0 open positions", in.RawProfit))
 			}
 
-			if in.RawMargin != 0 && !math.IsNaN(in.RawMargin) {
+			if in.RawMargin != 0 && !math.IsNaN(in.RawMargin) && !math.IsInf(in.RawMargin, 0) {
 				inconsistentSnapshot = true
 				issues = append(issues, ReconciliationIssue{
 					Code:       "DISCREPANCY_CMD3_MARGIN_WITH_ZERO_POSITIONS",
@@ -138,10 +138,30 @@ func (r *Reconciler) Reconcile(in DecodeInput) ReconciliationReport {
 		} else {
 			// Non-zero open positions: calculate authoritative sum of position profits
 			sumProfit := 0.0
+			nonFinitePL := false
 			for _, p := range in.Positions {
+				if math.IsNaN(p.Profit) || math.IsInf(p.Profit, 0) ||
+					math.IsNaN(p.Swap) || math.IsInf(p.Swap, 0) ||
+					math.IsNaN(p.Commission) || math.IsInf(p.Commission, 0) {
+					nonFinitePL = true
+					break
+				}
 				sumProfit += p.Profit + p.Swap + p.Commission
+				if math.IsNaN(sumProfit) || math.IsInf(sumProfit, 0) {
+					nonFinitePL = true
+					break
+				}
 			}
-			if in.RawProfit != 0 && !math.IsNaN(in.RawProfit) && math.Abs(in.RawProfit-sumProfit) > 0.05 {
+			if nonFinitePL {
+				inconsistentSnapshot = true
+				issues = append(issues, ReconciliationIssue{
+					Code:       "INVALID_FLOATING_PL_NUMERIC",
+					Severity:   "CRITICAL",
+					Message:    "Position floating P/L contains non-finite value (NaN or Inf)",
+					DetectedAt: now,
+				})
+				discrepancyNotes = append(discrepancyNotes, "Non-finite position floating P/L rejected")
+			} else if in.RawProfit != 0 && !math.IsNaN(in.RawProfit) && !math.IsInf(in.RawProfit, 0) && math.Abs(in.RawProfit-sumProfit) > 0.05 {
 				inconsistentSnapshot = true
 				issues = append(issues, ReconciliationIssue{
 					Code:       "DISCREPANCY_CMD3_PROFIT_MISMATCH",

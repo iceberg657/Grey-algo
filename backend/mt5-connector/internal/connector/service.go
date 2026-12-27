@@ -31,17 +31,53 @@ const (
 	OwnerUIDHeader       = "X-Owner-UID"
 )
 
+// ErrExecutionLedgerUnavailable indicates the durable encrypted execution ledger could not be initialized.
+var ErrExecutionLedgerUnavailable = errors.New("mt5-connector: durable execution ledger unavailable (fail-closed)")
+
 // Service encapsulates discovery, latency, Stage 3 isolated demo sessions, demo execution safety, and internal authentication handlers.
 type Service struct {
-	cfg       *config.Config
-	discovery *discovery.Service
-	prober    *latency.Prober
-	sessions  *SessionManager
-	execution *execution.Engine
-	startTime time.Time
+	cfg              *config.Config
+	discovery        *discovery.Service
+	prober           *latency.Prober
+	sessions         *SessionManager
+	execution        *execution.Engine
+	executionInitErr error
+	startTime        time.Time
+}
+
+func initExecutionEngine(cfg *config.Config, encKey string) (*execution.Engine, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("%w: config is nil", ErrExecutionLedgerUnavailable)
+	}
+	filePath := strings.TrimSpace(cfg.ExecutionStateFilePath)
+	key := strings.TrimSpace(encKey)
+	if filePath != "" && key == "" && (cfg.IsProduction || cfg.TradingEnabled || cfg.DemoExecutionEnabled) {
+		return nil, fmt.Errorf("%w: MT5_STATE_ENCRYPTION_KEY is required when ExecutionStateFilePath is configured", ErrExecutionLedgerUnavailable)
+	}
+	if filePath == "" && (cfg.IsProduction || cfg.TradingEnabled || cfg.DemoExecutionEnabled) {
+		return nil, fmt.Errorf("%w: durable ExecutionStateFilePath is required in production or when execution flags are set", ErrExecutionLedgerUnavailable)
+	}
+	eng, err := execution.NewEngine(cfg, key)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrExecutionLedgerUnavailable, err)
+	}
+	return eng, nil
+}
+
+// NewServiceStrict instantiates the connector service and fails closed with an error if the durable
+// execution ledger cannot be initialized. Never falls back to a volatile in-memory ledger.
+func NewServiceStrict(cfg *config.Config) (*Service, error) {
+	svc := NewService(cfg)
+	if svc.executionInitErr != nil {
+		svc.Shutdown()
+		return nil, svc.executionInitErr
+	}
+	return svc, nil
 }
 
 // NewService instantiates the connector coordinator service with production dependencies.
+// If durable encrypted execution ledger initialization fails, execution remains nil (fail-closed)
+// and never falls back to a volatile in-memory ledger.
 func NewService(cfg *config.Config) *Service {
 	disc := discovery.NewServiceWithConfig(cfg.DirectoryTTL, cfg.MaxDiscoveryCache, nil)
 	prober := latency.NewProber()
@@ -76,21 +112,19 @@ func NewService(cfg *config.Config) *Service {
 		SessionGracePeriod: cfg.SessionGracePeriod,
 	})
 
-	execEngine, err := execution.NewEngine(cfg, encKey)
+	execEngine, err := initExecutionEngine(cfg, encKey)
 	if err != nil {
-		log.Printf("[MT5-Connector] Warning: execution engine ledger init failed (falling back to volatile in-memory ledger): %v", err)
-		fallbackCfg := *cfg
-		fallbackCfg.ExecutionStateFilePath = ""
-		execEngine, _ = execution.NewEngine(&fallbackCfg, "")
+		log.Printf("[MT5-Connector] Error: execution engine durable ledger init failed (fail-closed, execution disabled): %v", err)
 	}
 
 	return &Service{
-		cfg:       cfg,
-		discovery: disc,
-		prober:    prober,
-		sessions:  sm,
-		execution: execEngine,
-		startTime: time.Now(),
+		cfg:              cfg,
+		discovery:        disc,
+		prober:           prober,
+		sessions:         sm,
+		execution:        execEngine,
+		executionInitErr: err,
+		startTime:        time.Now(),
 	}
 }
 
@@ -100,6 +134,7 @@ func NewServiceWithDeps(cfg *config.Config, disc *discovery.Service, prober *lat
 }
 
 // NewServiceWithSessionManager instantiates the connector service with custom dependencies including SessionManager.
+// If durable encrypted execution ledger initialization fails, execution remains nil (fail-closed).
 func NewServiceWithSessionManager(cfg *config.Config, disc *discovery.Service, prober *latency.Prober, sm *SessionManager) *Service {
 	if disc == nil {
 		disc = discovery.NewServiceWithConfig(cfg.DirectoryTTL, cfg.MaxDiscoveryCache, nil)
@@ -125,19 +160,18 @@ func NewServiceWithSessionManager(cfg *config.Config, disc *discovery.Service, p
 			SessionGracePeriod: cfg.SessionGracePeriod,
 		})
 	}
-	execEngine, err := execution.NewEngine(cfg, encKey)
+	execEngine, err := initExecutionEngine(cfg, encKey)
 	if err != nil {
-		fallbackCfg := *cfg
-		fallbackCfg.ExecutionStateFilePath = ""
-		execEngine, _ = execution.NewEngine(&fallbackCfg, "")
+		log.Printf("[MT5-Connector] Error: execution engine durable ledger init failed (fail-closed, execution disabled): %v", err)
 	}
 	return &Service{
-		cfg:       cfg,
-		discovery: disc,
-		prober:    prober,
-		sessions:  sm,
-		execution: execEngine,
-		startTime: time.Now(),
+		cfg:              cfg,
+		discovery:        disc,
+		prober:           prober,
+		sessions:         sm,
+		execution:        execEngine,
+		executionInitErr: err,
+		startTime:        time.Now(),
 	}
 }
 
@@ -147,6 +181,14 @@ func (s *Service) ExecutionEngine() *execution.Engine {
 		return nil
 	}
 	return s.execution
+}
+
+// ExecutionInitError returns the durable execution ledger initialization error, if any.
+func (s *Service) ExecutionInitError() error {
+	if s == nil {
+		return nil
+	}
+	return s.executionInitErr
 }
 
 // MarkRestartedSessionsDisconnected marks any pre-restart session metadata as disconnected without dialing brokers.
