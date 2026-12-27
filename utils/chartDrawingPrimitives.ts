@@ -258,9 +258,11 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
         applyLineStyle(d.lineStyle);
 
         if ((d.tool === 'long_position' || d.tool === 'short_position') && d.points.length >= 3 && p1 && p2 && p3) {
+          const isLong = d.tool === 'long_position';
           const entryPt = d.points[0];
           const slPt = d.points[1];
           const tpPt = d.points[2];
+          const windowEndTime = Math.max(slPt.time, tpPt.time);
           const xLeft = Math.min(p1.x, Math.max(p2.x, p3.x));
           const xRight = Math.max(p1.x + 80, p2.x, p3.x);
           const boxW = Math.max(80, xRight - xLeft);
@@ -270,7 +272,7 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
           const yTp = p3.y;
 
           const metrics = computePositionMetrics({
-            side: d.tool === 'long_position' ? 'LONG' : 'SHORT',
+            side: isLong ? 'LONG' : 'SHORT',
             entryPrice: entryPt.price,
             stopLossPrice: slPt.price,
             takeProfitPrice: tpPt.price,
@@ -283,7 +285,73 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
           const fillOpacity = typeof d.fillOpacity === 'number' ? d.fillOpacity : 0.18;
           const showBorder = Boolean(d.showBorder); // Default false: borderlines removed for clean, borderless shading
 
-          // Reward zone (Target / Take Profit)
+          // Evaluate TradingView-style price tracking across candles inside [entryPt.time, windowEndTime]
+          type TrackStatus = 'PENDING' | 'OPEN' | 'TARGET_HIT' | 'STOPPED' | 'EXITED_WINDOW';
+          let trackStatus: TrackStatus = 'PENDING';
+          let exitTime = entryPt.time;
+          let exitPrice = entryPt.price;
+          let lastInWindow: ChartCandle | null = null;
+          const latestCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+
+          if (candles.length > 0 && latestCandle && latestCandle.time >= entryPt.time) {
+            for (let i = 0; i < candles.length; i++) {
+              const c = candles[i];
+              if (c.time < entryPt.time) continue;
+              if (c.time > windowEndTime) break;
+              lastInWindow = c;
+
+              // Check TP / SL hits on subsequent candles after entry bar
+              if (c.time > entryPt.time) {
+                if (isLong) {
+                  if (c.low <= slPt.price) {
+                    trackStatus = 'STOPPED';
+                    exitTime = c.time;
+                    exitPrice = slPt.price;
+                    break;
+                  }
+                  if (c.high >= tpPt.price) {
+                    trackStatus = 'TARGET_HIT';
+                    exitTime = c.time;
+                    exitPrice = tpPt.price;
+                    break;
+                  }
+                } else {
+                  if (c.high >= slPt.price) {
+                    trackStatus = 'STOPPED';
+                    exitTime = c.time;
+                    exitPrice = slPt.price;
+                    break;
+                  }
+                  if (c.low <= tpPt.price) {
+                    trackStatus = 'TARGET_HIT';
+                    exitTime = c.time;
+                    exitPrice = tpPt.price;
+                    break;
+                  }
+                }
+              }
+            }
+
+            if (trackStatus === 'PENDING' && lastInWindow) {
+              if (latestCandle.time > windowEndTime) {
+                trackStatus = 'EXITED_WINDOW';
+                exitTime = windowEndTime;
+                exitPrice = lastInWindow.close;
+              } else {
+                trackStatus = 'OPEN';
+                exitTime = lastInWindow.time;
+                exitPrice = lastInWindow.close;
+              }
+            }
+          }
+
+          const riskDist = Math.abs(entryPt.price - slPt.price);
+          const pnlDiff = isLong ? exitPrice - entryPt.price : entryPt.price - exitPrice;
+          const rMultiple = riskDist > 0 ? pnlDiff / riskDist : 0;
+          const isProfit = trackStatus === 'TARGET_HIT' || (trackStatus !== 'STOPPED' && pnlDiff >= 0);
+          const trackColor = isProfit ? targetColor : stopColor;
+
+          // Base Reward zone (Target / Take Profit)
           const rewardTop = Math.min(yEntry, yTp);
           const rewardH = Math.max(2, Math.abs(yTp - yEntry));
           ctx.fillStyle = hexToRgba(targetColor, fillOpacity);
@@ -295,7 +363,7 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
             ctx.strokeRect(xLeft, rewardTop, boxW, rewardH);
           }
 
-          // Risk zone (Stop / Stop Loss)
+          // Base Risk zone (Stop / Stop Loss)
           const riskTop = Math.min(yEntry, ySl);
           const riskH = Math.max(2, Math.abs(ySl - yEntry));
           ctx.fillStyle = hexToRgba(stopColor, fillOpacity);
@@ -307,41 +375,86 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
             ctx.strokeRect(xLeft, riskTop, boxW, riskH);
           }
 
+          // TradingView-style live/completed price tracking fill, diagonal path & exit dot
+          if (trackStatus !== 'PENDING') {
+            const rawExitX = resolveTimeToX(chart, candles, granularitySec, exitTime);
+            const rawExitY = series.priceToCoordinate(exitPrice);
+            if (rawExitX !== null && rawExitY !== null) {
+              const xExit = Math.max(xLeft, Math.min(xLeft + boxW, rawExitX));
+              const yExit = rawExitY;
+              const trackW = Math.max(1, xExit - xLeft);
+              const trackTop = Math.min(yEntry, yExit);
+              const trackH = Math.max(1, Math.abs(yExit - yEntry));
+
+              // Highlighted realized/unrealized P&L region up to exit/current candle
+              ctx.fillStyle = hexToRgba(trackColor, Math.min(0.42, fillOpacity + 0.14));
+              ctx.fillRect(xLeft, trackTop, trackW, trackH);
+
+              // End cap line where price hit TP/SL or exited the right edge
+              if (trackStatus !== 'OPEN') {
+                ctx.strokeStyle = hexToRgba(trackColor, 0.9);
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([]);
+                ctx.beginPath();
+                ctx.moveTo(xExit, trackTop);
+                ctx.lineTo(xExit, trackTop + trackH);
+                ctx.stroke();
+              }
+
+              // Dashed diagonal tracking trajectory from entry to current/exit price
+              ctx.strokeStyle = hexToRgba(trackColor, 0.95);
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.moveTo(xLeft, yEntry);
+              ctx.lineTo(xExit, yExit);
+              ctx.stroke();
+
+              // Crisp tracking endpoint dot
+              ctx.setLineDash([]);
+              ctx.beginPath();
+              ctx.arc(xExit, yExit, 4, 0, Math.PI * 2);
+              ctx.fillStyle = trackColor;
+              ctx.fill();
+              ctx.lineWidth = 1.5;
+              ctx.strokeStyle = '#ffffff';
+              ctx.stroke();
+            }
+          }
+
           // Dashed entry centerline
           ctx.strokeStyle = '#94a3b8';
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = 1.25;
           ctx.setLineDash([5, 3]);
           ctx.beginPath();
           ctx.moveTo(xLeft, yEntry);
           ctx.lineTo(xLeft + boxW, yEntry);
           ctx.stroke();
 
-          // Info pills inside/above zones (crisp TradingView-style readouts)
+          // Single clean entry readout pill (no separate Stop / Target text banners)
           ctx.setLineDash([]);
           ctx.font = '600 10px "JetBrains Mono", monospace';
-          const ccy = metrics.accountCurrency;
-
-          const tpLabel = `Target: ${tpPt.price.toFixed(precision)}  +${metrics.potentialProfit.toFixed(2)} ${ccy} (+${metrics.profitPercent.toFixed(2)}%)  +${metrics.rewardPips.toFixed(1)}p`;
-          const tpBadgeY = d.tool === 'long_position' ? rewardTop - 18 : rewardTop + rewardH + 4;
-          const tpTw = ctx.measureText(tpLabel).width + 12;
-          ctx.fillStyle = hexToRgba(targetColor, 0.92);
-          ctx.fillRect(xLeft, tpBadgeY, tpTw, 16);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(tpLabel, xLeft + 6, tpBadgeY + 11);
-
-          const slLabel = `Stop: ${slPt.price.toFixed(precision)}  ${metrics.potentialLoss.toFixed(2)} ${ccy} (${metrics.lossPercent.toFixed(2)}%)  -${metrics.riskPips.toFixed(1)}p`;
-          const slBadgeY = d.tool === 'long_position' ? riskTop + riskH + 4 : riskTop - 18;
-          const slTw = ctx.measureText(slLabel).width + 12;
-          ctx.fillStyle = hexToRgba(stopColor, 0.92);
-          ctx.fillRect(xLeft, slBadgeY, slTw, 16);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(slLabel, xLeft + 6, slBadgeY + 11);
-
-          const midLabel = `${metrics.side}  R:R ${metrics.riskRewardRatio.toFixed(2)}  |  ${metrics.lots.toFixed(2)} lots  |  Risk ${metrics.riskPercentEffective.toFixed(2)}%`;
+          const rSign = rMultiple >= 0 ? '+' : '';
+          let statusSegment = `${metrics.lots.toFixed(2)} lots`;
+          if (trackStatus === 'OPEN') {
+            statusSegment = `OPEN ${rSign}${rMultiple.toFixed(2)}R`;
+          } else if (trackStatus === 'TARGET_HIT') {
+            statusSegment = `HIT +${Math.abs(rMultiple).toFixed(2)}R`;
+          } else if (trackStatus === 'STOPPED') {
+            statusSegment = `SL -${Math.abs(rMultiple).toFixed(2)}R`;
+          } else if (trackStatus === 'EXITED_WINDOW') {
+            statusSegment = `EXIT ${rSign}${rMultiple.toFixed(2)}R`;
+          }
+          const midLabel = `${metrics.side}  ${statusSegment}  |  R:R ${metrics.riskRewardRatio.toFixed(2)}`;
           const midTw = ctx.measureText(midLabel).width + 12;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
           ctx.fillRect(xLeft + 6, yEntry - 9, midTw, 18);
-          ctx.strokeStyle = isSelected ? '#60a5fa' : '#334155';
+          ctx.strokeStyle = isSelected
+            ? '#60a5fa'
+            : trackStatus !== 'PENDING'
+              ? hexToRgba(trackColor, 0.75)
+              : '#334155';
+          ctx.lineWidth = 1;
           ctx.strokeRect(xLeft + 6, yEntry - 9, midTw, 18);
           ctx.fillStyle = '#f8fafc';
           ctx.fillText(midLabel, xLeft + 12, yEntry + 3);

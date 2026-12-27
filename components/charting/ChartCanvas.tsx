@@ -44,6 +44,7 @@ import {
 } from '../../utils/technicalIndicators';
 import type { ComputedCustomOverlayBundle } from '../../utils/chartCustomIndicators';
 import { ChartDrawingPrimitiveManager, resolveXToTime } from '../../utils/chartDrawingPrimitives';
+import { IndicatorLegendChips } from './IndicatorLegendChips';
 
 interface ChartCanvasProps {
   symbol: string;
@@ -73,6 +74,10 @@ interface ChartCanvasProps {
   onDeleteDrawing: (id: string) => void;
   onToolComplete: () => void;
   onVisibleRangeChange: (snapshot: VisibleRangeSnapshot) => void;
+  compact?: boolean;
+  hideTopHud?: boolean;
+  syncedCrosshairTime?: number | null;
+  onCrosshairTimeChange?: (timeSec: number | null) => void;
 }
 
 interface CrosshairOhlcReadout {
@@ -122,6 +127,10 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   onDeleteDrawing,
   onToolComplete,
   onVisibleRangeChange,
+  compact = false,
+  hideTopHud = false,
+  syncedCrosshairTime = null,
+  onCrosshairTimeChange,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -148,6 +157,9 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   precisionRef.current = precision;
   const drawingsRef = useRef<ChartDrawing[]>(drawings);
   drawingsRef.current = drawings;
+  const onCrosshairTimeChangeRef = useRef<((timeSec: number | null) => void) | undefined>(onCrosshairTimeChange);
+  onCrosshairTimeChangeRef.current = onCrosshairTimeChange;
+  const isApplyingSyncedCrosshairRef = useRef<boolean>(false);
 
   useImperativeHandle(
     ref,
@@ -408,10 +420,13 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     primitiveRef.current = primitive;
     markersPluginRef.current = markersPlugin;
 
-    // Crosshair OHLC telemetry listener
+    // Crosshair OHLC telemetry & optional multi-chart sync listener
     chart.subscribeCrosshairMove((param) => {
       if (!param.time || !param.seriesData) {
         setCrosshairReadout(null);
+        if (!isApplyingSyncedCrosshairRef.current) {
+          onCrosshairTimeChangeRef.current?.(null);
+        }
         return;
       }
       const datum = param.seriesData.get(candleSeries) as any;
@@ -426,6 +441,11 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
           close: datum.close,
           volume: match?.volume,
         });
+        if (!isApplyingSyncedCrosshairRef.current) {
+          onCrosshairTimeChangeRef.current?.(t);
+        }
+      } else if (!isApplyingSyncedCrosshairRef.current) {
+        onCrosshairTimeChangeRef.current?.(Number(param.time));
       }
     });
 
@@ -485,6 +505,58 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       markersPluginRef.current = null;
     };
   }, []);
+
+  // 1b. Apply externally synchronized crosshair timestamp without feedback loops
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    if (!chart || !candleSeries) return;
+
+    const data = candlesRef.current;
+    if (syncedCrosshairTime === null || syncedCrosshairTime === undefined || data.length === 0) {
+      isApplyingSyncedCrosshairRef.current = true;
+      try {
+        chart.clearCrosshairPosition();
+        setCrosshairReadout(null);
+      } catch {
+        // Ignore if chart is disposed mid-frame
+      } finally {
+        isApplyingSyncedCrosshairRef.current = false;
+      }
+      return;
+    }
+
+    // Binary search for the latest candle with time <= syncedCrosshairTime
+    let lo = 0;
+    let hi = data.length - 1;
+    let matchIdx = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (data[mid].time <= syncedCrosshairTime) {
+        matchIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const target = data[matchIdx];
+    isApplyingSyncedCrosshairRef.current = true;
+    try {
+      chart.setCrosshairPosition(target.close, target.time as Time, candleSeries);
+      setCrosshairReadout({
+        time: target.time,
+        open: target.open,
+        high: target.high,
+        low: target.low,
+        close: target.close,
+        volume: target.volume,
+      });
+    } catch {
+      // Ignore if time is outside loaded range
+    } finally {
+      isApplyingSyncedCrosshairRef.current = false;
+    }
+  }, [syncedCrosshairTime, seriesRevision]);
 
   // 2. Apply appearance & price precision updates live
   useEffect(() => {
@@ -1193,68 +1265,91 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
           isLightCanvas ? 'opacity-[0.055]' : 'opacity-[0.045]'
         }`}>
           <div className="text-center">
-            <div className={`text-5xl xl:text-6xl font-black tracking-tight uppercase ${
+            <div className={`${compact ? 'text-2xl xl:text-3xl' : 'text-5xl xl:text-6xl'} font-black tracking-tight uppercase ${
               isLightCanvas ? 'text-slate-800' : 'text-slate-200'
             }`}>
               {symbol}
             </div>
-            <div className={`text-xl font-mono tracking-[0.35em] mt-1 ${
+            <div className={`${compact ? 'text-sm tracking-[0.25em]' : 'text-xl tracking-[0.35em]'} font-mono mt-1 ${
               isLightCanvas ? 'text-blue-600' : 'text-blue-300'
             }`}>{timeframe}</div>
           </div>
         </div>
       )}
 
-      {/* OHLC + Bid/Ask Crosshair HUD */}
-      <div className={`pointer-events-none absolute top-2.5 left-3 z-20 flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 rounded-lg border backdrop-blur-sm text-[11px] font-mono tabular-nums shadow-sm ${
-        isLightCanvas
-          ? 'bg-white/90 border-slate-300 text-slate-800 shadow-slate-300/30'
-          : 'bg-[#080b11]/80 border-slate-800/80 text-slate-200'
-      }`}>
-        <span className={`font-bold ${isLightCanvas ? 'text-slate-900' : 'text-slate-200'}`}>{symbol}</span>
-        <span className="text-blue-500 dark:text-blue-400">{timeframe}</span>
-        {displayOhlc ? (
-          <>
-            <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
-              O <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-100'}>{displayOhlc.open.toFixed(precision)}</span>
-            </span>
-            <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
-              H <span className="text-emerald-600 dark:text-emerald-400 font-semibold">{displayOhlc.high.toFixed(precision)}</span>
-            </span>
-            <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
-              L <span className="text-rose-600 dark:text-rose-400 font-semibold">{displayOhlc.low.toFixed(precision)}</span>
-            </span>
-            <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
-              C <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-100'}>{displayOhlc.close.toFixed(precision)}</span>
-            </span>
-            {displayOhlc.volume !== undefined && (
-              <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
-                V <span className="text-cyan-600 dark:text-cyan-300 font-semibold">{displayOhlc.volume}</span>
+      {/* OHLC + Bid/Ask Crosshair HUD + Indicator Telemetry directly below asset name */}
+      {!hideTopHud && (
+        <div
+          className={`pointer-events-none absolute ${
+            compact ? 'top-1.5 left-2 max-w-[calc(100%-4.5rem)]' : 'top-2.5 left-3 max-w-[calc(100%-5.5rem)]'
+          } z-20 flex flex-col items-start gap-1`}
+        >
+          <div
+            className={`flex flex-wrap items-center gap-y-0.5 rounded-lg border backdrop-blur-sm font-mono tabular-nums shadow-sm ${
+              compact ? 'gap-x-2 px-2 py-0.5 text-[10px]' : 'gap-x-3 px-2.5 py-1 text-[11px]'
+            } ${
+              isLightCanvas
+                ? 'bg-white/90 border-slate-300 text-slate-800 shadow-slate-300/30'
+                : 'bg-[#080b11]/80 border-slate-800/80 text-slate-200'
+            }`}
+          >
+            <span className={`font-bold ${isLightCanvas ? 'text-slate-900' : 'text-slate-200'}`}>{symbol}</span>
+            <span className="text-blue-500 dark:text-blue-400">{timeframe}</span>
+            {displayOhlc ? (
+              <>
+                <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
+                  O <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-100'}>{displayOhlc.open.toFixed(precision)}</span>
+                </span>
+                <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
+                  H <span className="text-emerald-600 dark:text-emerald-400 font-semibold">{displayOhlc.high.toFixed(precision)}</span>
+                </span>
+                <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
+                  L <span className="text-rose-600 dark:text-rose-400 font-semibold">{displayOhlc.low.toFixed(precision)}</span>
+                </span>
+                <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
+                  C <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-100'}>{displayOhlc.close.toFixed(precision)}</span>
+                </span>
+                {displayOhlc.volume !== undefined && (
+                  <span className={isLightCanvas ? 'text-slate-500' : 'text-slate-400'}>
+                    V <span className="text-cyan-600 dark:text-cyan-300 font-semibold">{displayOhlc.volume}</span>
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-slate-400">Awaiting candles...</span>
+            )}
+            {!compact && !replayActive && bid !== undefined && ask !== undefined && (
+              <span
+                className={`pl-2 border-l flex items-center gap-2 ${
+                  isLightCanvas ? 'border-slate-300 text-slate-600' : 'border-slate-800 text-slate-400'
+                }`}
+              >
+                <span>
+                  Bid <span className="text-rose-500 dark:text-rose-300 font-semibold">{bid.toFixed(precision)}</span>
+                </span>
+                <span>
+                  Ask <span className="text-emerald-600 dark:text-emerald-300 font-semibold">{ask.toFixed(precision)}</span>
+                </span>
+                <span>
+                  Spd{' '}
+                  <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-200'}>
+                    {Math.max(0, (ask - bid) * Math.pow(10, instrument?.pipPosition ?? Math.max(0, precision - 1))).toFixed(1)}p
+                  </span>
+                </span>
               </span>
             )}
-          </>
-        ) : (
-          <span className="text-slate-400">Awaiting candles...</span>
-        )}
-        {!replayActive && bid !== undefined && ask !== undefined && (
-          <span className={`pl-2 border-l flex items-center gap-2 ${
-            isLightCanvas ? 'border-slate-300 text-slate-600' : 'border-slate-800 text-slate-400'
-          }`}>
-            <span>
-              Bid <span className="text-rose-500 dark:text-rose-300 font-semibold">{bid.toFixed(precision)}</span>
-            </span>
-            <span>
-              Ask <span className="text-emerald-600 dark:text-emerald-300 font-semibold">{ask.toFixed(precision)}</span>
-            </span>
-            <span>
-              Spd{' '}
-              <span className={isLightCanvas ? 'text-slate-900 font-semibold' : 'text-slate-200'}>
-                {Math.max(0, (ask - bid) * Math.pow(10, instrument?.pipPosition ?? Math.max(0, precision - 1))).toFixed(1)}p
-              </span>
-            </span>
-          </span>
-        )}
-      </div>
+          </div>
+
+          <IndicatorLegendChips
+            candles={candles}
+            precision={precision}
+            indicators={indicators}
+            customTelemetry={customOverlays.telemetry}
+            isLight={isLightCanvas}
+            compact={compact}
+          />
+        </div>
+      )}
 
       {/* Replay Start Bar Pick Banner */}
       {replayPickMode && (
@@ -1280,20 +1375,22 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       <div ref={containerRef} className="w-full h-full relative z-10" />
 
       {/* Bottom-Left GreyAlpha Brand Mark */}
-      <div className={`pointer-events-none select-none absolute bottom-9 left-3 z-20 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border backdrop-blur-sm shadow-sm ${
-        isLightCanvas
-          ? 'bg-white/90 border-slate-300 text-slate-800 shadow-slate-300/40'
-          : 'bg-[#080b11]/75 border-slate-800/60 text-slate-300'
-      }`}>
-        <img
-          src="/icon.svg"
-          alt="GreyAlpha"
-          className="w-4 h-4 rounded object-contain shrink-0"
-        />
-        <span className={`text-[11px] font-bold tracking-tight ${isLightCanvas ? 'text-slate-800' : 'text-slate-300'}`}>
-          Grey<span className={isLightCanvas ? 'text-emerald-600' : 'text-emerald-400'}>Alpha</span>
-        </span>
-      </div>
+      {!compact && (
+        <div className={`pointer-events-none select-none absolute bottom-9 left-3 z-20 inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border backdrop-blur-sm shadow-sm ${
+          isLightCanvas
+            ? 'bg-white/90 border-slate-300 text-slate-800 shadow-slate-300/40'
+            : 'bg-[#080b11]/75 border-slate-800/60 text-slate-300'
+        }`}>
+          <img
+            src="/icon.svg"
+            alt="GreyAlpha"
+            className="w-4 h-4 rounded object-contain shrink-0"
+          />
+          <span className={`text-[11px] font-bold tracking-tight ${isLightCanvas ? 'text-slate-800' : 'text-slate-300'}`}>
+            Grey<span className={isLightCanvas ? 'text-emerald-600' : 'text-emerald-400'}>Alpha</span>
+          </span>
+        </div>
+      )}
 
       {/* Bottom-Center Floating Chart Navigation Toolbar */}
       <div
@@ -1302,7 +1399,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         onPointerDown={(e) => e.stopPropagation()}
         onPointerUp={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
-        className={`absolute bottom-9 left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-xl border backdrop-blur-md shadow-xl ${
+        className={`absolute ${compact ? 'bottom-7 scale-90 origin-bottom' : 'bottom-9'} left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-xl border backdrop-blur-md shadow-xl ${
           isLightCanvas
             ? 'bg-white/95 border-slate-300 text-slate-700 shadow-slate-300/40'
             : 'bg-[#080b11]/90 border-slate-800/90 text-slate-300'

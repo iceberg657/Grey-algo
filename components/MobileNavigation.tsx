@@ -16,7 +16,8 @@ import {
   LogOut, 
   ShieldAlert,
   Calendar,
-  ChevronRight
+  ChevronRight,
+  CandlestickChart
 } from 'lucide-react';
 import type { UserMetadata } from '../types';
 import { ThemeToggleButton } from './ThemeToggleButton';
@@ -53,6 +54,7 @@ export const MobileNavigation: React.FC<MobileNavigationProps> = ({
   ];
 
   const secondaryLinks = [
+    { id: 'chart', label: 'Chart Terminal', icon: CandlestickChart, category: 'Trading Engines' },
     { id: 'chat', label: 'Neural Chat', icon: MessageSquare, category: 'Trading Engines' },
     { id: 'autotrade', label: 'MT5 Connections', icon: Zap, category: 'Trading Engines' },
     { id: 'event', label: 'Economic Calendar', icon: Calendar, category: 'Market Intelligence' },

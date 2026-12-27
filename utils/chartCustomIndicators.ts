@@ -290,23 +290,29 @@ export function computeGreyAlphaCustomOverlays(
       ],
       metrics: {
         bosDetected: bos.detected,
+        bosDirection: bos.direction,
         bosLevel: bos.level,
         chochDetected: choch.detected,
+        chochDirection: choch.direction,
         chochLevel: choch.level,
       },
     });
   }
 
-  // 4. Liquidity Sweeps
+  // 4. Liquidity Sweeps (color-coded by sweep side: Buy-side BSL vs Sell-side SSL)
   if (enabledMap.liquidity_sweeps) {
     const sweep = foundation.structure.liquiditySweep;
+    const sweepColor =
+      sweep.type === 'BSL_SWEEP'
+        ? '#ef4444' // Buy-side sweep above highs (bearish raid)
+        : '#10b981'; // Sell-side sweep below lows (bullish raid)
     if (sweep.detected && sweep.sweptLevel !== null) {
       priceLines.push({
         id: 'ga_sweep',
         indicatorId: 'liquidity_sweeps',
         price: sweep.sweptLevel,
         title: sweep.type === 'BSL_SWEEP' ? 'BSL Sweep' : 'SSL Sweep',
-        color: '#f59e0b',
+        color: sweepColor,
         lineStyle: 'dotted',
         lineWidth: 2,
       });
@@ -314,7 +320,7 @@ export function computeGreyAlphaCustomOverlays(
         markers.push({
           time: candles[sweep.barIndex].time as Time,
           position: sweep.type === 'BSL_SWEEP' ? 'aboveBar' : 'belowBar',
-          color: '#f59e0b',
+          color: sweepColor,
           shape: 'circle',
           text: sweep.type === 'BSL_SWEEP' ? 'BSL Sweep' : 'SSL Sweep',
         });
@@ -642,6 +648,11 @@ export function computeGreyAlphaCustomOverlays(
       metrics: {
         hasFvg: Boolean(fvg),
         hasOb: Boolean(ob),
+        primaryPrice: fvg
+          ? (fvg.lower + fvg.upper) / 2
+          : ob
+            ? (ob.lower + ob.upper) / 2
+            : null,
       },
     });
   }

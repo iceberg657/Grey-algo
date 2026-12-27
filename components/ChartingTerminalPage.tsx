@@ -17,6 +17,8 @@ import {
   Database,
   Info,
   Lock,
+  LayoutGrid,
+  Crosshair,
 } from 'lucide-react';
 import {
   fetchBinanceCryptoCatalogue,
@@ -34,6 +36,7 @@ import {
   startChartLiveFeed,
 } from '../services/chartDataGateway';
 import {
+  DEFAULT_SECONDARY_PANES,
   hydrateChartPreferencesFromCloud,
   hydrateDrawingsFromCloud,
   loadLocalChartPreferences,
@@ -43,7 +46,7 @@ import {
   type ChartWorkspacePreferences,
 } from '../services/chartStorageService';
 import { detectRealVolumeAvailability } from '../utils/analyticsFoundation';
-import { computeGreyAlphaCustomOverlays, GREYALPHA_CUSTOM_INDICATOR_REGISTRY } from '../utils/chartCustomIndicators';
+import { computeGreyAlphaCustomOverlays } from '../utils/chartCustomIndicators';
 import { buildStructuredChartContext } from '../utils/chartContextBuilder';
 import { computePositionMetrics } from '../utils/positionSizingMath';
 import {
@@ -53,15 +56,18 @@ import {
   evaluateSimulatedTradesOnTick,
 } from '../utils/barReplayEngine';
 import { ChartCanvas, type ChartCanvasHandle } from './charting/ChartCanvas';
+import { SecondaryChartPane } from './charting/SecondaryChartPane';
 import { DrawingToolbar, SelectedDrawingBar } from './charting/DrawingToolbar';
 import { IndicatorManagerModal } from './charting/IndicatorManagerModal';
 import { ChartSettingsModal } from './charting/ChartSettingsModal';
 import { ChartAiPanel } from './charting/ChartAiPanel';
 import { BarReplayControls } from './charting/BarReplayControls';
+import { MobileChartControls } from './charting/MobileChartControls';
 import { useTheme } from './contexts/ThemeContext';
 import { ThemeToggleButton } from './ThemeToggleButton';
 import {
   CHART_TIMEFRAMES,
+  getMultiChartPaneCount,
   isLightColor,
   type ChartCandle,
   type ChartDataSourceType,
@@ -70,9 +76,12 @@ import {
   type ChartHistoricalTick,
   type ChartInstrumentSpec,
   type ChartMarketProvider,
+  type ChartPaneConfig,
   type ChartTimeframeId,
+  type ChartVisualFrame,
   type DrawingToolType,
   type GreyAlphaCustomIndicatorId,
+  type MultiChartLayout,
   type ReplayGranularityMode,
   type ReplaySpeed,
   type SimulatedReplayTrade,
@@ -178,6 +187,68 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   const isCryptoBinanceActive = provider === 'oanda' && isCryptoChartSymbol(symbol);
   const timeframe = prefs.timeframe;
   const tfSpec = useMemo(() => getTimeframeSpec(timeframe), [timeframe]);
+  const layout: MultiChartLayout = prefs.multiChartLayout || '1';
+  const secondaryPanes = useMemo<ChartPaneConfig[]>(
+    () =>
+      Array.isArray(prefs.secondaryPanes) && prefs.secondaryPanes.length >= 3
+        ? prefs.secondaryPanes
+        : DEFAULT_SECONDARY_PANES,
+    [prefs.secondaryPanes]
+  );
+  const visibleSecondaryCount = Math.max(0, getMultiChartPaneCount(layout) - 1);
+  const isMultiChart = layout !== '1';
+  const syncCrosshair = Boolean(prefs.syncCrosshair);
+
+  // Reactive mobile/tablet viewport detection (matches Tailwind lg: breakpoint)
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia('(max-width: 1023px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    if (mq.addEventListener) {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  // Optional synchronized crosshair state across multi-chart panes
+  const [crosshairSync, setCrosshairSync] = useState<{ time: number | null; sourcePane: number }>({
+    time: null,
+    sourcePane: -1,
+  });
+
+  useEffect(() => {
+    if (!syncCrosshair || !isMultiChart) {
+      setCrosshairSync({ time: null, sourcePane: -1 });
+    }
+  }, [syncCrosshair, isMultiChart]);
+
+  const handleToggleSyncCrosshair = useCallback(() => {
+    setPrefs((p) => ({ ...p, syncCrosshair: !p.syncCrosshair }));
+  }, []);
+
+  const handleCrosshairTimeChange = useCallback(
+    (paneIndex: number, timeSec: number | null) => {
+      if (!syncCrosshair || !isMultiChart) return;
+      setCrosshairSync((prev) => {
+        if (prev.time === timeSec && prev.sourcePane === paneIndex) return prev;
+        return { time: timeSec, sourcePane: paneIndex };
+      });
+    },
+    [syncCrosshair, isMultiChart]
+  );
+
+  const handlePrimaryCrosshairChange = useCallback(
+    (timeSec: number | null) => handleCrosshairTimeChange(0, timeSec),
+    [handleCrosshairTimeChange]
+  );
 
   // Dynamic Instrument Catalogue
   const [oandaCatalog, setOandaCatalog] = useState<ChartInstrumentSpec[]>([]);
@@ -321,6 +392,12 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
+  // Multi-Chart Layout & Active Pane State
+  const [activePaneIndex, setActivePaneIndex] = useState<number>(0);
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState<boolean>(false);
+  const layoutPopoverRef = useRef<HTMLDivElement | null>(null);
+  const secondaryCaptureRefs = useRef<Record<number, (() => ChartVisualFrame | null) | null>>({});
+
   // Instrument Search Popover
   const [assetMenuOpen, setAssetMenuOpen] = useState<boolean>(false);
   const [assetQuery, setAssetQuery] = useState<string>('');
@@ -331,10 +408,19 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       if (assetPopoverRef.current && !assetPopoverRef.current.contains(e.target as Node)) {
         setAssetMenuOpen(false);
       }
+      if (layoutPopoverRef.current && !layoutPopoverRef.current.contains(e.target as Node)) {
+        setLayoutMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
+
+  useEffect(() => {
+    if (activePaneIndex > visibleSecondaryCount) {
+      setActivePaneIndex(0);
+    }
+  }, [activePaneIndex, visibleSecondaryCount]);
 
   useEffect(() => {
     if (!assetMenuOpen || provider !== 'biquote') return;
@@ -587,6 +673,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     setReplayTickFormingBar(null);
     setReplayTickNote(null);
     setReplayTrades([]);
+    setActivePaneIndex(0);
     setReplayActive(true);
     setSeriesRevision((r) => r + 1);
   };
@@ -776,6 +863,109 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     setSelectedDrawingId(null);
   }, [persistSymbolDrawings]);
 
+  const handleAddDrawingForSymbol = useCallback(
+    (targetSymbol: string, drawing: ChartDrawing) => {
+      setDrawingsBySymbol((prev) => {
+        const nextList = [...(prev[targetSymbol] || []), drawing];
+        saveDrawingsForSymbol(targetSymbol, nextList);
+        return { ...prev, [targetSymbol]: nextList };
+      });
+    },
+    []
+  );
+
+  const handleUpdateDrawingForSymbol = useCallback(
+    (targetSymbol: string, updated: ChartDrawing) => {
+      setDrawingsBySymbol((prev) => {
+        const nextList = (prev[targetSymbol] || []).map((d) => (d.id === updated.id ? updated : d));
+        saveDrawingsForSymbol(targetSymbol, nextList);
+        return { ...prev, [targetSymbol]: nextList };
+      });
+    },
+    []
+  );
+
+  const handleDeleteDrawingForSymbol = useCallback(
+    (targetSymbol: string, id: string) => {
+      setDrawingsBySymbol((prev) => {
+        const nextList = (prev[targetSymbol] || []).filter((d) => d.id !== id);
+        saveDrawingsForSymbol(targetSymbol, nextList);
+        return { ...prev, [targetSymbol]: nextList };
+      });
+      if (selectedDrawingId === id) setSelectedDrawingId(null);
+    },
+    [selectedDrawingId]
+  );
+
+  const handleRegisterSecondaryCapture = useCallback(
+    (paneIndex: number, fn: (() => ChartVisualFrame | null) | null) => {
+      secondaryCaptureRefs.current[paneIndex] = fn;
+    },
+    []
+  );
+
+  const handleSelectLayout = useCallback((nextLayout: MultiChartLayout) => {
+    setPrefs((p) => ({ ...p, multiChartLayout: nextLayout }));
+    if (nextLayout === '1') {
+      setActivePaneIndex(0);
+    }
+    setLayoutMenuOpen(false);
+  }, []);
+
+  const handleUpdateSecondaryPane = useCallback((slotIndex: number, nextConfig: ChartPaneConfig) => {
+    setPrefs((p) => {
+      const current =
+        Array.isArray(p.secondaryPanes) && p.secondaryPanes.length >= 3
+          ? [...p.secondaryPanes]
+          : DEFAULT_SECONDARY_PANES.map((pane) => ({ ...pane }));
+      current[slotIndex] = nextConfig;
+      return { ...p, secondaryPanes: current };
+    });
+  }, []);
+
+  const handleMaximizeSecondaryPane = useCallback((slotIndex: number) => {
+    setPrefs((p) => {
+      const current =
+        Array.isArray(p.secondaryPanes) && p.secondaryPanes.length >= 3
+          ? [...p.secondaryPanes]
+          : DEFAULT_SECONDARY_PANES.map((pane) => ({ ...pane }));
+      const target = current[slotIndex];
+      if (!target) return { ...p, multiChartLayout: '1' };
+      const prevPrimary = { provider: p.provider, symbol: p.symbol, timeframe: p.timeframe };
+      current[slotIndex] = { ...target, ...prevPrimary };
+      return {
+        ...p,
+        provider: target.provider,
+        symbol: target.symbol,
+        timeframe: target.timeframe,
+        multiChartLayout: '1',
+        secondaryPanes: current,
+      };
+    });
+    setActivePaneIndex(0);
+    setSelectedDrawingId(null);
+  }, []);
+
+  const handleCloseSecondaryPane = useCallback((slotIndex: number) => {
+    setPrefs((p) => {
+      const currentLayout: MultiChartLayout = p.multiChartLayout || '1';
+      const nextLayout: MultiChartLayout =
+        currentLayout === '4'
+          ? '3'
+          : currentLayout === '3'
+            ? '2h'
+            : '1';
+      const current =
+        Array.isArray(p.secondaryPanes) && p.secondaryPanes.length >= 3
+          ? [...p.secondaryPanes]
+          : DEFAULT_SECONDARY_PANES.map((pane) => ({ ...pane }));
+      const [removed] = current.splice(slotIndex, 1);
+      if (removed) current.push(removed);
+      return { ...p, multiChartLayout: nextLayout, secondaryPanes: current };
+    });
+    setActivePaneIndex(0);
+  }, []);
+
   // Simulated Replay Orders (from transport buttons or Position drawing)
   const placeSimulatedReplayTrade = useCallback(
     (side: 'LONG' | 'SHORT', customEntry?: number, customSl?: number, customTp?: number) => {
@@ -905,7 +1095,16 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   );
 
   const handleForceRefreshContext = useCallback(() => chartContext, [chartContext]);
-  const handleCaptureChartFrame = useCallback(() => chartCanvasRef.current?.captureChartFrame() ?? null, []);
+  const handleCaptureChartFrame = useCallback(() => {
+    if (isMultiChart && activePaneIndex > 0) {
+      return (
+        secondaryCaptureRefs.current[activePaneIndex]?.() ??
+        chartCanvasRef.current?.captureChartFrame() ??
+        null
+      );
+    }
+    return chartCanvasRef.current?.captureChartFrame() ?? null;
+  }, [isMultiChart, activePaneIndex]);
   const visualLayoutKey = useMemo(
     () =>
       [
@@ -953,9 +1152,10 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`h-screen w-screen overflow-hidden flex flex-col ${isLight ? 'bg-slate-100 text-slate-900' : 'bg-[#080b11] text-slate-100'} select-none`}
+      className={`h-[100dvh] w-screen overflow-hidden flex flex-col ${isLight ? 'bg-slate-100 text-slate-900' : 'bg-[#080b11] text-slate-100'} select-none`}
     >
-      {/* Top Terminal Header */}
+      {/* Top Terminal Header (desktop only — mobile uses floating reference header + bottom bar) */}
+      {!isMobileViewport && (
       <header className={`h-14 shrink-0 ${isLight ? 'bg-white border-b border-slate-200 shadow-xs' : 'bg-[#0b101b] border-b border-slate-800/80'} px-3 flex items-center justify-between gap-2.5 z-40`}>
         {/* Left: Brand Back + Provider Toggle + Categorized Asset Selector + Live Quote */}
         <div className="flex items-center gap-2 min-w-0">
@@ -1237,6 +1437,141 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
             <span>Indicators</span>
           </button>
 
+          {/* Multi-Chart Layout Selector (up to 4 charts side by side) */}
+          <div className="relative shrink-0" ref={layoutPopoverRef}>
+            <button
+              type="button"
+              onClick={() => setLayoutMenuOpen((o) => !o)}
+              title="Multi-chart layout (up to 4 charts)"
+              aria-label="Multi-chart layout"
+              aria-expanded={layoutMenuOpen}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                isMultiChart
+                  ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-400'
+                  : isLight
+                    ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
+                    : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
+              }`}
+            >
+              <LayoutGrid size={14} className={isMultiChart ? 'text-blue-500' : (isLight ? 'text-slate-600' : 'text-slate-400')} />
+              <span className="font-mono tabular-nums">{getMultiChartPaneCount(layout)}</span>
+            </button>
+
+            {layoutMenuOpen && (
+              <div
+                className={`absolute right-0 top-10 w-56 rounded-xl border p-1.5 z-50 shadow-2xl ${
+                  isLight
+                    ? 'bg-white border-slate-300 text-slate-900'
+                    : 'bg-[#0d1320] border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <div className={`px-2 py-1 text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                  Chart layout
+                </div>
+                {(
+                  [
+                    { id: '1' as MultiChartLayout, label: 'Single chart', count: '1' },
+                    { id: '2h' as MultiChartLayout, label: '2 side by side', count: '2' },
+                    { id: '2v' as MultiChartLayout, label: '2 stacked', count: '2' },
+                    { id: '3' as MultiChartLayout, label: '3 charts', count: '3' },
+                    { id: '4' as MultiChartLayout, label: '4 charts (2×2)', count: '4' },
+                  ]
+                ).map((opt) => {
+                  const selected = layout === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSelectLayout(opt.id)}
+                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
+                        selected
+                          ? isLight
+                            ? 'bg-blue-50 text-blue-700'
+                            : 'bg-blue-600/20 text-blue-300'
+                          : isLight
+                            ? 'hover:bg-slate-100 text-slate-700'
+                            : 'hover:bg-slate-800/80 text-slate-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 whitespace-nowrap">
+                        <svg width="20" height="14" viewBox="0 0 20 14" aria-hidden="true" className="shrink-0">
+                          {opt.id === '1' && (
+                            <rect x="1" y="1" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                          )}
+                          {opt.id === '2h' && (
+                            <>
+                              <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="11" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                            </>
+                          )}
+                          {opt.id === '2v' && (
+                            <>
+                              <rect x="1" y="1" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="1" y="8" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                            </>
+                          )}
+                          {opt.id === '3' && (
+                            <>
+                              <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                            </>
+                          )}
+                          {opt.id === '4' && (
+                            <>
+                              <rect x="1" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="1" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                            </>
+                          )}
+                        </svg>
+                        <span>{opt.label}</span>
+                      </span>
+                      <span className={`font-mono tabular-nums text-[11px] ${selected ? '' : 'text-slate-400'}`}>
+                        {opt.count}
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className={`mt-1 pt-1.5 border-t ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+                  <button
+                    type="button"
+                    onClick={handleToggleSyncCrosshair}
+                    className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
+                      syncCrosshair
+                        ? isLight
+                          ? 'bg-blue-50 text-blue-700'
+                          : 'bg-blue-600/20 text-blue-300'
+                        : isLight
+                          ? 'hover:bg-slate-100 text-slate-700'
+                          : 'hover:bg-slate-800/80 text-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 whitespace-nowrap">
+                      <Crosshair size={13} className={syncCrosshair ? 'text-blue-500' : 'text-slate-400'} />
+                      <span>Sync crosshair</span>
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                        syncCrosshair
+                          ? 'bg-blue-600 text-white'
+                          : isLight
+                            ? 'bg-slate-200 text-slate-600'
+                            : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {syncCrosshair ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                  <div className={`px-2 pt-1.5 pb-0.5 text-[10px] leading-snug ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Theme, indicators, and per-symbol drawings sync across panes.
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => setShowSettingsModal(true)}
@@ -1293,132 +1628,263 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           )}
         </div>
       </header>
-
-      {/* Enabled GreyAlpha Custom Telemetry Ribbon */}
-      {customOverlays.telemetry.length > 0 && (
-        <div className={`h-8 shrink-0 ${isLight ? 'bg-slate-50 border-b border-slate-200 text-slate-600' : 'bg-[#090e18] border-b border-slate-800/70 text-slate-400'} px-3 flex items-center gap-3 overflow-x-auto no-scrollbar text-[11px]`}>
-          {customOverlays.telemetry.map((t) => {
-            const def = GREYALPHA_CUSTOM_INDICATOR_REGISTRY.find((r) => r.id === t.id);
-            return (
-              <div key={t.id} className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 font-mono">
-                <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: def?.color || '#3b82f6' }} />
-                <span className={isLight ? 'text-slate-500' : 'text-slate-400'}>{def?.shortLabel || t.name}:</span>
-                <span className={t.available ? (isLight ? 'text-slate-800 font-semibold' : 'text-slate-100 font-semibold') : 'text-amber-500'}>
-                  {t.statusLabel}
-                </span>
-              </div>
-            );
-          })}
-        </div>
       )}
 
       {/* Main Workspace Flex Row */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        <DrawingToolbar
-          activeTool={activeTool}
-          onSelectTool={setActiveTool}
-          selectedDrawing={selectedDrawing}
-          onDeleteSelected={() => selectedDrawingId && handleDeleteDrawing(selectedDrawingId)}
-          onClearAllDrawings={handleClearAllDrawings}
-          drawingCount={currentDrawings.length}
-        />
+        {!isMobileViewport && (
+          <DrawingToolbar
+            activeTool={activeTool}
+            onSelectTool={setActiveTool}
+            selectedDrawing={selectedDrawing}
+            onDeleteSelected={() => selectedDrawingId && handleDeleteDrawing(selectedDrawingId)}
+            onClearAllDrawings={handleClearAllDrawings}
+            drawingCount={currentDrawings.length}
+          />
+        )}
 
         {/* Center Chart Viewport + Replay Dock */}
         <div className={`flex-1 min-w-0 h-full flex flex-col ${isLight ? 'bg-slate-50' : 'bg-[#080b11]'}`}>
-          <main className="flex-1 min-h-0 relative">
-            {selectedDrawing && (
-              <SelectedDrawingBar
-                drawing={selectedDrawing}
-                precision={precision}
-                instrument={activeInstrumentSpec}
-                replayActive={replayActive}
-                onSimulatePosition={handleSimulateFromDrawing}
-                onUpdate={handleUpdateDrawing}
-                onDelete={() => handleDeleteDrawing(selectedDrawing.id)}
-              />
-            )}
-
-            {feedStatus === 'LOADING' && displayedCandles.length === 0 && (
-              <div className={`absolute inset-0 z-30 flex flex-col items-center justify-center ${isLight ? 'bg-white/85 text-slate-700' : 'bg-[#080b11]/85 text-slate-300'} backdrop-blur-xs gap-3`}>
-                <RefreshCw size={24} className="text-blue-500 animate-spin" />
-                <p className={`text-xs font-mono ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  Loading {symbol} ({timeframe}) from {isCryptoBinanceActive ? 'Binance Public API' : provider === 'oanda' ? 'OANDA v20 API' : 'BiQuote'}...
-                </p>
-              </div>
-            )}
-
-            {historyError && displayedCandles.length === 0 && (
-              <div className={`absolute inset-0 z-30 flex items-center justify-center ${isLight ? 'bg-slate-100/90' : 'bg-[#080b11]/95'} p-6`}>
-                <div className={`max-w-md w-full rounded-2xl ${isLight ? 'bg-white border-slate-200 shadow-xl' : 'bg-[#0e1526] border-slate-800 shadow-2xl'} border p-6 text-center space-y-4`}>
-                  <AlertTriangle size={28} className="text-amber-500 mx-auto" />
-                  <div>
-                    <h3 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'} mb-1`}>
-                      {needsOandaAuth && !isCryptoBinanceActive ? 'OANDA Server Token Required' : 'Market Feed Unavailable'}
-                    </h3>
-                    <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} leading-relaxed`}>{historyError}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setReloadNonce((n) => n + 1)}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-xs"
+          <main
+            className={`flex-1 min-h-0 relative ${
+              layout === '2h'
+                ? `grid grid-cols-2 grid-rows-1 gap-px ${isLight ? 'bg-slate-300' : 'bg-slate-800'}`
+                : layout === '2v'
+                  ? `grid grid-cols-1 grid-rows-2 gap-px ${isLight ? 'bg-slate-300' : 'bg-slate-800'}`
+                  : layout === '3'
+                    ? `grid grid-cols-2 grid-rows-2 gap-px ${isLight ? 'bg-slate-300' : 'bg-slate-800'}`
+                    : layout === '4'
+                      ? `grid grid-cols-2 grid-rows-2 gap-px ${isLight ? 'bg-slate-300' : 'bg-slate-800'}`
+                      : ''
+            }`}
+          >
+            {/* Primary Chart Pane (kept mounted across layout switches to preserve live feed & replay) */}
+            <div
+              onMouseDown={() => setActivePaneIndex(0)}
+              className={
+                isMultiChart
+                  ? `relative flex flex-col min-w-0 min-h-0 h-full overflow-hidden border transition-colors ${
+                      layout === '3' ? 'row-span-2' : ''
+                    } ${
+                      activePaneIndex === 0
+                        ? isLight
+                          ? 'border-blue-500/80 ring-1 ring-inset ring-blue-500/30'
+                          : 'border-blue-500/75 ring-1 ring-inset ring-blue-500/25'
+                        : isLight
+                          ? 'border-slate-300'
+                          : 'border-slate-800/90'
+                    } ${isLight ? 'bg-white' : 'bg-[#080b11]'}`
+                  : 'relative w-full h-full'
+              }
+            >
+              {isMultiChart && (
+                <div
+                  className={`h-8 shrink-0 px-1.5 sm:px-2 flex items-center justify-between gap-1 sm:gap-2 border-b ${
+                    isLight
+                      ? 'bg-slate-50 border-slate-200 text-slate-900'
+                      : 'bg-[#0b101b] border-slate-800/80 text-slate-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 text-[11px] sm:text-xs">
+                    <span
+                      className={`hidden sm:inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none whitespace-nowrap shrink-0 ${
+                        provider === 'oanda'
+                          ? 'bg-blue-600/15 text-blue-600 dark:text-blue-400'
+                          : 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
+                      }`}
                     >
-                      <RefreshCw size={13} />
-                      <span>Retry {isCryptoBinanceActive ? 'Binance' : provider === 'oanda' ? 'OANDA' : 'BiQuote'}</span>
-                    </button>
-                    {provider === 'oanda' && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPrefs((p) => {
-                            const spec = getTimeframeSpec(p.timeframe);
-                            return {
-                              ...p,
-                              provider: 'biquote',
-                              timeframe: spec.biquoteInterval ? p.timeframe : '15m',
-                            };
-                          })
-                        }
-                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} border text-xs font-semibold cursor-pointer`}
+                      {provider === 'oanda' ? (isCryptoBinanceActive ? 'Binance' : 'OANDA') : 'BiQuote'}
+                    </span>
+                    <span className="font-bold whitespace-nowrap">{symbol}</span>
+                    <span className="font-mono text-[11px] text-slate-400">{timeframe}</span>
+                    <span className={`hidden sm:inline font-mono tabular-nums text-[11px] font-semibold ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+                      {activePrice !== null ? activePrice.toFixed(precision) : '---'}
+                    </span>
+                    {priceDeltaPct !== null && (
+                      <span
+                        className={`hidden sm:inline font-mono tabular-nums text-[11px] ${
+                          priceDelta !== null && priceDelta >= 0
+                            ? isLight ? 'text-emerald-600' : 'text-emerald-400'
+                            : isLight ? 'text-rose-600' : 'text-rose-400'
+                        }`}
                       >
-                        <span>Switch to BiQuote Feed</span>
-                      </button>
+                        {priceDeltaPct >= 0 ? '+' : ''}
+                        {priceDeltaPct.toFixed(2)}%
+                      </span>
                     )}
                   </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className={`hidden xl:inline text-[10px] font-medium ${activePaneIndex === 0 ? (isLight ? 'text-blue-600' : 'text-blue-400') : 'text-slate-400'}`}>
+                      {activePaneIndex === 0 ? 'Primary · Active' : 'Primary'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelectLayout('1');
+                      }}
+                      title="Expand primary chart to single view"
+                      aria-label="Expand primary chart to single view"
+                      className={`p-1 rounded cursor-pointer transition-colors ${
+                        isLight ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-200' : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      <Maximize2 size={12} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            <ChartCanvas
-              ref={chartCanvasRef}
-              symbol={symbol}
-              timeframe={timeframe}
-              granularitySec={tfSpec.granularitySec}
-              precision={precision}
-              instrument={activeInstrumentSpec}
-              candles={displayedCandles}
-              seriesRevision={seriesRevision}
-              bid={liveBid}
-              ask={liveAsk}
-              defaultAccountBalance={prefs.accountBalance}
-              defaultAccountCurrency={prefs.accountCurrency}
-              defaultRiskPercent={prefs.riskPercent}
-              replayActive={replayActive}
-              replayPickMode={replayPickMode}
-              onReplaySelectBar={handleSelectReplayStartBar}
-              appearance={prefs.appearance}
-              indicators={prefs.indicators}
-              customOverlays={customOverlays}
-              drawings={currentDrawings}
-              activeTool={activeTool}
-              selectedDrawingId={selectedDrawingId}
-              onSelectDrawing={setSelectedDrawingId}
-              onAddDrawing={handleAddDrawing}
-              onUpdateDrawing={handleUpdateDrawing}
-              onDeleteDrawing={handleDeleteDrawing}
-              onToolComplete={() => setActiveTool('cursor')}
-              onVisibleRangeChange={setVisibleRange}
-            />
+              <div className="relative flex-1 min-h-0 w-full h-full">
+                {selectedDrawing && (!isMultiChart || activePaneIndex === 0) && (
+                  <SelectedDrawingBar
+                    drawing={selectedDrawing}
+                    precision={precision}
+                    instrument={activeInstrumentSpec}
+                    replayActive={replayActive}
+                    onSimulatePosition={handleSimulateFromDrawing}
+                    onUpdate={handleUpdateDrawing}
+                    onDelete={() => handleDeleteDrawing(selectedDrawing.id)}
+                  />
+                )}
+
+                {feedStatus === 'LOADING' && displayedCandles.length === 0 && (
+                  <div className={`absolute inset-0 z-30 flex flex-col items-center justify-center ${isLight ? 'bg-white/85 text-slate-700' : 'bg-[#080b11]/85 text-slate-300'} backdrop-blur-xs gap-3`}>
+                    <RefreshCw size={24} className="text-blue-500 animate-spin" />
+                    <p className={`text-xs font-mono ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                      Loading {symbol} ({timeframe}) from {isCryptoBinanceActive ? 'Binance Public API' : provider === 'oanda' ? 'OANDA v20 API' : 'BiQuote'}...
+                    </p>
+                  </div>
+                )}
+
+                {historyError && displayedCandles.length === 0 && (
+                  <div className={`absolute inset-0 z-30 flex items-center justify-center ${isLight ? 'bg-slate-100/90' : 'bg-[#080b11]/95'} p-6`}>
+                    <div className={`max-w-md w-full rounded-2xl ${isLight ? 'bg-white border-slate-200 shadow-xl' : 'bg-[#0e1526] border-slate-800 shadow-2xl'} border p-6 text-center space-y-4`}>
+                      <AlertTriangle size={28} className="text-amber-500 mx-auto" />
+                      <div>
+                        <h3 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'} mb-1`}>
+                          {needsOandaAuth && !isCryptoBinanceActive ? 'OANDA Server Token Required' : 'Market Feed Unavailable'}
+                        </h3>
+                        <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'} leading-relaxed`}>{historyError}</p>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setReloadNonce((n) => n + 1)}
+                          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                        >
+                          <RefreshCw size={13} />
+                          <span>Retry {isCryptoBinanceActive ? 'Binance' : provider === 'oanda' ? 'OANDA' : 'BiQuote'}</span>
+                        </button>
+                        {provider === 'oanda' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPrefs((p) => {
+                                const spec = getTimeframeSpec(p.timeframe);
+                                return {
+                                  ...p,
+                                  provider: 'biquote',
+                                  timeframe: spec.biquoteInterval ? p.timeframe : '15m',
+                                };
+                              })
+                            }
+                            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} border text-xs font-semibold cursor-pointer`}
+                          >
+                            <span>Switch to BiQuote Feed</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <ChartCanvas
+                  ref={chartCanvasRef}
+                  compact={isMultiChart}
+                  symbol={symbol}
+                  timeframe={timeframe}
+                  granularitySec={tfSpec.granularitySec}
+                  precision={precision}
+                  instrument={activeInstrumentSpec}
+                  candles={displayedCandles}
+                  seriesRevision={seriesRevision}
+                  bid={liveBid}
+                  ask={liveAsk}
+                  defaultAccountBalance={prefs.accountBalance}
+                  defaultAccountCurrency={prefs.accountCurrency}
+                  defaultRiskPercent={prefs.riskPercent}
+                  replayActive={replayActive}
+                  replayPickMode={replayPickMode}
+                  onReplaySelectBar={handleSelectReplayStartBar}
+                  appearance={prefs.appearance}
+                  indicators={prefs.indicators}
+                  customOverlays={customOverlays}
+                  drawings={currentDrawings}
+                  activeTool={!isMultiChart || activePaneIndex === 0 ? activeTool : 'cursor'}
+                  selectedDrawingId={!isMultiChart || activePaneIndex === 0 ? selectedDrawingId : null}
+                  onSelectDrawing={(id) => {
+                    setActivePaneIndex(0);
+                    setSelectedDrawingId(id);
+                  }}
+                  onAddDrawing={handleAddDrawing}
+                  onUpdateDrawing={handleUpdateDrawing}
+                  onDeleteDrawing={handleDeleteDrawing}
+                  onToolComplete={() => setActiveTool('cursor')}
+                  onVisibleRangeChange={setVisibleRange}
+                  hideTopHud={isMobileViewport && !isMultiChart}
+                  syncedCrosshairTime={
+                    syncCrosshair && isMultiChart && crosshairSync.sourcePane !== 0
+                      ? crosshairSync.time
+                      : null
+                  }
+                  onCrosshairTimeChange={handlePrimaryCrosshairChange}
+                />
+              </div>
+            </div>
+
+            {/* Independent Secondary Chart Panes (up to 3 additional panes for 4-chart grid) */}
+            {visibleSecondaryCount > 0 &&
+              secondaryPanes.slice(0, visibleSecondaryCount).map((paneCfg, slotIdx) => {
+                const paneIndex = slotIdx + 1;
+                const paneSymbol = normalizeChartSymbolInput(paneCfg.symbol);
+                return (
+                  <SecondaryChartPane
+                    key={paneCfg.id}
+                    paneIndex={paneIndex}
+                    config={paneCfg}
+                    isActive={activePaneIndex === paneIndex}
+                    isLight={isLight}
+                    oandaCatalog={oandaCatalog}
+                    binanceCryptoCatalog={binanceCryptoCatalog}
+                    appearance={prefs.appearance}
+                    indicators={prefs.indicators}
+                    customIndicators={prefs.customIndicators}
+                    accountBalance={prefs.accountBalance}
+                    accountCurrency={prefs.accountCurrency}
+                    riskPercent={prefs.riskPercent}
+                    drawings={drawingsBySymbol[paneSymbol] || []}
+                    activeTool={activeTool}
+                    selectedDrawingId={selectedDrawingId}
+                    onFocus={() => setActivePaneIndex(paneIndex)}
+                    onUpdateConfig={(nextCfg) => handleUpdateSecondaryPane(slotIdx, nextCfg)}
+                    onMaximize={() => handleMaximizeSecondaryPane(slotIdx)}
+                    onClose={() => handleCloseSecondaryPane(slotIdx)}
+                    onSelectDrawing={setSelectedDrawingId}
+                    onAddDrawing={handleAddDrawingForSymbol}
+                    onUpdateDrawing={handleUpdateDrawingForSymbol}
+                    onDeleteDrawing={handleDeleteDrawingForSymbol}
+                    onToolComplete={() => setActiveTool('cursor')}
+                    onRegisterCapture={handleRegisterSecondaryCapture}
+                    syncedCrosshairTime={
+                      syncCrosshair && isMultiChart && crosshairSync.sourcePane !== paneIndex
+                        ? crosshairSync.time
+                        : null
+                    }
+                    onCrosshairTimeChange={(t) => handleCrosshairTimeChange(paneIndex, t)}
+                  />
+                );
+              })}
           </main>
 
           {replayActive && (
@@ -1463,8 +1929,8 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           )}
         </div>
 
-        {/* Right AI Panel (Gemini 4 Live + Vision + Text Chat — receives replay-sliced context & live chart frames) */}
-        {!prefs.aiPanelCollapsed && (
+        {/* Right AI Panel (Desktop only — strictly omitted on mobile) */}
+        {!isMobileViewport && !prefs.aiPanelCollapsed && (
           <ChartAiPanel
             symbol={symbol}
             timeframe={timeframe}
@@ -1477,6 +1943,62 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           />
         )}
       </div>
+
+      {/* Mobile Floating Controls, Bottom Bar & Collapsible Sheets (no AI controls on mobile) */}
+      {isMobileViewport && (
+        <MobileChartControls
+          isLight={isLight}
+          symbol={symbol}
+          timeframe={timeframe}
+          provider={provider}
+          isCryptoBinanceActive={isCryptoBinanceActive}
+          oandaEnvLabel={oandaEnvLabel}
+          livePrice={activePrice}
+          priceDelta={priceDelta}
+          priceDeltaPct={priceDeltaPct}
+          precision={precision}
+          isMultiChart={isMultiChart}
+          layout={layout}
+          syncCrosshair={syncCrosshair}
+          replayActive={replayActive}
+          canEnterReplay={candles.length >= 10}
+          hasMoreHistory={hasMoreHistory}
+          loadingOlderHistory={loadingOlderHistory}
+          isFullscreen={isFullscreen}
+          catalog={baseCatalog}
+          catalogLoading={catalogLoading}
+          activeTool={activeTool}
+          selectedDrawing={selectedDrawing}
+          drawingCount={currentDrawings.length}
+          candles={displayedCandles}
+          indicators={prefs.indicators}
+          customTelemetry={customOverlays.telemetry}
+          onBack={onBack}
+          onSelectSymbol={(nextSymbol) => setPrefs((p) => ({ ...p, symbol: nextSymbol }))}
+          onSelectTimeframe={(nextTf) => setPrefs((p) => ({ ...p, timeframe: nextTf }))}
+          isTimeframeSupported={isTimeframeSupported}
+          onSwitchProvider={(nextProvider) =>
+            setPrefs((p) => {
+              const spec = getTimeframeSpec(p.timeframe);
+              return {
+                ...p,
+                provider: nextProvider,
+                timeframe: nextProvider === 'biquote' && !spec.biquoteInterval ? '15m' : p.timeframe,
+              };
+            })
+          }
+          onSelectLayout={handleSelectLayout}
+          onToggleSyncCrosshair={handleToggleSyncCrosshair}
+          onLoadOlderHistory={handleLoadOlderHistory}
+          onToggleReplay={replayActive ? exitReplayMode : enterReplayMode}
+          onOpenIndicators={() => setShowIndicatorModal(true)}
+          onOpenSettings={() => setShowSettingsModal(true)}
+          onToggleFullscreen={toggleFullscreen}
+          onSelectTool={setActiveTool}
+          onDeleteSelectedDrawing={() => selectedDrawingId && handleDeleteDrawing(selectedDrawingId)}
+          onClearAllDrawings={handleClearAllDrawings}
+        />
+      )}
 
       {/* Modals */}
       {showIndicatorModal && (

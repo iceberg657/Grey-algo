@@ -40,7 +40,7 @@ interface DrawingToolbarProps {
   drawingCount: number;
 }
 
-const TOOL_ITEMS: Array<{
+export const TOOL_ITEMS: Array<{
   id: DrawingToolType;
   label: string;
   shortcut: string;
@@ -270,7 +270,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
 
     return (
       <div
-        className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
+        className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
           theme === 'light'
             ? 'bg-white/95 border-slate-300 text-slate-800 shadow-slate-300/40'
             : 'bg-[#0d1424]/95 border-slate-700/80 text-slate-200'
@@ -559,7 +559,7 @@ export const SelectedDrawingBar: React.FC<SelectedDrawingBarProps> = ({
   };
 
   return (
-    <div className={`absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs ${
+    <div className={`absolute top-14 lg:top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[95%] ${
       theme === 'light' ? 'bg-white/95 border-slate-300 text-slate-800 shadow-slate-300/40' : 'bg-[#0d1424]/95 border-slate-700/80 text-slate-200'
     }`}>
       <span className="font-mono text-[10px] uppercase tracking-wider text-blue-400 pr-1 border-r border-slate-700/70 whitespace-nowrap">

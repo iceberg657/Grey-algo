@@ -48,8 +48,6 @@ import { StructuralSetupsPage } from './components/StructuralSetupsPage';
 import { EventPage } from './components/EventPage';
 import { MobileNavigation } from './components/MobileNavigation';
 import { ChartingTerminalPage } from './components/ChartingTerminalPage';
-import { ChartMobileBlockedScreen } from './components/ChartMobileBlockedScreen';
-import { useDesktopTerminalCapability } from './utils/deviceCapability';
 import { Mt5ConnectionProvider } from './components/contexts/Mt5ConnectionContext';
 
 type AuthPage = 'login' | 'signup';
@@ -151,7 +149,6 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 
 const App: React.FC = () => {
     const { isLoggedIn, loading, logout, userMetadata } = useAuth();
-    const desktopCapability = useDesktopTerminalCapability();
     const [authPage, setAuthPage] = useState<AuthPage>('login');
     const [appView, setAppView] = useState<AppView>(() => (isChartUrlRequested() ? 'chart' : 'landing'));
     const [analysisData, setAnalysisData] = useState<{ data: SignalData, image: string | null } | null>(null);
@@ -242,7 +239,7 @@ const App: React.FC = () => {
     useEffect(() => {
         if (!loading) {
             const chartRequested = isChartUrlRequested();
-            setAppView(chartRequested && isLoggedIn ? 'chart' : isLoggedIn ? 'home' : chartRequested && !desktopCapability.isDesktopOrLaptop ? 'chart' : 'landing');
+            setAppView(chartRequested && isLoggedIn ? 'chart' : isLoggedIn ? 'home' : 'landing');
             
             if (isLoggedIn) {
                 let isEmbedded = false;
@@ -497,19 +494,6 @@ const App: React.FC = () => {
     
     // --- Render Logic ---
 
-    // 0. Direct mobile/tablet Chart URL Guard (even before login)
-    if (appView === 'chart' && !desktopCapability.isDesktopOrLaptop) {
-        return (
-            <ChartMobileBlockedScreen
-                capability={desktopCapability}
-                onReturnHome={() => {
-                    syncBrowserChartUrl(isLoggedIn ? 'home' : 'landing');
-                    setAppView(isLoggedIn ? 'home' : 'landing');
-                }}
-            />
-        );
-    }
-
     // 0a. Transition Loader
     if (isTransitioning) {
         return <TransitionLoader />;
@@ -735,16 +719,11 @@ const App: React.FC = () => {
             );
             break;
         case 'chart':
-            content = desktopCapability.isDesktopOrLaptop ? (
+            content = (
                 <ChartingTerminalPage
                     onBack={handleNavigateToHome}
                     userMetadata={userMetadata}
                     isLocked={Boolean(systemSettings?.chartLocked && userMetadata?.role !== 'admin')}
-                />
-            ) : (
-                <ChartMobileBlockedScreen
-                    capability={desktopCapability}
-                    onReturnHome={handleNavigateToHome}
                 />
             );
             break;

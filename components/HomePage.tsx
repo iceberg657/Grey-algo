@@ -551,7 +551,7 @@ export const HomePage: React.FC<HomePageProps> = ({
         },
     ];
 
-    const desktopNavItems = desktopCapability.isDesktopOrLaptop && onNavigateToChart
+    const desktopNavItems = onNavigateToChart
         ? [
             {
                 onClick: onNavigateToChart,

@@ -36,6 +36,22 @@ export type ChartMarketProvider = 'oanda' | 'biquote';
 
 export type ChartDataSourceType = 'oanda' | 'biquote' | 'binance' | 'unavailable';
 
+export type MultiChartLayout = '1' | '2h' | '2v' | '3' | '4';
+
+export interface ChartPaneConfig {
+  id: string;
+  provider: ChartMarketProvider;
+  symbol: string;
+  timeframe: ChartTimeframeId;
+}
+
+export function getMultiChartPaneCount(layout: MultiChartLayout): number {
+  if (layout === '4') return 4;
+  if (layout === '3') return 3;
+  if (layout === '2h' || layout === '2v') return 2;
+  return 1;
+}
+
 export type ChartSymbolCategory =
   | 'Forex - Major'
   | 'Forex - Minor & Cross'

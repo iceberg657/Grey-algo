@@ -8,9 +8,11 @@ import {
   type ChartAppearanceSettings,
   type ChartDrawing,
   type ChartMarketProvider,
+  type ChartPaneConfig,
   type ChartTimeframeId,
   type FibLevelItem,
   type GreyAlphaCustomIndicatorId,
+  type MultiChartLayout,
   type TechnicalIndicatorConfig,
 } from '../types/charting';
 
@@ -18,6 +20,9 @@ export interface ChartWorkspacePreferences {
   provider: ChartMarketProvider;
   symbol: string;
   timeframe: ChartTimeframeId;
+  multiChartLayout?: MultiChartLayout;
+  secondaryPanes?: ChartPaneConfig[];
+  syncCrosshair?: boolean;
   appearance: ChartAppearanceSettings;
   indicators: TechnicalIndicatorConfig[];
   customIndicators: Record<GreyAlphaCustomIndicatorId, boolean>;
@@ -168,11 +173,47 @@ let firestorePrefsDebounce: number | null = null;
 let firestoreDrawingsDebounce: number | null = null;
 let firestoreChatDebounce: number | null = null;
 
+export const DEFAULT_SECONDARY_PANES: ChartPaneConfig[] = [
+  { id: 'pane-2', provider: 'oanda', symbol: 'EURUSD', timeframe: '15m' },
+  { id: 'pane-3', provider: 'oanda', symbol: 'GBPUSD', timeframe: '1H' },
+  { id: 'pane-4', provider: 'oanda', symbol: 'USDJPY', timeframe: '15m' },
+];
+
+const VALID_LAYOUTS: MultiChartLayout[] = ['1', '2h', '2v', '3', '4'];
+
+function normalizeLayout(raw: unknown): MultiChartLayout {
+  return VALID_LAYOUTS.includes(raw as MultiChartLayout) ? (raw as MultiChartLayout) : '1';
+}
+
+function normalizeSecondaryPanes(raw: unknown): ChartPaneConfig[] {
+  const arr = Array.isArray(raw) ? raw : [];
+  return DEFAULT_SECONDARY_PANES.map((def, idx) => {
+    const item = arr[idx] as Partial<ChartPaneConfig> | undefined;
+    if (!item || typeof item !== 'object') return { ...def };
+    const provider: ChartMarketProvider = item.provider === 'biquote' ? 'biquote' : 'oanda';
+    const symbol = typeof item.symbol === 'string' && item.symbol.trim()
+      ? normalizeChartSymbolInput(item.symbol)
+      : def.symbol;
+    const timeframe = typeof item.timeframe === 'string' && item.timeframe.trim()
+      ? (item.timeframe as ChartTimeframeId)
+      : def.timeframe;
+    return {
+      id: typeof item.id === 'string' && item.id ? item.id : def.id,
+      provider,
+      symbol,
+      timeframe,
+    };
+  });
+}
+
 export function getDefaultChartPreferences(): ChartWorkspacePreferences {
   return {
     provider: 'oanda',
     symbol: 'XAUUSD',
     timeframe: '15m',
+    multiChartLayout: '1',
+    secondaryPanes: DEFAULT_SECONDARY_PANES.map((p) => ({ ...p })),
+    syncCrosshair: false,
     appearance: { ...DEFAULT_CHART_APPEARANCE },
     indicators: DEFAULT_TECHNICAL_INDICATORS.map((i) => ({ ...i, params: { ...i.params } })),
     customIndicators: { ...DEFAULT_CUSTOM_INDICATOR_FLAGS },
@@ -199,6 +240,9 @@ export function loadLocalChartPreferences(): ChartWorkspacePreferences {
       ...parsed,
       provider: normalizedProvider,
       symbol: normalizeChartSymbolInput(parsed.symbol || defaults.symbol),
+      multiChartLayout: normalizeLayout(parsed.multiChartLayout),
+      secondaryPanes: normalizeSecondaryPanes(parsed.secondaryPanes),
+      syncCrosshair: Boolean(parsed.syncCrosshair),
       appearance: { ...defaults.appearance, ...(parsed.appearance || {}) },
       customIndicators: { ...defaults.customIndicators, ...(parsed.customIndicators || {}) },
       indicators: Array.isArray(parsed.indicators) && parsed.indicators.length > 0 ? parsed.indicators : defaults.indicators,
@@ -254,6 +298,9 @@ export async function hydrateChartPreferencesFromCloud(): Promise<ChartWorkspace
         ...cloud,
         provider: cloud.provider === 'biquote' ? 'biquote' : 'oanda',
         symbol: normalizeChartSymbolInput(cloud.symbol || defaults.symbol),
+        multiChartLayout: normalizeLayout(cloud.multiChartLayout),
+        secondaryPanes: normalizeSecondaryPanes(cloud.secondaryPanes),
+        syncCrosshair: Boolean(cloud.syncCrosshair),
         appearance: { ...DEFAULT_CHART_APPEARANCE, ...(cloud.appearance || {}) },
         customIndicators: { ...DEFAULT_CUSTOM_INDICATOR_FLAGS, ...(cloud.customIndicators || {}) },
       };
