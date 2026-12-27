@@ -443,7 +443,7 @@ func TestLearnExecAction_OnlyAuthoritativeOutcomes(t *testing.T) {
 }
 
 func TestSendTrade_PreSubmitCanceledWrapsErrNotSubmitted(t *testing.T) {
-	client, fake, ctx := dialFake(t)
+	client, fake, ctx := dialFakeConfigured(t, nil, mtapi.ExecutionAuto)
 
 	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
 		t.Fatalf("SubscribeQuote: %v", err)
