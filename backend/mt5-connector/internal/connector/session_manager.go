@@ -1688,6 +1688,12 @@ func sanitizeErrMessage(err error, secret string) string {
 // GetOwnedBrokerAdapter resolves an active, owner-verified MT5 session into a gated broker.BrokerAdapter
 // and sanitized execution.SessionContext without exposing session passwords or internal secrets.
 func (m *SessionManager) GetOwnedBrokerAdapter(ownerUID, sessionID string, gateCheck mt5web.GateCheckFunc) (broker.BrokerAdapter, execution.SessionContext, error) {
+	return m.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, gateCheck, nil)
+}
+
+// GetOwnedBrokerAdapterWithDispatch resolves an active, owner-verified MT5 session into a gated
+// broker.BrokerAdapter whose execution surface synchronizes final broker dispatch with dispatchGate.
+func (m *SessionManager) GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID string, gateCheck mt5web.GateCheckFunc, dispatchGate mt5web.DispatchGateFunc) (broker.BrokerAdapter, execution.SessionContext, error) {
 	sess, client, server, err := m.getActiveOwnedSessionClient(ownerUID, sessionID)
 	if err != nil {
 		return nil, execution.SessionContext{}, err
@@ -1743,7 +1749,7 @@ func (m *SessionManager) GetOwnedBrokerAdapter(ownerUID, sessionID string, gateC
 		return out
 	}
 
-	adapter, err := mt5web.NewAdapterWithGate(client, *prof, tickReader, gateCheck)
+	adapter, err := mt5web.NewAdapterWithDispatchGate(client, *prof, tickReader, gateCheck, dispatchGate)
 	if err != nil {
 		return nil, execution.SessionContext{}, err
 	}

@@ -48,20 +48,28 @@ type TickReader func(symbol string, limit int) []broker.Tick
 // All connections dial through connector.GuardedDial and trade execution remains
 // fail-closed unless gateCheck succeeds and client implements ExecutionSurface.
 type Adapter struct {
-	client     ClientSurface
-	profile    registry.BrokerProfile
-	tickReader TickReader
-	gateCheck  GateCheckFunc
+	client       ClientSurface
+	profile      registry.BrokerProfile
+	tickReader   TickReader
+	gateCheck    GateCheckFunc
+	dispatchGate DispatchGateFunc
 }
 
 // NewAdapter constructs a read-only MT5 WebTerminal BrokerAdapter for an already-connected
 // and GuardedDial-verified demo client.
 func NewAdapter(client ClientSurface, profile registry.BrokerProfile, tickReader TickReader) (*Adapter, error) {
-	return NewAdapterWithGate(client, profile, tickReader, nil)
+	return NewAdapterWithDispatchGate(client, profile, tickReader, nil, nil)
 }
 
 // NewAdapterWithGate constructs an MT5 WebTerminal BrokerAdapter governed by gateCheck.
 func NewAdapterWithGate(client ClientSurface, profile registry.BrokerProfile, tickReader TickReader, gateCheck GateCheckFunc) (*Adapter, error) {
+	return NewAdapterWithDispatchGate(client, profile, tickReader, gateCheck, nil)
+}
+
+// NewAdapterWithDispatchGate constructs an MT5 WebTerminal BrokerAdapter governed by both
+// gateCheck and a synchronized dispatchGate that holds kill-switch authorization across
+// the final broker dispatch call.
+func NewAdapterWithDispatchGate(client ClientSurface, profile registry.BrokerProfile, tickReader TickReader, gateCheck GateCheckFunc, dispatchGate DispatchGateFunc) (*Adapter, error) {
 	if client == nil {
 		return nil, broker.ErrSessionNotConnected
 	}
@@ -69,10 +77,11 @@ func NewAdapterWithGate(client ClientSurface, profile registry.BrokerProfile, ti
 		return nil, err
 	}
 	return &Adapter{
-		client:     client,
-		profile:    profile,
-		tickReader: tickReader,
-		gateCheck:  gateCheck,
+		client:       client,
+		profile:      profile,
+		tickReader:   tickReader,
+		gateCheck:    gateCheck,
+		dispatchGate: dispatchGate,
 	}, nil
 }
 
@@ -97,6 +106,8 @@ func (a *Adapter) Environment() broker.Environment {
 
 func (a *Adapter) Capabilities() broker.AdapterCapabilities {
 	caps := a.profile.Capabilities
+	// MT5 WebTerminal TradeOptions does not carry pending-order expiration timestamps.
+	caps.SupportsPendingExpiration = false
 	if a.gateCheck != nil && a.gateCheck() == nil {
 		if _, ok := a.client.(ExecutionSurface); ok {
 			caps.SupportsMarketOrders = true
@@ -515,9 +526,10 @@ func (a *Adapter) ExecutionAdapter() (broker.BrokerExecutionAdapter, error) {
 		return nil, broker.ErrExecutionNotSupported
 	}
 	return &ExecutionAdapter{
-		adapter:   a,
-		exec:      exec,
-		gateCheck: a.gateCheck,
+		adapter:      a,
+		exec:         exec,
+		gateCheck:    a.gateCheck,
+		dispatchGate: a.dispatchGate,
 	}, nil
 }
 

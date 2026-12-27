@@ -40,6 +40,14 @@ type step41SpyAdapter struct {
 	customHasQuote  *bool
 	customAcct      *broker.NormalizedAccount
 	customEnv       broker.Environment
+	customCaps      *broker.AdapterCapabilities
+}
+
+func (a *step41SpyAdapter) Capabilities() broker.AdapterCapabilities {
+	if a.customCaps != nil {
+		return *a.customCaps
+	}
+	return a.BrokerAdapter.Capabilities()
 }
 
 func (a *step41SpyAdapter) Environment() broker.Environment {
@@ -435,6 +443,8 @@ func TestStep41_PreviewNeverDispatchesOrReserves(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewAdapterWithGate failed: %v", err)
 		}
+		capableCaps := baseAdapter.Capabilities()
+		capableCaps.SupportsPendingExpiration = true
 		spy := &step41SpyAdapter{
 			BrokerAdapter:   baseAdapter,
 			marginSupported: true,
@@ -442,6 +452,7 @@ func TestStep41_PreviewNeverDispatchesOrReserves(t *testing.T) {
 			marginCurrency:  "USD",
 			customSpec:      &spec,
 			customQuote:     &quote,
+			customCaps:      &capableCaps,
 		}
 		sc := newStep41SessionCtx("owner-1", prof.BrokerID, prof.ServerName, "15110099", "sess-1")
 

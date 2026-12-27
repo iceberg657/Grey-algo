@@ -38,12 +38,23 @@ type MarginPreflightSurface interface {
 // GateCheckFunc enforces runtime execution gates inside every execution call (fail-closed).
 type GateCheckFunc func() error
 
+// DispatchGateFunc invokes fn while holding synchronized dispatch authorization (e.g., kill-switch read lock).
+// Implementations must fail closed without invoking fn when execution is disabled or the kill switch is engaged.
+type DispatchGateFunc func(fn func() error) error
+
 // ExecutionAdapter implements broker.BrokerExecutionAdapter over MT5 WebTerminal.
 type ExecutionAdapter struct {
-	adapter   *Adapter
-	exec      ExecutionSurface
-	gateCheck GateCheckFunc
+	adapter      *Adapter
+	exec         ExecutionSurface
+	gateCheck    GateCheckFunc
+	dispatchGate DispatchGateFunc
 }
+
+const (
+	adapterFloatTolerance = 1e-7
+	adapterStepTolerance  = 1e-5
+	maxAdapterDeviation   = 500
+)
 
 func (e *ExecutionAdapter) checkGate() error {
 	if e == nil || e.adapter == nil || e.exec == nil {
@@ -55,7 +66,51 @@ func (e *ExecutionAdapter) checkGate() error {
 	return e.gateCheck()
 }
 
-func toTradeOptions(sl, tp *float64, comment string, deviation int) mtapi.TradeOptions {
+func (e *ExecutionAdapter) withDispatchGate(fn func() error) error {
+	if err := e.checkGate(); err != nil {
+		return err
+	}
+	if e.dispatchGate != nil {
+		return e.dispatchGate(func() error {
+			if err := e.checkGate(); err != nil {
+				return err
+			}
+			return fn()
+		})
+	}
+	if err := e.checkGate(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func validateDeviationAndConvert(deviation int) (uint32, error) {
+	if deviation < 0 || deviation > maxAdapterDeviation {
+		return 0, fmt.Errorf("%w: deviation %d must be between 0 and %d points", broker.ErrInvalidOrder, deviation, maxAdapterDeviation)
+	}
+	if deviation == 0 {
+		return 0, nil
+	}
+	return uint32(deviation), nil
+}
+
+func validateUnsupportedExecutionOverrides(filling broker.FillingMode, execMode broker.ExecutionMode) error {
+	fm := broker.FillingMode(strings.ToLower(strings.TrimSpace(string(filling))))
+	if fm != "" && fm != broker.FillingModeUnknown {
+		return fmt.Errorf("%w: %w: fillingMode override %q is not supported by MT5 WebTerminal adapter", broker.ErrInvalidOrder, broker.ErrNotSupported, filling)
+	}
+	em := broker.ExecutionMode(strings.ToLower(strings.TrimSpace(string(execMode))))
+	if em != "" && em != broker.ExecutionModeAuto {
+		return fmt.Errorf("%w: %w: executionMode override %q is not supported by MT5 WebTerminal adapter", broker.ErrInvalidOrder, broker.ErrNotSupported, execMode)
+	}
+	return nil
+}
+
+func toTradeOptions(sl, tp *float64, comment string, deviation int) (mtapi.TradeOptions, error) {
+	dev, err := validateDeviationAndConvert(deviation)
+	if err != nil {
+		return mtapi.TradeOptions{}, err
+	}
 	var opts mtapi.TradeOptions
 	if sl != nil {
 		opts.SL = *sl
@@ -64,16 +119,9 @@ func toTradeOptions(sl, tp *float64, comment string, deviation int) mtapi.TradeO
 		opts.TP = *tp
 	}
 	opts.Comment = strings.TrimSpace(comment)
-	if deviation > 0 {
-		opts.Deviation = uint32(deviation)
-	}
-	return opts
+	opts.Deviation = dev
+	return opts, nil
 }
-
-const (
-	adapterFloatTolerance = 1e-7
-	adapterStepTolerance  = 1e-5
-)
 
 func isInvalidPositivePrice(v float64) bool {
 	return math.IsNaN(v) || math.IsInf(v, 0) || v <= 0
@@ -136,6 +184,19 @@ func (e *ExecutionAdapter) PlaceMarketOrder(ctx context.Context, req broker.Orde
 	if req.Type != "" && req.Type != broker.OrderTypeMarket {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: PlaceMarketOrder requires order type market", broker.ErrInvalidOrder)
 	}
+	if req.ExpiresAt != nil {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: expiresAt is not permitted on market orders", broker.ErrInvalidOrder)
+	}
+	if req.Side != broker.OrderSideBuy && req.Side != broker.OrderSideSell {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: invalid market side %q", broker.ErrInvalidOrder, req.Side)
+	}
+	if err := validateUnsupportedExecutionOverrides(req.FillingMode, req.ExecutionMode); err != nil {
+		return broker.ExecutionReport{}, err
+	}
+	opts, err := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
+	if err != nil {
+		return broker.ExecutionReport{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
@@ -149,23 +210,39 @@ func (e *ExecutionAdapter) PlaceMarketOrder(ctx context.Context, req broker.Orde
 		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
 
-	opts := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
-	var res mtapi.TradeResult
-	var err error
-	switch req.Side {
-	case broker.OrderSideBuy:
-		res, err = e.exec.Buy(ctx, sym, req.Volume, opts)
-	case broker.OrderSideSell:
-		res, err = e.exec.Sell(ctx, sym, req.Volume, opts)
-	default:
-		return broker.ExecutionReport{}, fmt.Errorf("%w: invalid market side %q", broker.ErrInvalidOrder, req.Side)
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		switch req.Side {
+		case broker.OrderSideBuy:
+			res, callErr = e.exec.Buy(ctx, sym, req.Volume, opts)
+		case broker.OrderSideSell:
+			res, callErr = e.exec.Sell(ctx, sym, req.Volume, opts)
+		}
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
 	}
-	return mapTradeOutcome(req.IdempotencyKey, sym, broker.ExecutionStatusFilled, res, err)
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, ctxErr)
+	}
+	return mapTradeOutcome(req.IdempotencyKey, sym, broker.ExecutionStatusFilled, res, callErr)
 }
 
 func (e *ExecutionAdapter) PlacePendingOrder(ctx context.Context, req broker.OrderRequest) (broker.ExecutionReport, error) {
 	if err := e.checkGate(); err != nil {
 		return broker.ExecutionReport{}, err
+	}
+	if req.ExpiresAt != nil {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: %w: pending order expiration is not supported by MT5 WebTerminal adapter", broker.ErrInvalidOrder, broker.ErrNotSupported)
 	}
 	sym := strings.TrimSpace(req.Symbol)
 	if sym == "" || isInvalidPositivePrice(req.Volume) || isInvalidPositivePrice(req.Price) {
@@ -174,6 +251,18 @@ func (e *ExecutionAdapter) PlacePendingOrder(ctx context.Context, req broker.Ord
 	if isInvalidOptionalStop(req.SL) || isInvalidOptionalStop(req.TP) {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: SL/TP must be non-negative finite numbers", broker.ErrInvalidOrder)
 	}
+	switch req.Type {
+	case broker.OrderTypeBuyLimit, broker.OrderTypeSellLimit, broker.OrderTypeBuyStop, broker.OrderTypeSellStop:
+	default:
+		return broker.ExecutionReport{}, fmt.Errorf("%w: unsupported pending order type %q", broker.ErrInvalidOrder, req.Type)
+	}
+	if err := validateUnsupportedExecutionOverrides(req.FillingMode, req.ExecutionMode); err != nil {
+		return broker.ExecutionReport{}, err
+	}
+	opts, err := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
+	if err != nil {
+		return broker.ExecutionReport{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
@@ -187,22 +276,35 @@ func (e *ExecutionAdapter) PlacePendingOrder(ctx context.Context, req broker.Ord
 		return preSubmitContextErr(req.IdempotencyKey, sym, err)
 	}
 
-	opts := toTradeOptions(req.SL, req.TP, req.Comment, req.Deviation)
-	var res mtapi.TradeResult
-	var err error
-	switch req.Type {
-	case broker.OrderTypeBuyLimit:
-		res, err = e.exec.BuyLimit(ctx, sym, req.Volume, req.Price, opts)
-	case broker.OrderTypeSellLimit:
-		res, err = e.exec.SellLimit(ctx, sym, req.Volume, req.Price, opts)
-	case broker.OrderTypeBuyStop:
-		res, err = e.exec.BuyStop(ctx, sym, req.Volume, req.Price, opts)
-	case broker.OrderTypeSellStop:
-		res, err = e.exec.SellStop(ctx, sym, req.Volume, req.Price, opts)
-	default:
-		return broker.ExecutionReport{}, fmt.Errorf("%w: unsupported pending order type %q", broker.ErrInvalidOrder, req.Type)
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		switch req.Type {
+		case broker.OrderTypeBuyLimit:
+			res, callErr = e.exec.BuyLimit(ctx, sym, req.Volume, req.Price, opts)
+		case broker.OrderTypeSellLimit:
+			res, callErr = e.exec.SellLimit(ctx, sym, req.Volume, req.Price, opts)
+		case broker.OrderTypeBuyStop:
+			res, callErr = e.exec.BuyStop(ctx, sym, req.Volume, req.Price, opts)
+		case broker.OrderTypeSellStop:
+			res, callErr = e.exec.SellStop(ctx, sym, req.Volume, req.Price, opts)
+		}
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
 	}
-	return mapTradeOutcome(req.IdempotencyKey, sym, broker.ExecutionStatusAccepted, res, err)
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, sym, ctxErr)
+	}
+	return mapTradeOutcome(req.IdempotencyKey, sym, broker.ExecutionStatusAccepted, res, callErr)
 }
 
 func (e *ExecutionAdapter) ModifyPosition(ctx context.Context, req broker.ModifyPositionRequest) (broker.ExecutionReport, error) {
@@ -219,7 +321,25 @@ func (e *ExecutionAdapter) ModifyPosition(ctx context.Context, req broker.Modify
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
 	}
-	res, callErr := e.exec.ModifyPosition(ctx, ticket, req.SL, req.TP, nil)
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		res, callErr = e.exec.ModifyPosition(ctx, ticket, req.SL, req.TP, nil)
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
+	}
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, ctxErr)
+	}
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusModified, res, callErr)
 	if report.PositionID == "" {
 		report.PositionID = strconv.FormatInt(ticket, 10)
@@ -237,6 +357,13 @@ func (e *ExecutionAdapter) ClosePosition(ctx context.Context, req broker.ClosePo
 	}
 	if req.Volume != nil && (math.IsNaN(*req.Volume) || math.IsInf(*req.Volume, 0) || *req.Volume < 0) {
 		return broker.ExecutionReport{}, fmt.Errorf("%w: close volume must be a non-negative finite number", broker.ErrInvalidOrder)
+	}
+	if err := validateUnsupportedExecutionOverrides(req.FillingMode, ""); err != nil {
+		return broker.ExecutionReport{}, err
+	}
+	opts, err := toTradeOptions(nil, nil, req.Comment, req.Deviation)
+	if err != nil {
+		return broker.ExecutionReport{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
@@ -275,20 +402,29 @@ func (e *ExecutionAdapter) ClosePosition(ctx context.Context, req broker.ClosePo
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
 	}
 
-	opts := mtapi.TradeOptions{
-		Comment: strings.TrimSpace(req.Comment),
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		if partial {
+			res, callErr = e.exec.PartialClose(ctx, ticket, *req.Volume, nil, opts)
+		} else {
+			// Full close uses authoritative broker-reported position volume inside mtapi.
+			res, callErr = e.exec.ClosePosition(ctx, ticket, nil, opts)
+		}
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
 	}
-	if req.Deviation > 0 {
-		opts.Deviation = uint32(req.Deviation)
-	}
-
-	var res mtapi.TradeResult
-	var callErr error
-	if partial {
-		res, callErr = e.exec.PartialClose(ctx, ticket, *req.Volume, nil, opts)
-	} else {
-		// Full close uses authoritative broker-reported position volume inside mtapi.
-		res, callErr = e.exec.ClosePosition(ctx, ticket, nil, opts)
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, ctxErr)
 	}
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusFilled, res, callErr)
 	if report.PositionID == "" {
@@ -300,6 +436,9 @@ func (e *ExecutionAdapter) ClosePosition(ctx context.Context, req broker.ClosePo
 func (e *ExecutionAdapter) ModifyPendingOrder(ctx context.Context, req broker.ModifyOrderRequest) (broker.ExecutionReport, error) {
 	if err := e.checkGate(); err != nil {
 		return broker.ExecutionReport{}, err
+	}
+	if req.ExpiresAt != nil {
+		return broker.ExecutionReport{}, fmt.Errorf("%w: %w: pending order expiration modification is not supported by MT5 WebTerminal adapter", broker.ErrInvalidOrder, broker.ErrNotSupported)
 	}
 	ticket, err := parseTicket(req.Ticket, req.OrderID)
 	if err != nil {
@@ -319,7 +458,25 @@ func (e *ExecutionAdapter) ModifyPendingOrder(ctx context.Context, req broker.Mo
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
 	}
-	res, callErr := e.exec.ModifyOrder(ctx, ticket, req.Price, req.SL, req.TP)
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		res, callErr = e.exec.ModifyOrder(ctx, ticket, req.Price, req.SL, req.TP)
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
+	}
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, ctxErr)
+	}
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusModified, res, callErr)
 	if report.OrderID == "" {
 		report.OrderID = strconv.FormatInt(ticket, 10)
@@ -338,7 +495,25 @@ func (e *ExecutionAdapter) CancelPendingOrder(ctx context.Context, req broker.Ca
 	if err := ctx.Err(); err != nil {
 		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, err)
 	}
-	res, callErr := e.exec.CancelOrder(ctx, ticket, nil)
+	var (
+		res     mtapi.TradeResult
+		callErr error
+		ctxErr  error
+	)
+	gateErr := e.withDispatchGate(func() error {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			return nil
+		}
+		res, callErr = e.exec.CancelOrder(ctx, ticket, nil)
+		return nil
+	})
+	if gateErr != nil {
+		return broker.ExecutionReport{}, gateErr
+	}
+	if ctxErr != nil {
+		return preSubmitContextErr(req.IdempotencyKey, req.Symbol, ctxErr)
+	}
 	report, mappedErr := mapTradeOutcome(req.IdempotencyKey, req.Symbol, broker.ExecutionStatusCancelled, res, callErr)
 	if report.OrderID == "" {
 		report.OrderID = strconv.FormatInt(ticket, 10)

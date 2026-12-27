@@ -39,12 +39,16 @@ var (
 
 	// ErrInvalidExpiration indicates a pending order expiration timestamp is zero, in the past, or supplied on a market order.
 	ErrInvalidExpiration = fmt.Errorf("%w: invalid order expiration", broker.ErrInvalidOrder)
+
+	// ErrInvalidDeviation indicates requested slippage deviation is negative or exceeds MaxDeviation points.
+	ErrInvalidDeviation = fmt.Errorf("%w: invalid deviation", broker.ErrInvalidOrder)
 )
 
 const (
 	DefaultMaxFixedVolume = 1.0
 	DefaultMaxQuoteAge    = 15 * time.Second
 	DefaultMaxPriceSkew   = 30 * time.Second
+	MaxDeviation          = 500
 	floatTolerance        = 1e-7
 )
 
@@ -244,8 +248,16 @@ func ValidateOrder(ctx context.Context, cfg Config, in OrderValidationInput) (Pr
 		return res, err
 	}
 
-	// 8. Validate filling mode against declared broker metadata (fail closed if explicit mode cannot be verified).
+	// 8. Validate deviation bounds, filling mode, and execution mode overrides (fail closed when unsupported or unverifiable).
+	if err := validateDeviation(in.Request.Deviation); err != nil {
+		res.RejectionReason = err.Error()
+		return res, err
+	}
 	if err := validateFillingMode(in.Request.FillingMode, in.Spec.SupportedFillingModes, in.Spec.FillingModesAvailable); err != nil {
+		res.RejectionReason = err.Error()
+		return res, err
+	}
+	if err := validateExecutionMode(in.Request.ExecutionMode, in.Spec.ExecutionMode, in.Spec.ExecutionModeAvailable); err != nil {
 		res.RejectionReason = err.Error()
 		return res, err
 	}
@@ -308,6 +320,12 @@ func ValidateClosePosition(req broker.ClosePositionRequest, pos broker.Position,
 	}
 	if req.Ticket <= 0 && strings.TrimSpace(req.PositionID) == "" {
 		return 0, fmt.Errorf("%w: position ticket is required", broker.ErrInvalidOrder)
+	}
+	if err := validateDeviation(req.Deviation); err != nil {
+		return 0, err
+	}
+	if err := validateFillingMode(req.FillingMode, spec.SupportedFillingModes, spec.FillingModesAvailable); err != nil {
+		return 0, err
 	}
 	if req.Volume == nil || *req.Volume == 0 {
 		return pos.Volume, nil
@@ -774,19 +792,41 @@ func validatePendingSLTP(side broker.OrderSide, targetPrice float64, sl, tp *flo
 	return nil
 }
 
+func validateDeviation(deviation int) error {
+	if deviation < 0 || deviation > MaxDeviation {
+		return fmt.Errorf("%w: deviation %d must be between 0 and %d points", ErrInvalidDeviation, deviation, MaxDeviation)
+	}
+	return nil
+}
+
 func validateFillingMode(mode broker.FillingMode, supported []broker.FillingMode, available bool) error {
-	if mode == "" || mode == broker.FillingModeUnknown {
+	norm := broker.FillingMode(strings.ToLower(strings.TrimSpace(string(mode))))
+	if norm == "" || norm == broker.FillingModeUnknown {
 		return nil
 	}
 	if !available || len(supported) == 0 {
 		return fmt.Errorf("%w: cannot verify fillingMode %q because broker filling mode metadata is unavailable", ErrMissingSymbolSpec, mode)
 	}
 	for _, s := range supported {
-		if s == mode {
+		if strings.EqualFold(strings.TrimSpace(string(s)), string(norm)) {
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: fillingMode %q is not supported by symbol", broker.ErrInvalidOrder, mode)
+}
+
+func validateExecutionMode(mode broker.ExecutionMode, specMode broker.ExecutionMode, available bool) error {
+	norm := broker.ExecutionMode(strings.ToLower(strings.TrimSpace(string(mode))))
+	if norm == "" || norm == broker.ExecutionModeAuto {
+		return nil
+	}
+	if !available || strings.TrimSpace(string(specMode)) == "" {
+		return fmt.Errorf("%w: cannot verify executionMode %q because broker execution mode metadata is unavailable", ErrMissingSymbolSpec, mode)
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(specMode)), string(norm)) {
+		return fmt.Errorf("%w: executionMode %q is not supported by symbol (broker mode is %q)", broker.ErrInvalidOrder, mode, specMode)
+	}
+	return nil
 }
 
 func validateExpiration(ot broker.OrderType, expiresAt *time.Time, now time.Time) error {

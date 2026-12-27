@@ -154,7 +154,7 @@ func (s *Service) handleTradingSubmitOrder(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
 		writeTradingErr(w, err, nil)
 		return
@@ -237,7 +237,7 @@ func (s *Service) handleTradingModifyPosition(w http.ResponseWriter, r *http.Req
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
-	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
 		writeTradingErr(w, err, nil)
 		return
@@ -287,7 +287,7 @@ func (s *Service) handleTradingClosePosition(w http.ResponseWriter, r *http.Requ
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
-	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
 		writeTradingErr(w, err, nil)
 		return
@@ -370,7 +370,7 @@ func (s *Service) handleTradingModifyPendingOrder(w http.ResponseWriter, r *http
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
-	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
 		writeTradingErr(w, err, nil)
 		return
@@ -420,7 +420,7 @@ func (s *Service) handleTradingCancelPendingOrder(w http.ResponseWriter, r *http
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
-	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
+	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
 		writeTradingErr(w, err, nil)
 		return

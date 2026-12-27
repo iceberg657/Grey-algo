@@ -100,30 +100,31 @@ const (
 // AdapterCapabilities declares which features a broker adapter or profile supports.
 // Callers must check capabilities rather than assuming protocol parity across brokers.
 type AdapterCapabilities struct {
-	SupportsAccountTelemetry bool        `json:"supportsAccountTelemetry"`
-	SupportsSymbolDiscovery  bool        `json:"supportsSymbolDiscovery"`
-	SupportsSymbolSpecs      bool        `json:"supportsSymbolSpecs"`
-	SupportsTradingSessions  bool        `json:"supportsTradingSessions"`
-	SupportsQuotes           bool        `json:"supportsQuotes"`
-	SupportsTickStream       bool        `json:"supportsTickStream"`
-	SupportsCandles          bool        `json:"supportsCandles"`
-	SupportsPositions        bool        `json:"supportsPositions"`
-	SupportsPendingOrders    bool        `json:"supportsPendingOrders"`
-	SupportsDealsHistory     bool        `json:"supportsDealsHistory"`
-	SupportsMarketOrders     bool        `json:"supportsMarketOrders"`
-	SupportsPendingOrdersTx  bool        `json:"supportsPendingOrdersTx"`
-	SupportsStopLimitOrders  bool        `json:"supportsStopLimitOrders"`
-	SupportsPositionSLTP     bool        `json:"supportsPositionSLTP"`
-	SupportsPositionModify   bool        `json:"supportsPositionModify"`
-	SupportsPartialClose     bool        `json:"supportsPartialClose"`
-	SupportsPendingModify    bool        `json:"supportsPendingModify"`
-	SupportsPendingCancel    bool        `json:"supportsPendingCancel"`
-	SupportsPendingSLTPRead  bool        `json:"supportsPendingSLTPRead"`
-	SupportsIdempotencyKey   bool        `json:"supportsIdempotencyKey"`
-	SupportsExecutionEvents  bool        `json:"supportsExecutionEvents"`
-	SupportsReconciliation   bool        `json:"supportsReconciliation"`
-	VolumeUnit               VolumeUnit  `json:"volumeUnit"`
-	AccountMode              AccountMode `json:"accountMode"`
+	SupportsAccountTelemetry  bool        `json:"supportsAccountTelemetry"`
+	SupportsSymbolDiscovery   bool        `json:"supportsSymbolDiscovery"`
+	SupportsSymbolSpecs       bool        `json:"supportsSymbolSpecs"`
+	SupportsTradingSessions   bool        `json:"supportsTradingSessions"`
+	SupportsQuotes            bool        `json:"supportsQuotes"`
+	SupportsTickStream        bool        `json:"supportsTickStream"`
+	SupportsCandles           bool        `json:"supportsCandles"`
+	SupportsPositions         bool        `json:"supportsPositions"`
+	SupportsPendingOrders     bool        `json:"supportsPendingOrders"`
+	SupportsDealsHistory      bool        `json:"supportsDealsHistory"`
+	SupportsMarketOrders      bool        `json:"supportsMarketOrders"`
+	SupportsPendingOrdersTx   bool        `json:"supportsPendingOrdersTx"`
+	SupportsStopLimitOrders   bool        `json:"supportsStopLimitOrders"`
+	SupportsPositionSLTP      bool        `json:"supportsPositionSLTP"`
+	SupportsPositionModify    bool        `json:"supportsPositionModify"`
+	SupportsPartialClose      bool        `json:"supportsPartialClose"`
+	SupportsPendingModify     bool        `json:"supportsPendingModify"`
+	SupportsPendingCancel     bool        `json:"supportsPendingCancel"`
+	SupportsPendingExpiration bool        `json:"supportsPendingExpiration"`
+	SupportsPendingSLTPRead   bool        `json:"supportsPendingSLTPRead"`
+	SupportsIdempotencyKey    bool        `json:"supportsIdempotencyKey"`
+	SupportsExecutionEvents   bool        `json:"supportsExecutionEvents"`
+	SupportsReconciliation    bool        `json:"supportsReconciliation"`
+	VolumeUnit                VolumeUnit  `json:"volumeUnit"`
+	AccountMode               AccountMode `json:"accountMode"`
 }
 
 // AuthCredentials holds protocol-agnostic authentication material passed in-memory to an adapter.

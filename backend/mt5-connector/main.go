@@ -45,7 +45,7 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("[MT5-Connector] Starting GreyAlpha MT5 Connector on http://%s (TradingEnabled=%v, AuthRequired=true, Prod=%v)", addr, cfg.TradingEnabled, cfg.IsProduction)
+		log.Printf("[MT5-Connector] Starting GreyAlpha MT5 Connector on http://%s (TradingEnabled=%v, DemoExecutionEnabled=%v, TradingKillSwitch=%v, AuthRequired=true, Prod=%v)", addr, cfg.TradingEnabled, cfg.DemoExecutionEnabled, cfg.TradingKillSwitch, cfg.IsProduction)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[MT5-Connector] Server error: %v", err)
 		}

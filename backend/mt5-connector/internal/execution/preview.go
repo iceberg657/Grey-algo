@@ -189,6 +189,12 @@ func (e *Engine) PreviewOrder(ctx context.Context, sc SessionContext, adapter br
 	recordRejection(compatErr)
 	recordRejection(gateLockErr)
 
+	var expCapErr error
+	if normType != broker.OrderTypeMarket && normExpires != nil && !adapter.Capabilities().SupportsPendingExpiration {
+		expCapErr = fmt.Errorf("%w: %w: adapter %q does not support pending order expiration", validator.ErrInvalidExpiration, broker.ErrNotSupported, adapter.BrokerID())
+		recordRejection(expCapErr)
+	}
+
 	// Read-only duplicate/in-flight idempotency check (never reserves or writes to the ledger).
 	if key := strings.TrimSpace(req.IdempotencyKey); key != "" && e.ledger != nil {
 		if prev, exists := e.ledger.GetRecord(sc.CallerOwnerUID, key); exists {
@@ -251,7 +257,13 @@ func (e *Engine) PreviewOrder(ctx context.Context, sc SessionContext, adapter br
 		Now:                        now,
 	})
 	resp.Validation = valRes
-	resp.Valid = specErr == nil && valErr == nil && valRes.Valid
+	resp.Valid = specErr == nil && expCapErr == nil && valErr == nil && valRes.Valid
+	if expCapErr != nil {
+		resp.Validation.Valid = false
+		if resp.Validation.RejectionReason == "" {
+			resp.Validation.RejectionReason = expCapErr.Error()
+		}
+	}
 	if valRes.NormalizedVolume > 0 {
 		resp.Order.Volume = valRes.NormalizedVolume
 	}

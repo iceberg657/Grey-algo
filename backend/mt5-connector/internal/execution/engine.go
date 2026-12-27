@@ -169,6 +169,15 @@ func (e *Engine) GateCheck() error {
 	return kill_switch.CheckEffective(e.cfg.TradingEnabled, e.cfg.DemoExecutionEnabled, e.killSwitch)
 }
 
+// WithDispatchGate enforces runtime execution flags and holds the kill-switch dispatch lock
+// for the duration of fn. Callers must NOT acquire WithDispatchGate recursively from within fn.
+func (e *Engine) WithDispatchGate(fn func() error) error {
+	if e == nil || e.cfg == nil {
+		return broker.ErrTradingDisabled
+	}
+	return kill_switch.WithEffectiveLock(e.cfg.TradingEnabled, e.cfg.DemoExecutionEnabled, e.killSwitch, fn)
+}
+
 // KillSwitch exposes runtime kill-switch control for operators and tests.
 func (e *Engine) KillSwitch() *kill_switch.Switch {
 	if e == nil {
@@ -343,6 +352,16 @@ func (e *Engine) Preflight(ctx context.Context, sc SessionContext, adapter broke
 		Now:                        time.Now().UTC(),
 	})
 
+	normType, _ := normalizeOrderTypeAndSide(req.Type, req.Side)
+	var expCapErr error
+	if normType != broker.OrderTypeMarket && req.ExpiresAt != nil && !adapter.Capabilities().SupportsPendingExpiration {
+		expCapErr = fmt.Errorf("%w: %w: adapter %q does not support pending order expiration", validator.ErrInvalidExpiration, broker.ErrNotSupported, adapter.BrokerID())
+		valRes.Valid = false
+		if valRes.RejectionReason == "" {
+			valRes.RejectionReason = expCapErr.Error()
+		}
+	}
+
 	reason := ""
 	switch {
 	case gateErr != nil:
@@ -351,12 +370,14 @@ func (e *Engine) Preflight(ctx context.Context, sc SessionContext, adapter broke
 		reason = gateLockErr.Error()
 	case specErr != nil:
 		reason = fmt.Sprintf("%v: %v", validator.ErrMissingSymbolSpec, specErr)
+	case expCapErr != nil:
+		reason = expCapErr.Error()
 	case valErr != nil:
 		reason = valErr.Error()
 	}
 
 	resp := PreflightResponse{
-		ExecutionAllowed: gateErr == nil && gateLockErr == nil && specErr == nil && valErr == nil && valRes.Valid,
+		ExecutionAllowed: gateErr == nil && gateLockErr == nil && specErr == nil && expCapErr == nil && valErr == nil && valRes.Valid,
 		RejectionReason:  reason,
 		DemoGate:         gateDec,
 		Validation:       valRes,
@@ -371,6 +392,9 @@ func (e *Engine) Preflight(ctx context.Context, sc SessionContext, adapter broke
 	}
 	if specErr != nil {
 		return resp, fmt.Errorf("%w: %v", validator.ErrMissingSymbolSpec, specErr)
+	}
+	if expCapErr != nil {
+		return resp, expCapErr
 	}
 	if valErr != nil {
 		return resp, valErr
@@ -415,6 +439,9 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	normCreated := cloneTimePtrUTC(req.CreatedAt)
 	if normOrderType != broker.OrderTypeMarket {
 		opType = audit.OpPendingOrder
+		if normExpires != nil && !adapter.Capabilities().SupportsPendingExpiration {
+			return ExecutionOutcome{}, fmt.Errorf("%w: %w: adapter %q does not support pending order expiration", validator.ErrInvalidExpiration, broker.ErrNotSupported, adapter.BrokerID())
+		}
 	}
 
 	hash := idempotency.ComputeRequestHash(idempotency.HashParams{
@@ -541,6 +568,9 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 
 	if err := ctx.Err(); err != nil {
 		return rejectValidation(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return rejectValidation(lockErr)
 	}
 
 	nowSub := time.Now().UTC()
@@ -784,6 +814,9 @@ func (e *Engine) ModifyPosition(ctx context.Context, sc SessionContext, adapter 
 	if err := ctx.Err(); err != nil {
 		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
 	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return reject(lockErr)
+	}
 
 	nowSub := time.Now().UTC()
 	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
@@ -938,6 +971,9 @@ func (e *Engine) ClosePosition(ctx context.Context, sc SessionContext, adapter b
 
 	if err := ctx.Err(); err != nil {
 		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return reject(lockErr)
 	}
 
 	nowSub := time.Now().UTC()
@@ -1147,6 +1183,9 @@ func (e *Engine) ModifyPendingOrder(ctx context.Context, sc SessionContext, adap
 	if err := ctx.Err(); err != nil {
 		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
 	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return reject(lockErr)
+	}
 
 	nowSub := time.Now().UTC()
 	if _, uErr := e.ledger.UpdateRecord(sc.CallerOwnerUID, rec.IdempotencyKey, func(er *audit.ExecutionRecord) {
@@ -1285,6 +1324,9 @@ func (e *Engine) CancelPendingOrder(ctx context.Context, sc SessionContext, adap
 
 	if err := ctx.Err(); err != nil {
 		return reject(fmt.Errorf("%w: %w", broker.ErrInvalidOrder, err))
+	}
+	if lockErr := e.GateCheck(); lockErr != nil {
+		return reject(lockErr)
 	}
 
 	nowSub := time.Now().UTC()
