@@ -524,7 +524,10 @@ func TestPreSubmitCancelAcrossTradeMethods(t *testing.T) {
 		name string
 		err  error
 	}{
-		{"BuyLimit", func() error { _, e := client.BuyLimit(canceledCtx, "EURUSD", 0.01, 1.08, mtapi.TradeOptions{}); return e }()},
+		{"BuyLimit", func() error {
+			_, e := client.BuyLimit(canceledCtx, "EURUSD", 0.01, 1.08, mtapi.TradeOptions{})
+			return e
+		}()},
 		{"ModifyPosition", func() error { _, e := client.ModifyPosition(canceledCtx, 900001, &sl, nil, nil); return e }()},
 		{"ModifyOrder", func() error { _, e := client.ModifyOrder(canceledCtx, 900002, &price, nil, nil); return e }()},
 		{"CancelOrder", func() error { _, e := client.CancelOrder(canceledCtx, 900002, nil); return e }()},
