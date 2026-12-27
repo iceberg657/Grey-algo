@@ -116,6 +116,7 @@ test('OANDA handlers serve 2-year paginated candles, instruments, and probe with
 
   // Mock OANDA REST server
   let seenAuthHeader = '';
+  const candleRequests: Array<{ from: number; to: number; granularity: string }> = [];
   const mockOanda = http.createServer((req, res) => {
     seenAuthHeader = String(req.headers.authorization || '');
     const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -133,6 +134,8 @@ test('OANDA handlers serve 2-year paginated candles, instruments, and probe with
           instruments: [
             { name: 'EUR_USD', type: 'CURRENCY', displayName: 'EUR/USD', displayPrecision: 5, pipLocation: -4 },
             { name: 'XAU_USD', type: 'METAL', displayName: 'Gold', displayPrecision: 2, pipLocation: -1 },
+            { name: 'JP225Y_JPY', type: 'CFD', displayName: 'Japan 225 (JPY)', displayPrecision: 0, pipLocation: 0 },
+            { name: 'JP225_USD', type: 'CFD', displayName: 'Japan 225', displayPrecision: 0, pipLocation: 0 },
           ],
         })
       );
@@ -142,6 +145,11 @@ test('OANDA handlers serve 2-year paginated candles, instruments, and probe with
     if (u.pathname.endsWith('/candles')) {
       const fromSec = Number(u.searchParams.get('from') || 0);
       const toSec = Number(u.searchParams.get('to') || Math.floor(Date.now() / 1000));
+      candleRequests.push({
+        from: fromSec,
+        to: toSec,
+        granularity: String(u.searchParams.get('granularity') || ''),
+      });
       const start = fromSec > 0 ? fromSec : toSec - 86400 * 5;
       const candles = [
         {
@@ -205,14 +213,17 @@ test('OANDA handlers serve 2-year paginated candles, instruments, and probe with
     assert.equal(statusJson.configured, true);
     assert.equal(statusJson.connected, true);
     assert.equal(statusJson.environment, 'practice');
-    assert.equal(statusJson.instrumentCount, 2);
+    assert.equal(statusJson.instrumentCount, 3);
     assert.ok(!JSON.stringify(statusJson).includes(secretToken));
 
     const instRes = await originalFetch(`${baseUrl}/api/oanda/instruments`);
     const instJson = await instRes.json();
     assert.equal(instRes.status, 200);
-    assert.equal(instJson.totalCount, 2);
+    assert.equal(instJson.totalCount, 3);
     assert.ok(instJson.symbols.some((s: any) => s.symbol === 'XAUUSD'));
+    const jp225Entries = instJson.symbols.filter((s: any) => s.symbol === 'JP225');
+    assert.equal(jp225Entries.length, 1);
+    assert.equal(jp225Entries[0].oandaName, 'JP225_USD');
     assert.ok(!JSON.stringify(instJson).includes(secretToken));
 
     const candlesRes = await originalFetch(`${baseUrl}/api/oanda/candles?symbol=XAUUSD&period=1H&months=24`);
@@ -223,12 +234,25 @@ test('OANDA handlers serve 2-year paginated candles, instruments, and probe with
     assert.ok(candlesJson.candles.length >= 2);
     assert.equal(seenAuthHeader, `Bearer ${secretToken}`);
 
+    // Verify full 5-year (60-month) H1 lookback paginates across ~5 years instead of capping at 2–3 years
+    candleRequests.length = 0;
+    const fiveYearRes = await originalFetch(`${baseUrl}/api/oanda/candles?symbol=EURUSD&period=1H&months=60`);
+    const fiveYearJson = await fiveYearRes.json();
+    assert.equal(fiveYearRes.status, 200);
+    assert.equal(fiveYearJson.source, 'oanda');
+    assert.ok(candleRequests.length >= 10, `expected >=10 H1 chunks for 5 years, got ${candleRequests.length}`);
+    const earliestRequestedFrom = Math.min(...candleRequests.filter((r) => r.from > 0).map((r) => r.from));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const spanDays = (nowSec - earliestRequestedFrom) / 86400;
+    assert.ok(spanDays >= 1800, `expected >=1800 days (~5 years) requested, got ${spanDays.toFixed(1)}`);
+
     const probeRes = await originalFetch(`${baseUrl}/api/oanda/probe`);
     const probeJson = await probeRes.json();
     assert.equal(probeRes.status, 200);
     assert.equal(probeJson.checks.EURUSD.available, true);
     assert.equal(probeJson.checks.XAUUSD.available, true);
     assert.equal(probeJson.checks.XAUUSD.twoYearH1Available, true);
+    assert.equal(probeJson.checks.XAUUSD.fiveYearH1Available, true);
     assert.equal(probeJson.checks.US30.available, false);
     assert.ok(!JSON.stringify(probeJson).includes(secretToken));
   } finally {

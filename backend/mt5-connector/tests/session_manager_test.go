@@ -203,6 +203,11 @@ func (c *stubAccountClient) isClosed() bool {
 
 func startFakeTCPListener(t *testing.T) (net.Listener, *latency.Prober, *discovery.Service) {
 	t.Helper()
+	return startFakeTCPListenerForServer(t, "MetaQuotes-Demo")
+}
+
+func startFakeTCPListenerForServer(t *testing.T, server string) (net.Listener, *latency.Prober, *discovery.Service) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("tcp listener failed: %v", err)
@@ -224,7 +229,7 @@ func startFakeTCPListener(t *testing.T) (net.Listener, *latency.Prober, *discove
 	disc := discovery.NewServiceWithConfig(
 		time.Minute,
 		32,
-		mockMixedEndpointsClient("MetaQuotes-Demo", []string{
+		mockMixedEndpointsClient(server, []string{
 			"10.0.0.9:443",
 			"169.254.169.254:443",
 			"194.164.179.214:1950",

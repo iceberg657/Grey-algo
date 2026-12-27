@@ -214,7 +214,7 @@ export async function fetchChartHistoricalCandles(options: {
     if (months !== undefined) url.searchParams.set('months', String(months));
 
     try {
-      const response = await fetch(url.toString(), { signal: AbortSignal.timeout(25000) });
+      const response = await fetch(url.toString(), { signal: AbortSignal.timeout(45000) });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
         return {

@@ -402,12 +402,24 @@ export async function getOandaInstrumentsBundle(config: OandaConfig): Promise<No
         throw new Error(res.data?.errorMessage || `OANDA instruments returned HTTP ${res.status}`);
       }
       const list = Array.isArray(res.data?.instruments) ? res.data.instruments : [];
-      const out: NormalizedOandaInstrument[] = [];
+      const bySymbol = new Map<string, NormalizedOandaInstrument>();
+      const aliasRank = (inst: NormalizedOandaInstrument): number => {
+        const aliases = ALIAS_TO_OANDA[inst.symbol];
+        if (aliases) {
+          const idx = aliases.indexOf(inst.oandaName);
+          if (idx >= 0) return idx;
+        }
+        return inst.oandaName.endsWith('_USD') ? 50 : 100;
+      };
       for (const raw of list) {
         const mapped = classifyOandaInstrument(raw);
-        if (mapped) out.push(mapped);
+        if (!mapped) continue;
+        const existing = bySymbol.get(mapped.symbol);
+        if (!existing || aliasRank(mapped) < aliasRank(existing)) {
+          bySymbol.set(mapped.symbol, mapped);
+        }
       }
-      return out.sort((a, b) => a.symbol.localeCompare(b.symbol));
+      return Array.from(bySymbol.values()).sort((a, b) => a.symbol.localeCompare(b.symbol));
     },
     { isValid: (arr) => Array.isArray(arr) && arr.length > 0 }
   );
@@ -490,7 +502,7 @@ export const oandaInstrumentsHandler = async (_req: Request, res: Response) => {
 
 /**
  * GET /api/oanda/candles
- * Fetches up to 24+ months of paginated OHLC candles from OANDA v20 REST API.
+ * Fetches up to 60 months (5 years) of paginated OHLC candles from OANDA v20 REST API.
  */
 export const oandaCandlesHandler = async (req: Request, res: Response) => {
   const symbol = String(req.query.symbol || '').trim();
@@ -512,22 +524,24 @@ export const oandaCandlesHandler = async (req: Request, res: Response) => {
   const fetchGranSec = resampleMinutes ? 60 : granSec;
   const reqToMs = req.query.toTimestamp ? Number(req.query.toTimestamp) : Date.now();
   const reqFromMs = req.query.fromTimestamp ? Number(req.query.fromTimestamp) : undefined;
-  const reqMonths = req.query.months ? Math.min(36, Math.max(1, Number(req.query.months))) : undefined;
-  const reqCount = req.query.count ? Math.min(30000, Math.max(10, Number(req.query.count))) : undefined;
+  const reqMonths = req.query.months ? Math.min(60, Math.max(1, Number(req.query.months))) : undefined;
+  const reqCount = req.query.count ? Math.min(150000, Math.max(10, Number(req.query.count))) : undefined;
 
   let targetFromMs: number;
   if (reqFromMs && Number.isFinite(reqFromMs)) {
     targetFromMs = reqFromMs;
   } else if (reqMonths) {
-    targetFromMs = reqToMs - reqMonths * 31 * 86400_000;
+    targetFromMs = reqToMs - reqMonths * 30.44 * 86400_000;
   } else if (reqCount) {
     targetFromMs = reqToMs - reqCount * granSec * 1000 * 1.48;
   } else {
-    // Default lookbacks optimized for 1–2 years on >= 15m without slow multi-year 1m burst
+    // Default lookbacks: up to 5 years on >=1H, fast initial depth on lower timeframes (+History pages deeper)
     if (granSec >= 3600) {
-      targetFromMs = reqToMs - 24 * 31 * 86400_000; // 24 months (2 years)
+      targetFromMs = reqToMs - 60 * 30.44 * 86400_000; // 60 months (5 years)
+    } else if (granSec >= 1800) {
+      targetFromMs = reqToMs - 24 * 30.44 * 86400_000; // 24 months (2 years)
     } else if (granSec >= 900) {
-      targetFromMs = reqToMs - 12 * 31 * 86400_000; // 12 months (1 year)
+      targetFromMs = reqToMs - 12 * 30.44 * 86400_000; // 12 months (1 year)
     } else if (granSec === 300) {
       targetFromMs = reqToMs - 60 * 86400_000;
     } else if (granSec === 180) {
@@ -547,56 +561,59 @@ export const oandaCandlesHandler = async (req: Request, res: Response) => {
         return { notFound: true as const };
       }
 
-      // OANDA allows max 5000 candles per request; compute safe time window <= ~4200 bars (accounting for ~1.4x weekend buffer -> 4500 * fetchGranSec)
+      // OANDA allows max 5000 candles per request; cap each calendar window to 4400 * fetchGranSec so even holiday-free/24h periods stay safely under 5000.
       const chunkSpanMs = Math.max(6 * 3600_000, fetchGranSec * 1000 * 4400);
-      const maxChunks = 14;
+      const maxChunks = 45; // Covers 5 full years even on 15m (~41 chunks)
+      const batchSize = 4;
       const barMap = new Map<number, { epoch: number; open: number; high: number; low: number; close: number; volume: number }>();
 
+      const windows: Array<{ fromSec: number; toSec: number }> = [];
       let cursorToMs = Math.min(reqToMs, Date.now());
-      let exhausted = false;
-
       for (let i = 0; i < maxChunks && cursorToMs > targetFromMs; i++) {
         const chunkFromMs = Math.max(targetFromMs, cursorToMs - chunkSpanMs);
         const fromSec = Math.floor(chunkFromMs / 1000);
         const toSec = Math.floor(cursorToMs / 1000);
         if (toSec <= fromSec) break;
+        windows.push({ fromSec, toSec });
+        cursorToMs = chunkFromMs - 1000;
+      }
 
-        const url = new URL(
-          `${resolved.config.restBaseUrl}/v3/instruments/${encodeURIComponent(spec.oandaName)}/candles`
+      let exhausted = false;
+      for (let start = 0; start < windows.length; start += batchSize) {
+        const batch = windows.slice(start, start + batchSize);
+        const batchResults = await Promise.all(
+          batch.map(async (w) => {
+            const url = new URL(
+              `${resolved.config.restBaseUrl}/v3/instruments/${encodeURIComponent(spec.oandaName)}/candles`
+            );
+            url.searchParams.set('granularity', granularity);
+            url.searchParams.set('price', 'M');
+            url.searchParams.set('from', String(w.fromSec));
+            url.searchParams.set('to', String(w.toSec));
+            url.searchParams.set('includeFirst', 'true');
+
+            const resp = await fetchOandaJson(url.toString(), resolved.config.token, 12000);
+            if (!resp.ok) {
+              if (resp.status === 400 && String(resp.data?.errorMessage || '').toLowerCase().includes('future')) {
+                return { future: true as const, bars: [] as ReturnType<typeof decodeOandaCandles> };
+              }
+              throw new Error(resp.data?.errorMessage || `OANDA candles returned HTTP ${resp.status}`);
+            }
+            return { future: false as const, bars: decodeOandaCandles(resp.data?.candles, spec.digits) };
+          })
         );
-        url.searchParams.set('granularity', granularity);
-        url.searchParams.set('price', 'M');
-        url.searchParams.set('from', String(fromSec));
-        url.searchParams.set('to', String(toSec));
-        url.searchParams.set('includeFirst', 'true');
 
-        const resp = await fetchOandaJson(url.toString(), resolved.config.token, 12000);
-        if (!resp.ok) {
-          if (resp.status === 400 && String(resp.data?.errorMessage || '').toLowerCase().includes('future')) {
-            break;
+        let batchBarCount = 0;
+        for (const r of batchResults) {
+          for (const bar of r.bars) {
+            barMap.set(bar.epoch, bar);
+            batchBarCount += 1;
           }
-          throw new Error(resp.data?.errorMessage || `OANDA candles returned HTTP ${resp.status}`);
         }
-
-        const decoded = decodeOandaCandles(resp.data?.candles, spec.digits);
-        if (decoded.length === 0) {
+        if (batchBarCount === 0) {
           exhausted = true;
           break;
         }
-
-        let minEpoch = Infinity;
-        for (const bar of decoded) {
-          barMap.set(bar.epoch, bar);
-          if (bar.epoch < minEpoch) minEpoch = bar.epoch;
-        }
-
-        if (!Number.isFinite(minEpoch)) {
-          exhausted = true;
-          break;
-        }
-        const nextToMs = minEpoch * 1000 - 1000;
-        if (nextToMs >= cursorToMs) break;
-        cursorToMs = nextToMs;
       }
 
       let candles = Array.from(barMap.values()).sort((a, b) => a.epoch - b.epoch);
@@ -663,21 +680,31 @@ export const oandaProbeHandler = async (_req: Request, res: Response) => {
         continue;
       }
 
-      // Check 2-year 1H depth & 5-year 1D depth
+      // Check 2-year and 5-year 1H depth & max 1D depth
       const twoYearsAgoSec = Math.floor((Date.now() - 730 * 86400_000) / 1000);
       const twoYearsPlus10dSec = twoYearsAgoSec + 10 * 86400;
-      const h1Resp = await fetchOandaJson(
-        `${resolved.config.restBaseUrl}/v3/instruments/${spec.oandaName}/candles?granularity=H1&price=M&from=${twoYearsAgoSec}&to=${twoYearsPlus10dSec}`,
-        resolved.config.token,
-        8000
-      );
-      const h1Bars = decodeOandaCandles(h1Resp.data?.candles, spec.digits);
+      const fiveYearsAgoSec = Math.floor((Date.now() - 1826 * 86400_000) / 1000);
+      const fiveYearsPlus10dSec = fiveYearsAgoSec + 10 * 86400;
 
-      const d1Resp = await fetchOandaJson(
-        `${resolved.config.restBaseUrl}/v3/instruments/${spec.oandaName}/candles?granularity=D&price=M&count=5000`,
-        resolved.config.token,
-        8000
-      );
+      const [h1Resp, h1FiveResp, d1Resp] = await Promise.all([
+        fetchOandaJson(
+          `${resolved.config.restBaseUrl}/v3/instruments/${spec.oandaName}/candles?granularity=H1&price=M&from=${twoYearsAgoSec}&to=${twoYearsPlus10dSec}`,
+          resolved.config.token,
+          8000
+        ),
+        fetchOandaJson(
+          `${resolved.config.restBaseUrl}/v3/instruments/${spec.oandaName}/candles?granularity=H1&price=M&from=${fiveYearsAgoSec}&to=${fiveYearsPlus10dSec}`,
+          resolved.config.token,
+          8000
+        ),
+        fetchOandaJson(
+          `${resolved.config.restBaseUrl}/v3/instruments/${spec.oandaName}/candles?granularity=D&price=M&count=5000`,
+          resolved.config.token,
+          8000
+        ),
+      ]);
+      const h1Bars = decodeOandaCandles(h1Resp.data?.candles, spec.digits);
+      const h1FiveBars = decodeOandaCandles(h1FiveResp.data?.candles, spec.digits);
       const d1Bars = decodeOandaCandles(d1Resp.data?.candles, spec.digits);
 
       checks[sym] = {
@@ -685,6 +712,8 @@ export const oandaProbeHandler = async (_req: Request, res: Response) => {
         oandaName: spec.oandaName,
         twoYearH1Available: h1Bars.length > 0,
         h1SampleAt2Years: h1Bars.length > 0 ? new Date(h1Bars[0].epoch * 1000).toISOString() : null,
+        fiveYearH1Available: h1FiveBars.length > 0,
+        h1SampleAt5Years: h1FiveBars.length > 0 ? new Date(h1FiveBars[0].epoch * 1000).toISOString() : null,
         dailyBarsMaxCount: d1Bars.length,
         earliestDailyDate: d1Bars.length > 0 ? new Date(d1Bars[0].epoch * 1000).toISOString() : null,
       };

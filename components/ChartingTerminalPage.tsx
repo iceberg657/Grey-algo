@@ -220,21 +220,35 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   }, [provider]);
 
   const baseCatalog = useMemo<ChartInstrumentSpec[]>(() => {
+    const dedupeBySymbol = (items: ChartInstrumentSpec[]) => {
+      const seen = new Set<string>();
+      const out: ChartInstrumentSpec[] = [];
+      for (const item of items) {
+        const key = item.symbol.toUpperCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(item);
+      }
+      return out;
+    };
+
     if (provider === 'biquote') {
-      return getBiQuoteChartCatalogue().map((item) => {
-        const q = biquoteQuotesSnapshot[item.symbol];
-        return q ? { ...item, bid: q.bid, ask: q.ask, spread: q.spread } : item;
-      });
+      return dedupeBySymbol(
+        getBiQuoteChartCatalogue().map((item) => {
+          const q = biquoteQuotesSnapshot[item.symbol];
+          return q ? { ...item, bid: q.bid, ask: q.ask, spread: q.spread } : item;
+        })
+      );
     }
 
     const primary = oandaCatalog.length > 0 ? oandaCatalog : getBiQuoteChartCatalogue();
     if (binanceCryptoCatalog.length === 0) {
-      return primary;
+      return dedupeBySymbol(primary);
     }
 
     // Only when OANDA is selected, serve Binance Public API as the Cryptocurrency catalogue
     const nonCrypto = primary.filter((item) => item.category !== 'Cryptocurrency' && !isCryptoChartSymbol(item.symbol));
-    return [...nonCrypto, ...binanceCryptoCatalog];
+    return dedupeBySymbol([...nonCrypto, ...binanceCryptoCatalog]);
   }, [provider, oandaCatalog, biquoteQuotesSnapshot, binanceCryptoCatalog]);
 
   const activeInstrumentSpec = useMemo(() => {
@@ -416,11 +430,19 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       timeframe,
       months:
         provider === 'oanda'
-          ? tfSpec.granularitySec >= 3600
-            ? 24
-            : tfSpec.granularitySec >= 900
-              ? 12
-              : undefined
+          ? isCryptoBinanceActive
+            ? tfSpec.granularitySec >= 3600
+              ? 24
+              : tfSpec.granularitySec >= 900
+                ? 12
+                : undefined
+            : tfSpec.granularitySec >= 3600
+              ? 60
+              : tfSpec.granularitySec >= 1800
+                ? 24
+                : tfSpec.granularitySec >= 900
+                  ? 12
+                  : undefined
           : undefined,
     }).then((res) => {
       if (cancelled) return;
@@ -504,19 +526,26 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
     };
   }, [provider, symbol, timeframe, tfSpec.granularitySec, reloadNonce, replayActive]);
 
-  // Load earlier historical chunks (up to 24+ months for OANDA & OANDA-mode Binance crypto)
+  // Load earlier historical chunks (up to 5+ years for OANDA; keeps Binance crypto chunk sizes separate)
   const handleLoadOlderHistory = async () => {
     if (replayActive || loadingOlderHistory || candles.length === 0 || provider !== 'oanda') return;
     setLoadingOlderHistory(true);
     try {
       const earliestMs = candles[0].time * 1000 - 1000;
-      const chunkDays =
-        tfSpec.granularitySec >= 3600
+      const chunkDays = isCryptoBinanceActive
+        ? tfSpec.granularitySec >= 3600
           ? 180
           : tfSpec.granularitySec >= 900
             ? 90
             : tfSpec.granularitySec >= 300
               ? 45
+              : 14
+        : tfSpec.granularitySec >= 3600
+          ? 365
+          : tfSpec.granularitySec >= 900
+            ? 180
+            : tfSpec.granularitySec >= 300
+              ? 60
               : 14;
       const fromMs = earliestMs - chunkDays * 86400_000;
       const res = await fetchChartHistoricalCandles({
@@ -950,7 +979,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
             <button
               type="button"
               disabled={replayActive}
-              title={`Switch to OANDA v20 feed${oandaEnvLabel ? ` (${oandaEnvLabel.toUpperCase()})` : ''} (1–2+ years history)`}
+              title={`Switch to OANDA v20 feed${oandaEnvLabel ? ` (${oandaEnvLabel.toUpperCase()})` : ''} (up to 5 years history)`}
               onClick={() => setPrefs((p) => ({ ...p, provider: 'oanda' }))}
               className={`px-1.5 py-0.5 rounded text-[10px] font-bold leading-tight tracking-tight transition-colors whitespace-nowrap ${
                 provider === 'oanda'
@@ -1174,7 +1203,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
               type="button"
               onClick={handleLoadOlderHistory}
               disabled={loadingOlderHistory}
-              title={isCryptoBinanceActive ? 'Load earlier historical candles (Binance Public API)' : 'Load earlier historical candles (2+ years OANDA history)'}
+              title={isCryptoBinanceActive ? 'Load earlier historical candles (Binance Public API)' : 'Load earlier historical candles (up to 5+ years OANDA history)'}
               className={`hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300'} border text-[11px] font-mono cursor-pointer whitespace-nowrap`}
             >
               <Database size={12} className={loadingOlderHistory ? 'animate-pulse text-blue-500' : (isLight ? 'text-slate-500' : 'text-slate-400')} />

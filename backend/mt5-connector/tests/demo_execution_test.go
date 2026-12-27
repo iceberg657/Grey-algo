@@ -380,7 +380,7 @@ func unlockedDemoConfig(t *testing.T, allowlist []string) *config.Config {
 
 func setupConnectedDemoService(t *testing.T, cfg *config.Config, client *stubExecClient, ownerUID, server string, login uint64) (*connector.Service, http.Handler, string) {
 	t.Helper()
-	_, prober, disc := startFakeTCPListener(t)
+	_, prober, disc := startFakeTCPListenerForServer(t, server)
 	sm := connector.NewSessionManager(connector.SessionManagerOptions{
 		Discovery: disc,
 		Prober:    prober,
