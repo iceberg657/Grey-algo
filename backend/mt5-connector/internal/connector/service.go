@@ -51,11 +51,12 @@ func initExecutionEngine(cfg *config.Config, encKey string) (*execution.Engine, 
 	}
 	filePath := strings.TrimSpace(cfg.ExecutionStateFilePath)
 	key := strings.TrimSpace(encKey)
-	if filePath != "" && key == "" && (cfg.IsProduction || cfg.TradingEnabled || cfg.DemoExecutionEnabled) {
-		return nil, fmt.Errorf("%w: MT5_STATE_ENCRYPTION_KEY is required when ExecutionStateFilePath is configured", ErrExecutionLedgerUnavailable)
-	}
-	if filePath == "" && (cfg.IsProduction || cfg.TradingEnabled || cfg.DemoExecutionEnabled) {
+	requiresDurable := cfg.IsProduction || cfg.TradingEnabled || cfg.DemoExecutionEnabled
+	if requiresDurable && filePath == "" {
 		return nil, fmt.Errorf("%w: durable ExecutionStateFilePath is required in production or when execution flags are set", ErrExecutionLedgerUnavailable)
+	}
+	if requiresDurable && key == "" {
+		return nil, fmt.Errorf("%w: MT5_STATE_ENCRYPTION_KEY is required in production or when execution flags are set", ErrExecutionLedgerUnavailable)
 	}
 	eng, err := execution.NewEngine(cfg, key)
 	if err != nil {
@@ -83,7 +84,8 @@ func NewService(cfg *config.Config) *Service {
 	prober := latency.NewProber()
 
 	var store *security.EncryptedSessionStore
-	encKey := strings.TrimSpace(cfg.StateEncryptionKey)
+	configuredEncKey := strings.TrimSpace(cfg.StateEncryptionKey)
+	encKey := configuredEncKey
 	if encKey != "" {
 		st, err := security.NewEncryptedSessionStore(cfg.StateFilePath, encKey)
 		if err != nil {
@@ -92,7 +94,8 @@ func NewService(cfg *config.Config) *Service {
 			store = st
 		}
 	} else if !cfg.IsProduction {
-		// Non-production dev fallback: ephemeral CSPRNG in-memory passphrase so local dev still encrypts at rest
+		// Non-production dev fallback: ephemeral CSPRNG in-memory passphrase so local dev still encrypts session metadata at rest.
+		// Never reuse this ephemeral key for the durable execution ledger.
 		var randBytes [24]byte
 		if _, err := rand.Read(randBytes[:]); err == nil {
 			encKey = hex.EncodeToString(randBytes[:])
@@ -112,7 +115,7 @@ func NewService(cfg *config.Config) *Service {
 		SessionGracePeriod: cfg.SessionGracePeriod,
 	})
 
-	execEngine, err := initExecutionEngine(cfg, encKey)
+	execEngine, err := initExecutionEngine(cfg, configuredEncKey)
 	if err != nil {
 		log.Printf("[MT5-Connector] Error: execution engine durable ledger init failed (fail-closed, execution disabled): %v", err)
 	}

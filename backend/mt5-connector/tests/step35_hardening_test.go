@@ -308,12 +308,38 @@ func TestStep35_DurableLedgerFailClosedNoInMemoryFallback(t *testing.T) {
 				},
 			},
 			{
+				name: "prod_missing_both",
+				cfg: &config.Config{
+					InternalSecret:    testInternalSecret,
+					IsProduction:      true,
+					TradingKillSwitch: true,
+				},
+			},
+			{
 				name: "trading_enabled_missing_path",
 				cfg: &config.Config{
 					InternalSecret:     testInternalSecret,
 					StateEncryptionKey: "test-state-encryption-key-32-chars",
 					TradingEnabled:     true,
 					TradingKillSwitch:  true,
+				},
+			},
+			{
+				name: "trading_enabled_missing_key",
+				cfg: &config.Config{
+					InternalSecret:         testInternalSecret,
+					ExecutionStateFilePath: filepath.Join(t.TempDir(), "exec.enc.json"),
+					TradingEnabled:         true,
+					TradingKillSwitch:      true,
+				},
+			},
+			{
+				name: "demo_exec_missing_path",
+				cfg: &config.Config{
+					InternalSecret:       testInternalSecret,
+					StateEncryptionKey:   "test-state-encryption-key-32-chars",
+					DemoExecutionEnabled: true,
+					TradingKillSwitch:    true,
 				},
 			},
 			{
@@ -325,11 +351,27 @@ func TestStep35_DurableLedgerFailClosedNoInMemoryFallback(t *testing.T) {
 					TradingKillSwitch:      true,
 				},
 			},
+			{
+				name: "demo_exec_missing_both",
+				cfg: &config.Config{
+					InternalSecret:       testInternalSecret,
+					DemoExecutionEnabled: true,
+					TradingKillSwitch:    true,
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				if _, err := connector.NewServiceStrict(tc.cfg); !errors.Is(err, connector.ErrExecutionLedgerUnavailable) {
 					t.Fatalf("expected ErrExecutionLedgerUnavailable for %s, got %v", tc.name, err)
+				}
+				svc := connector.NewService(tc.cfg)
+				defer svc.Shutdown()
+				if svc.ExecutionEngine() != nil {
+					t.Fatalf("expected nil execution engine for %s on non-strict NewService", tc.name)
+				}
+				if !errors.Is(svc.ExecutionInitError(), connector.ErrExecutionLedgerUnavailable) {
+					t.Fatalf("expected ErrExecutionLedgerUnavailable from ExecutionInitError for %s, got %v", tc.name, svc.ExecutionInitError())
 				}
 			})
 		}
