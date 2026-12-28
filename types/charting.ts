@@ -124,6 +124,7 @@ export type TechnicalIndicatorKind =
   | 'MACD'
   | 'ATR'
   | 'BOLLINGER'
+  | 'SUPPORT_RESISTANCE'
   | 'VOLUME';
 
 export interface TechnicalIndicatorConfig {

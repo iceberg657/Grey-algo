@@ -33,6 +33,7 @@ const INDICATOR_TEMPLATES: Array<{
   { kind: 'EMA_200', name: 'EMA 200', pane: 'overlay', color: '#a855f7', params: { period: 200 } },
   { kind: 'SMA', name: 'SMA', pane: 'overlay', color: '#94a3b8', params: { period: 20 } },
   { kind: 'BOLLINGER', name: 'Bollinger Bands', pane: 'overlay', color: '#3b82f6', secondaryColor: '#64748b', params: { period: 20, stdDev: 2 } },
+  { kind: 'SUPPORT_RESISTANCE', name: 'Support & Resistance', pane: 'overlay', color: '#10b981', secondaryColor: '#ef4444', params: { period: 5 } },
   { kind: 'RSI', name: 'RSI', pane: 'oscillator', color: '#38bdf8', params: { period: 14 } },
   { kind: 'MACD', name: 'MACD', pane: 'oscillator', color: '#3b82f6', secondaryColor: '#f59e0b', tertiaryColor: '#10b981', params: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 } },
   { kind: 'ATR', name: 'ATR', pane: 'oscillator', color: '#eab308', params: { period: 14 } },
@@ -53,28 +54,35 @@ export const IndicatorManagerModal: React.FC<IndicatorManagerModalProps> = ({
   const [activeTab, setActiveTab] = useState<'technical' | 'greyalpha'>('technical');
 
   const addIndicator = (tpl: (typeof INDICATOR_TEMPLATES)[number]) => {
-    // If VOLUME already exists, just enable & show it instead of duplicating
-    if (tpl.kind === 'VOLUME') {
-      const existing = indicators.find((i) => i.kind === 'VOLUME');
+    // If VOLUME or SUPPORT_RESISTANCE already exists, just enable & show it instead of duplicating
+    if (tpl.kind === 'VOLUME' || tpl.kind === 'SUPPORT_RESISTANCE') {
+      const existing = indicators.find((i) => i.kind === tpl.kind);
       if (existing) {
         onChangeIndicators(
-          indicators.map((i) => (i.kind === 'VOLUME' ? { ...i, enabled: true, visible: true } : i))
+          indicators.map((i) => (i.kind === tpl.kind ? { ...i, enabled: true, visible: true } : i))
         );
         return;
       }
     }
 
+    const displayName =
+      tpl.kind === 'SUPPORT_RESISTANCE'
+        ? `Support & Resistance (${tpl.params.period || 5})`
+        : tpl.params.period
+          ? `${tpl.name.split(' ')[0]} (${tpl.params.period})`
+          : tpl.name;
+
     const newItem: TechnicalIndicatorConfig = {
       id: `${tpl.kind.toLowerCase()}_${Date.now().toString(36)}`,
       kind: tpl.kind,
-      name: tpl.params.period ? `${tpl.name.split(' ')[0]} (${tpl.params.period})` : tpl.name,
+      name: displayName,
       enabled: true,
       visible: true,
       pane: tpl.pane,
       color: tpl.color,
       secondaryColor: tpl.secondaryColor,
       tertiaryColor: tpl.tertiaryColor,
-      lineWidth: 2,
+      lineWidth: tpl.kind === 'SUPPORT_RESISTANCE' ? 1 : 2,
       params: { ...tpl.params },
     };
     onChangeIndicators([...indicators, newItem]);
@@ -94,6 +102,10 @@ export const IndicatorManagerModal: React.FC<IndicatorManagerModalProps> = ({
             merged.name = `${merged.kind} (${merged.params.period || 14})`;
           } else if (merged.kind === 'BOLLINGER') {
             merged.name = `Bollinger (${merged.params.period || 20}, ${merged.params.stdDev || 2})`;
+          } else if (merged.kind === 'SUPPORT_RESISTANCE') {
+            const p = Math.max(2, Math.min(20, merged.params.period || 5));
+            merged.params.period = p;
+            merged.name = `Support & Resistance (${p})`;
           } else if (merged.kind === 'MACD') {
             merged.name = `MACD (${merged.params.fastPeriod || 12}, ${merged.params.slowPeriod || 26}, ${merged.params.signalPeriod || 9})`;
           }
@@ -246,17 +258,19 @@ export const IndicatorManagerModal: React.FC<IndicatorManagerModalProps> = ({
                         <div className="flex flex-wrap items-center gap-3 pl-6 pt-1 text-xs text-slate-400">
                           {ind.params.period !== undefined && (
                             <label className="flex items-center gap-1.5">
-                              <span>Period</span>
+                              <span>{ind.kind === 'SUPPORT_RESISTANCE' ? 'Pivot' : 'Period'}</span>
                               <input
                                 type="number"
                                 min={2}
-                                max={500}
+                                max={ind.kind === 'SUPPORT_RESISTANCE' ? 20 : 500}
                                 value={ind.params.period}
-                                onChange={(e) =>
+                                onChange={(e) => {
+                                  const maxVal = ind.kind === 'SUPPORT_RESISTANCE' ? 20 : 500;
+                                  const fallback = ind.kind === 'SUPPORT_RESISTANCE' ? 5 : 14;
                                   updateIndicator(ind.id, {
-                                    params: { period: Math.max(2, Math.min(500, Number(e.target.value) || 14)) },
-                                  })
-                                }
+                                    params: { period: Math.max(2, Math.min(maxVal, Number(e.target.value) || fallback)) },
+                                  });
+                                }}
                                 className="w-16 !px-2 !py-1 !text-xs !rounded-lg font-mono text-center"
                               />
                             </label>

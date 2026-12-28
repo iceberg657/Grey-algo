@@ -38,6 +38,7 @@ import {
   oandaStatusHandler,
   oandaInstrumentsHandler,
   oandaCandlesHandler,
+  oandaPricingHandler,
   oandaProbeHandler,
   handleOandaWebSocketClient,
 } from './backend/oanda/marketData.js';
@@ -396,6 +397,7 @@ export async function createViteApp() {
   app.get('/api/oanda/status', oandaStatusHandler);
   app.get('/api/oanda/instruments', oandaInstrumentsHandler);
   app.get('/api/oanda/candles', oandaCandlesHandler);
+  app.get('/api/oanda/pricing', oandaPricingHandler);
   app.get('/api/oanda/probe', oandaProbeHandler);
 
   // Binance Public API Crypto Market Data Routes (no API key required)

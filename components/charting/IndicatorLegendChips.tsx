@@ -12,6 +12,7 @@ import {
   computeMacdSeries,
   computeRsiSeriesPoints,
   computeSmaSeriesPoints,
+  computeSupportResistanceLevels,
 } from '../../utils/technicalIndicators';
 
 interface IndicatorLegendChipsProps {
@@ -185,6 +186,12 @@ export const IndicatorLegendChips: React.FC<IndicatorLegendChipsProps> = ({
           );
           const last = res.macd[res.macd.length - 1];
           if (last) priceText = `${last.value.toFixed(precision)}`;
+        } else if (ind.kind === 'SUPPORT_RESISTANCE') {
+          const sr = computeSupportResistanceLevels(candles, Number(ind.params?.period || 5));
+          const parts: string[] = [];
+          if (sr.nearestSupport) parts.push(`S @${sr.nearestSupport.price.toFixed(precision)}`);
+          if (sr.nearestResistance) parts.push(`R @${sr.nearestResistance.price.toFixed(precision)}`);
+          if (parts.length > 0) priceText = parts.join(' / ');
         } else if (ind.kind === 'VOLUME') {
           const lastVol = candles[candles.length - 1]?.volume;
           if (lastVol !== undefined) priceText = `${lastVol}`;

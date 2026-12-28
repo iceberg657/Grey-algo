@@ -734,14 +734,120 @@ export const oandaProbeHandler = async (_req: Request, res: Response) => {
 };
 
 /**
+ * GET /api/oanda/pricing
+ * Returns the latest live bid/ask/mid quote for a symbol from OANDA v20 REST API.
+ * Used as an automatic low-latency fallback whenever the /ws/oanda stream drops or is blocked by a proxy.
+ */
+export const oandaPricingHandler = async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || '').trim();
+  if (!symbol) {
+    return res.status(400).json({ error: 'Missing required parameter: symbol' });
+  }
+
+  const resolved = await resolveOandaServerConfig();
+  if (resolved.ok === false) {
+    return res.status(resolved.status).json({
+      error: resolved.error,
+      needsAuth: resolved.status === 401 || resolved.status === 503,
+    });
+  }
+
+  try {
+    const instruments = await getOandaInstrumentsBundle(resolved.config);
+    const spec = resolveOandaInstrumentName(symbol, instruments);
+    if (!spec) {
+      return res.status(404).json({
+        error: `Symbol ${symbol} is not available on this OANDA ${resolved.config.environment} account.`,
+      });
+    }
+
+    const quote = await cachedSingleFlight(
+      `oanda:pricing:${resolved.config.environment}:${spec.oandaName}`,
+      1000,
+      3000,
+      async () => {
+        const url = `${resolved.config.restBaseUrl}/v3/accounts/${encodeURIComponent(
+          resolved.config.accountId
+        )}/pricing?instruments=${encodeURIComponent(spec.oandaName)}`;
+        const resp = await fetchOandaJson(url, resolved.config.token, 8000);
+        if (!resp.ok) {
+          throw new Error(resp.data?.errorMessage || `OANDA pricing returned HTTP ${resp.status}`);
+        }
+        const entry = Array.isArray(resp.data?.prices) ? resp.data.prices[0] : null;
+        if (!entry) {
+          throw new Error(`No pricing quote returned for ${spec.oandaName}`);
+        }
+
+        const bidRaw =
+          Array.isArray(entry.bids) && entry.bids[0]
+            ? Number(entry.bids[0].price)
+            : Number(entry.closeoutBid);
+        const askRaw =
+          Array.isArray(entry.asks) && entry.asks[0]
+            ? Number(entry.asks[0].price)
+            : Number(entry.closeoutAsk);
+
+        const bid = Number.isFinite(bidRaw) ? Number(bidRaw.toFixed(spec.digits)) : undefined;
+        const ask = Number.isFinite(askRaw) ? Number(askRaw.toFixed(spec.digits)) : undefined;
+        const mid =
+          bid !== undefined && ask !== undefined
+            ? Number(((bid + ask) / 2).toFixed(spec.digits))
+            : bid ?? ask;
+
+        let tsMs = Date.now();
+        if (entry.time !== undefined) {
+          const n = Number(entry.time);
+          if (Number.isFinite(n) && n > 1e9) {
+            tsMs = Math.floor(n * 1000);
+          } else if (typeof entry.time === 'string') {
+            const p = Date.parse(entry.time);
+            if (Number.isFinite(p)) tsMs = p;
+          }
+        }
+
+        return {
+          symbol: spec.symbol,
+          symbolName: spec.oandaName,
+          digits: spec.digits,
+          pipPosition: spec.pipPosition,
+          bid,
+          ask,
+          mid,
+          spread:
+            bid !== undefined && ask !== undefined
+              ? Number((ask - bid).toFixed(spec.digits))
+              : undefined,
+          tradeable: entry.tradeable !== false,
+          timestamp: tsMs,
+          environment: resolved.config.environment,
+        };
+      },
+      { isValid: (q) => q && q.mid !== undefined && Number.isFinite(q.mid) }
+    );
+
+    res.set('Cache-Control', 'no-store');
+    return res.json(quote);
+  } catch (err: any) {
+    return res.status(502).json({
+      error: err?.message || 'Failed to fetch live pricing from OANDA v20.',
+    });
+  }
+};
+
+/**
  * WebSocket handler for `/ws/oanda`
  * Streams real-time OANDA v20 bid/ask ticks from the server-side stream endpoint without exposing tokens to the browser.
  */
 export async function handleOandaWebSocketClient(ws: any) {
   let streamAbort: AbortController | null = null;
+  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
 
   const stopStream = () => {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
     if (streamAbort) {
       try {
         streamAbort.abort();
@@ -751,6 +857,11 @@ export async function handleOandaWebSocketClient(ws: any) {
   };
 
   ws.on('close', () => {
+    closed = true;
+    stopStream();
+  });
+
+  ws.on('error', () => {
     closed = true;
     stopStream();
   });
@@ -821,6 +932,9 @@ export async function handleOandaWebSocketClient(ws: any) {
                 error: `OANDA pricing stream returned HTTP ${upstream.status}: ${text.slice(0, 120)}`,
               })
             );
+            try {
+              ws.close(1011, 'OANDA upstream error');
+            } catch {}
           }
           return;
         }
@@ -839,13 +953,35 @@ export async function handleOandaWebSocketClient(ws: any) {
           );
         }
 
+        let lastUpstreamByteAt = Date.now();
+        watchdogTimer = setInterval(() => {
+          if (closed || controller.signal.aborted) {
+            if (watchdogTimer) {
+              clearInterval(watchdogTimer);
+              watchdogTimer = null;
+            }
+            return;
+          }
+          // OANDA emits HEARTBEAT frames roughly every 5s; abort hung TCP streams after 25s
+          if (Date.now() - lastUpstreamByteAt > 25_000) {
+            try {
+              controller.abort();
+            } catch {}
+          }
+        }, 5000);
+
         const reader = upstream.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let streamEndedUnexpectedly = false;
 
         while (!closed && !controller.signal.aborted) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            streamEndedUnexpectedly = true;
+            break;
+          }
+          lastUpstreamByteAt = Date.now();
           buffer += decoder.decode(value, { stream: true });
 
           const lines = buffer.split('\n');
@@ -858,6 +994,11 @@ export async function handleOandaWebSocketClient(ws: any) {
             try {
               msg = JSON.parse(trimmed);
             } catch {
+              continue;
+            }
+
+            if (msg.type === 'HEARTBEAT' && ws.readyState === 1) {
+              ws.send(JSON.stringify({ type: 'heartbeat', timestamp: Date.now() }));
               continue;
             }
 
@@ -903,14 +1044,34 @@ export async function handleOandaWebSocketClient(ws: any) {
             }
           }
         }
+
+        if (streamAbort === controller) {
+          stopStream();
+          if (!closed && (streamEndedUnexpectedly || controller.signal.aborted) && ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({
+                type: 'status',
+                status: 'RECONNECTING',
+                error: 'OANDA pricing stream ended; reconnecting.',
+              })
+            );
+            try {
+              ws.close(1012, 'OANDA stream reset');
+            } catch {}
+          }
+        }
       } catch (err: any) {
-        if (!closed && err?.name !== 'AbortError' && ws.readyState === 1) {
+        stopStream();
+        if (!closed && ws.readyState === 1) {
           ws.send(
             JSON.stringify({
               type: 'error',
               error: err?.message || 'OANDA pricing stream disconnected.',
             })
           );
+          try {
+            ws.close(1011, 'OANDA stream disconnected');
+          } catch {}
         }
       }
     }

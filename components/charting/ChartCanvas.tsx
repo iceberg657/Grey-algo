@@ -41,6 +41,7 @@ import {
   computeMacdSeries,
   computeRsiSeriesPoints,
   computeSmaSeriesPoints,
+  computeSupportResistanceLevels,
 } from '../../utils/technicalIndicators';
 import type { ComputedCustomOverlayBundle } from '../../utils/chartCustomIndicators';
 import { ChartDrawingPrimitiveManager, resolveTimeToX, resolveXToTime } from '../../utils/chartDrawingPrimitives';
@@ -95,6 +96,40 @@ function toLineStyle(style: 'solid' | 'dashed' | 'dotted'): LineStyle {
   return LineStyle.Solid;
 }
 
+function formatBarCountdown(
+  barTimeSec: number,
+  granularitySec: number,
+  nowSec: number
+): { label: string; isClosed: boolean } | null {
+  if (!Number.isFinite(barTimeSec) || !Number.isFinite(granularitySec) || granularitySec <= 0) {
+    return null;
+  }
+  const barCloseSec = barTimeSec + granularitySec;
+  const remaining = Math.floor(barCloseSec - nowSec);
+
+  if (remaining < 0) {
+    // Allow brief rollover grace before labeling weekend/session closed
+    if (-remaining <= Math.max(granularitySec, 120)) {
+      return { label: granularitySec >= 3600 ? '00:00:00' : '00:00', isClosed: false };
+    }
+    return { label: 'Closed', isClosed: true };
+  }
+
+  const days = Math.floor(remaining / 86400);
+  const hours = Math.floor((remaining % 86400) / 3600);
+  const mins = Math.floor((remaining % 3600) / 60);
+  const secs = remaining % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+
+  if (days >= 1) {
+    return { label: `${days}d ${pad(hours)}:${pad(mins)}`, isClosed: false };
+  }
+  if (granularitySec >= 3600 || hours > 0) {
+    return { label: `${pad(hours)}:${pad(mins)}:${pad(secs)}`, isClosed: false };
+  }
+  return { label: `${pad(mins)}:${pad(secs)}`, isClosed: false };
+}
+
 export interface ChartCanvasHandle {
   captureChartFrame: () => ChartVisualFrame | null;
 }
@@ -139,10 +174,12 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   const primitiveRef = useRef<ChartDrawingPrimitiveManager | null>(null);
 
   const overlaySeriesMapRef = useRef<Map<string, ISeriesApi<SeriesType, Time>[]>>(new Map());
+  const overlayPriceLinesMapRef = useRef<Map<string, IPriceLine[]>>(new Map());
   const oscillatorPaneMapRef = useRef<
     Map<string, { pane: IPaneApi<Time>; series: ISeriesApi<SeriesType, Time>[] }>
   >(new Map());
   const customPriceLinesRef = useRef<IPriceLine[]>([]);
+  const bidPriceLineRef = useRef<IPriceLine | null>(null);
 
   const lastDatasetKeyRef = useRef<string>('');
   const renderedDatasetKeyRef = useRef<string>('');
@@ -341,7 +378,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     const list = drawingsRef.current;
     const data = candlesRef.current;
     if (!chart || !candleSeries || list.length === 0) {
-      setDrawingDeleteBadges([]);
+      setDrawingDeleteBadges((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
@@ -731,6 +768,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     resizeObserver.observe(container);
 
     const overlayMap = overlaySeriesMapRef.current;
+    const overlayLinesMap = overlayPriceLinesMapRef.current;
     const oscMap = oscillatorPaneMapRef.current;
 
     return () => {
@@ -738,8 +776,10 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       resizeObserver.disconnect();
       markersPlugin.detach();
       overlayMap.clear();
+      overlayLinesMap.clear();
       oscMap.clear();
       customPriceLinesRef.current = [];
+      bidPriceLineRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -860,7 +900,6 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       downColor: appearance.downColor,
       wickUpColor: appearance.wickUpColor,
       wickDownColor: appearance.wickDownColor,
-      priceLineVisible: appearance.showBidAskLine,
       priceFormat: {
         type: 'price',
         precision,
@@ -964,7 +1003,8 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     lastFirstBarTimeRef.current = firstBar.time;
     lastBarTimeRef.current = latestBar.time;
     syncNavState();
-  }, [candles, symbol, timeframe, seriesRevision, compact, syncNavState]);
+    scheduleDeleteBadgeSync();
+  }, [candles, symbol, timeframe, seriesRevision, compact, syncNavState, scheduleDeleteBadgeSync]);
 
   // 4. Sync Technical Indicators (Overlays on Pane 0 + Dynamic Oscillator Panes)
   useEffect(() => {
@@ -989,6 +1029,21 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       }
     }
 
+    // Cleanup removed/hidden overlay price lines (e.g., Support & Resistance)
+    const activeCandleSeries = candleSeriesRef.current;
+    for (const [id, lineList] of overlayPriceLinesMapRef.current.entries()) {
+      if (!activeOverlayIds.has(id)) {
+        if (activeCandleSeries) {
+          for (const pl of lineList) {
+            try {
+              activeCandleSeries.removePriceLine(pl);
+            } catch {}
+          }
+        }
+        overlayPriceLinesMapRef.current.delete(id);
+      }
+    }
+
     // Cleanup removed/hidden oscillator panes
     for (const [id, entry] of oscillatorPaneMapRef.current.entries()) {
       if (!activeOscIds.has(id)) {
@@ -1002,7 +1057,31 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
 
     // Upsert Overlays
     for (const ind of activeOverlays) {
-      if (ind.kind === 'VOLUME') {
+      if (ind.kind === 'SUPPORT_RESISTANCE') {
+        if (!activeCandleSeries) continue;
+        const prevLines = overlayPriceLinesMapRef.current.get(ind.id);
+        if (prevLines) {
+          for (const pl of prevLines) {
+            try {
+              activeCandleSeries.removePriceLine(pl);
+            } catch {}
+          }
+        }
+        const sr = computeSupportResistanceLevels(candles, ind.params.period || 5);
+        const supportColor = ind.color || '#10b981';
+        const resistanceColor = ind.secondaryColor || '#ef4444';
+        const createdLines = sr.all.map((lvl) =>
+          activeCandleSeries.createPriceLine({
+            price: lvl.price,
+            color: lvl.role === 'support' ? supportColor : resistanceColor,
+            lineWidth: (Math.min(3, Math.max(1, ind.lineWidth || 1)) as any),
+            lineStyle: lvl.touches >= 3 ? LineStyle.Solid : LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `${lvl.role === 'support' ? 'S' : 'R'}${lvl.touches >= 2 ? ` ×${lvl.touches}` : ''}`,
+          })
+        );
+        overlayPriceLinesMapRef.current.set(ind.id, createdLines);
+      } else if (ind.kind === 'VOLUME') {
         const volOut = computeConditionalVolumeHistogram(
           candles,
           `${ind.color}75`,
@@ -1565,11 +1644,90 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     }
   };
 
+  // 1-second ticker for live countdown to bar close (paused during bar replay)
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    if (replayActive || candles.length === 0) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const timer = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [replayActive, candles.length > 0, granularitySec]);
+
   const latestBar = candles[candles.length - 1];
   const displayOhlc = crosshairReadout || latestBar;
+  const barCountdown =
+    !replayActive && latestBar ? formatBarCountdown(latestBar.time, granularitySec, nowSec) : null;
+  const isLatestBullish = latestBar ? latestBar.close >= latestBar.open : true;
 
   const isDrawingMode = activeTool !== 'cursor' && activeTool !== 'crosshair';
   const isLightCanvas = isLightColor(appearance.backgroundColor);
+
+  // Sync unified bid price line with embedded countdown to bar close
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+
+    const showUnifiedBidLine = appearance.showBidAskLine && !replayActive && Boolean(latestBar);
+    if (!showUnifiedBidLine || !latestBar) {
+      if (bidPriceLineRef.current) {
+        try {
+          candleSeries.removePriceLine(bidPriceLineRef.current);
+        } catch {}
+        bidPriceLineRef.current = null;
+      }
+      candleSeries.applyOptions({
+        priceLineVisible: replayActive && appearance.showBidAskLine,
+        lastValueVisible: Boolean(latestBar),
+      });
+      return;
+    }
+
+    const linePrice = bid !== undefined && Number.isFinite(bid) ? bid : latestBar.close;
+    const lineColor = barCountdown?.isClosed
+      ? isLightCanvas
+        ? '#64748b'
+        : '#475569'
+      : isLatestBullish
+        ? appearance.upColor || '#10b981'
+        : appearance.downColor || '#ef4444';
+    const options = {
+      price: linePrice,
+      color: lineColor,
+      lineWidth: 1 as const,
+      lineStyle: LineStyle.Dashed,
+      lineVisible: true,
+      axisLabelVisible: true,
+      title: barCountdown ? barCountdown.label : '',
+      axisLabelColor: lineColor,
+      axisLabelTextColor: '#ffffff',
+    };
+
+    candleSeries.applyOptions({
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    if (bidPriceLineRef.current) {
+      bidPriceLineRef.current.applyOptions(options);
+    } else {
+      bidPriceLineRef.current = candleSeries.createPriceLine(options);
+    }
+  }, [
+    appearance.showBidAskLine,
+    appearance.upColor,
+    appearance.downColor,
+    bid,
+    barCountdown?.label,
+    barCountdown?.isClosed,
+    isLatestBullish,
+    isLightCanvas,
+    latestBar?.close,
+    Boolean(latestBar),
+    replayActive,
+    seriesRevision,
+  ]);
 
   return (
     <div

@@ -103,6 +103,18 @@ export const DEFAULT_TECHNICAL_INDICATORS: TechnicalIndicatorConfig[] = [
     params: { period: 20, stdDev: 2 },
   },
   {
+    id: 'support_resistance',
+    kind: 'SUPPORT_RESISTANCE',
+    name: 'Support & Resistance (5)',
+    enabled: false,
+    visible: true,
+    pane: 'overlay',
+    color: '#10b981',
+    secondaryColor: '#ef4444',
+    lineWidth: 1,
+    params: { period: 5 },
+  },
+  {
     id: 'volume',
     kind: 'VOLUME',
     name: 'Volume',

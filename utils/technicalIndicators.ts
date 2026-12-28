@@ -34,6 +34,22 @@ export interface ComputedIndicatorSnapshot {
   numericValues: Record<string, number>;
 }
 
+export interface SupportResistanceLevel {
+  price: number;
+  role: 'support' | 'resistance';
+  touches: number;
+  lastTouchTime: number;
+  strength: number;
+}
+
+export interface SupportResistanceOutput {
+  supports: SupportResistanceLevel[];
+  resistances: SupportResistanceLevel[];
+  all: SupportResistanceLevel[];
+  nearestSupport: SupportResistanceLevel | null;
+  nearestResistance: SupportResistanceLevel | null;
+}
+
 export function computeEmaSeriesPoints(candles: ChartCandle[], period: number): SeriesPoint[] {
   if (!candles || candles.length === 0) return [];
   const safePeriod = Math.max(1, Math.min(500, Math.round(period || 20)));
@@ -251,6 +267,138 @@ export function computeConditionalVolumeHistogram(
   };
 }
 
+/**
+ * Computes swing-pivot clustered Support & Resistance levels from authentic OHLC candles.
+ * Classifies each merged cluster by polarity relative to the latest close so broken
+ * resistance flips to support and vice versa.
+ */
+export function computeSupportResistanceLevels(
+  candles: ChartCandle[],
+  pivotLookback: number = 5,
+  maxLevelsPerSide: number = 3
+): SupportResistanceOutput {
+  const empty: SupportResistanceOutput = {
+    supports: [],
+    resistances: [],
+    all: [],
+    nearestSupport: null,
+    nearestResistance: null,
+  };
+  if (!candles || candles.length < 12) return empty;
+
+  const lookback = Math.max(2, Math.min(20, Math.round(pivotLookback || 5)));
+  const maxWindow = Math.min(candles.length, 350);
+  const windowCandles = candles.slice(candles.length - maxWindow);
+  if (windowCandles.length < lookback * 2 + 1) return empty;
+
+  const lastClose = windowCandles[windowCandles.length - 1].close;
+  if (!Number.isFinite(lastClose) || lastClose <= 0) return empty;
+
+  let windowHigh = -Infinity;
+  let windowLow = Infinity;
+  for (const c of windowCandles) {
+    if (c.high > windowHigh) windowHigh = c.high;
+    if (c.low < windowLow) windowLow = c.low;
+  }
+  const priceSpan = Math.max(0, windowHigh - windowLow);
+
+  const atrPts = computeAtrSeriesPoints(windowCandles, 14);
+  const atr = atrPts.length > 0 ? atrPts[atrPts.length - 1].value : 0;
+  const tolerance = Math.max(atr * 0.55, priceSpan * 0.014, lastClose * 0.0005);
+
+  const pivots: Array<{ price: number; time: number; index: number }> = [];
+  for (let i = lookback; i < windowCandles.length - lookback; i++) {
+    const curHigh = windowCandles[i].high;
+    const curLow = windowCandles[i].low;
+    let isHigh = true;
+    let isLow = true;
+
+    for (let k = i - lookback; k <= i + lookback; k++) {
+      if (k === i) continue;
+      const cmp = windowCandles[k];
+      if (k < i) {
+        if (cmp.high > curHigh) isHigh = false;
+        if (cmp.low < curLow) isLow = false;
+      } else {
+        if (cmp.high >= curHigh) isHigh = false;
+        if (cmp.low <= curLow) isLow = false;
+      }
+      if (!isHigh && !isLow) break;
+    }
+
+    if (isHigh) pivots.push({ price: curHigh, time: windowCandles[i].time, index: i });
+    if (isLow) pivots.push({ price: curLow, time: windowCandles[i].time, index: i });
+  }
+
+  if (pivots.length === 0) return empty;
+
+  // Cluster nearby swing pivots into consolidated horizontal S/R levels
+  const sortedPivots = [...pivots].sort((a, b) => a.price - b.price);
+  const clusters: Array<{
+    sumPrice: number;
+    touches: number;
+    lastTouchTime: number;
+    lastIndex: number;
+  }> = [];
+
+  for (const p of sortedPivots) {
+    const lastCluster = clusters[clusters.length - 1];
+    if (lastCluster && Math.abs(p.price - lastCluster.sumPrice / lastCluster.touches) <= tolerance) {
+      lastCluster.sumPrice += p.price;
+      lastCluster.touches += 1;
+      if (p.time >= lastCluster.lastTouchTime) {
+        lastCluster.lastTouchTime = p.time;
+        lastCluster.lastIndex = p.index;
+      }
+    } else {
+      clusters.push({
+        sumPrice: p.price,
+        touches: 1,
+        lastTouchTime: p.time,
+        lastIndex: p.index,
+      });
+    }
+  }
+
+  const totalBars = windowCandles.length;
+  const levels: SupportResistanceLevel[] = clusters.map((cl) => {
+    const price = cl.sumPrice / cl.touches;
+    const recency = totalBars > 1 ? cl.lastIndex / (totalBars - 1) : 1;
+    const strength = cl.touches * 2 + recency;
+    return {
+      price,
+      role: price <= lastClose ? 'support' : 'resistance',
+      touches: cl.touches,
+      lastTouchTime: cl.lastTouchTime,
+      strength,
+    };
+  });
+
+  const pickTopSide = (items: SupportResistanceLevel[], isSupport: boolean) => {
+    // Prefer multi-touch / strong levels, then keep the closest ones to current price
+    const ranked = [...items].sort((a, b) => {
+      const distA = Math.abs(lastClose - a.price);
+      const distB = Math.abs(lastClose - b.price);
+      const proxScoreA = a.strength / (1 + (distA / Math.max(tolerance * 6, lastClose * 0.005)));
+      const proxScoreB = b.strength / (1 + (distB / Math.max(tolerance * 6, lastClose * 0.005)));
+      return proxScoreB - proxScoreA;
+    });
+    const chosen = ranked.slice(0, maxLevelsPerSide);
+    return chosen.sort((a, b) => (isSupport ? b.price - a.price : a.price - b.price));
+  };
+
+  const supports = pickTopSide(levels.filter((l) => l.role === 'support'), true);
+  const resistances = pickTopSide(levels.filter((l) => l.role === 'resistance'), false);
+
+  return {
+    supports,
+    resistances,
+    all: [...resistances, ...supports],
+    nearestSupport: supports[0] ?? null,
+    nearestResistance: resistances[0] ?? null,
+  };
+}
+
 export function summarizeActiveIndicatorsForContext(
   candles: ChartCandle[],
   indicators: TechnicalIndicatorConfig[],
@@ -346,6 +494,20 @@ export function summarizeActiveIndicatorsForContext(
           numericValues: { atr: Number(last.toFixed(precision)) },
         });
       }
+    } else if (ind.kind === 'SUPPORT_RESISTANCE') {
+      const sr = computeSupportResistanceLevels(candles, ind.params.period || 5);
+      const sText = sr.nearestSupport ? `S ${sr.nearestSupport.price.toFixed(precision)}` : 'S —';
+      const rText = sr.nearestResistance ? `R ${sr.nearestResistance.price.toFixed(precision)}` : 'R —';
+      const nums: Record<string, number> = {};
+      if (sr.nearestSupport) nums.nearestSupport = Number(sr.nearestSupport.price.toFixed(precision));
+      if (sr.nearestResistance) nums.nearestResistance = Number(sr.nearestResistance.price.toFixed(precision));
+      snapshots.push({
+        id: ind.id,
+        kind: ind.kind,
+        name: ind.name,
+        latestValueText: `${sText} | ${rText} (${sr.all.length} levels)`,
+        numericValues: nums,
+      });
     } else if (ind.kind === 'VOLUME') {
       const vol = computeConditionalVolumeHistogram(candles);
       snapshots.push({

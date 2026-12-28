@@ -493,6 +493,42 @@ export function startChartLiveFeed(options: {
     let reconnectTimer: number | null = null;
     let reconnectAttempt = 0;
     let authFailed = false;
+    let lastWsActivityMs = 0;
+    let pollInFlight = false;
+
+    const pollOandaPricingFallback = async () => {
+      if (destroyed || authFailed || pollInFlight) return;
+      // Stay completely idle while live WebSocket spot ticks are flowing
+      if (Date.now() - lastRealEventMs < 3500) return;
+      pollInFlight = true;
+      try {
+        const url = new URL('/api/oanda/pricing', window.location.origin);
+        url.searchParams.set('symbol', symbol);
+        const res = await fetch(url.toString(), {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(6000),
+        });
+        if (destroyed || authFailed) return;
+        if (res.status === 401 || res.status === 503) {
+          authFailed = true;
+          onStatusChange('AUTH_REQUIRED');
+          return;
+        }
+        if (!res.ok) return;
+        const msg = await res.json().catch(() => null);
+        if (!msg || destroyed) return;
+        const price = Number(msg.mid ?? msg.bid ?? msg.ask);
+        if (Number.isFinite(price) && price > 0) {
+          const epochSec = Math.floor(Number(msg.timestamp || Date.now()) / 1000);
+          onStatusChange('CONNECTED_REST');
+          applySpotTick(price, epochSec, 'oanda', 'CONNECTED_REST', msg.bid, msg.ask, msg.spread);
+        }
+      } catch {
+        // Silent retry on next poll interval
+      } finally {
+        pollInFlight = false;
+      }
+    };
 
     const connectWs = () => {
       if (destroyed || authFailed) return;
@@ -505,6 +541,7 @@ export function startChartLiveFeed(options: {
           socket.close();
           return;
         }
+        lastWsActivityMs = Date.now();
         socket.send(
           JSON.stringify({
             type: 'subscribe',
@@ -524,6 +561,7 @@ export function startChartLiveFeed(options: {
 
         if (msg.type === 'subscribed') {
           reconnectAttempt = 0;
+          lastWsActivityMs = Date.now();
           if (hadDisconnect) {
             hadDisconnect = false;
             fetchChartHistoricalCandles({ provider: 'oanda', symbol, timeframe, count: 80 }).then((res) => {
@@ -537,6 +575,20 @@ export function startChartLiveFeed(options: {
           return;
         }
 
+        if (msg.type === 'heartbeat') {
+          lastWsActivityMs = Date.now();
+          return;
+        }
+
+        if (msg.type === 'status' && msg.status === 'RECONNECTING') {
+          hadDisconnect = true;
+          onStatusChange('RECONNECTING');
+          try {
+            socket.close();
+          } catch {}
+          return;
+        }
+
         if (msg.type === 'error') {
           if (msg.needsAuth) {
             authFailed = true;
@@ -545,12 +597,17 @@ export function startChartLiveFeed(options: {
               socket.close();
             } catch {}
           } else {
+            hadDisconnect = true;
             onStatusChange('RECONNECTING');
+            try {
+              socket.close();
+            } catch {}
           }
           return;
         }
 
         if (msg.type === 'spot') {
+          lastWsActivityMs = Date.now();
           onStatusChange('LIVE');
           const price = Number(msg.mid ?? msg.bid ?? msg.ask);
           const epochSec = Math.floor(Number(msg.timestamp || Date.now()) / 1000);
@@ -565,15 +622,44 @@ export function startChartLiveFeed(options: {
         const delays = [1500, 3000, 5000, 10000, 20000];
         const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
         reconnectAttempt += 1;
+        if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
         reconnectTimer = window.setTimeout(connectWs, delay);
       };
 
-      socket.onerror = () => {};
+      socket.onerror = () => {
+        try {
+          socket.close();
+        } catch {}
+      };
     };
 
     connectWs();
 
+    // Kick off immediate REST pricing fallback if WS hasn't delivered a live tick within 1.5s
+    const initialFallbackTimer = window.setTimeout(() => {
+      if (!destroyed && Date.now() - lastRealEventMs >= 1400) {
+        pollOandaPricingFallback();
+      }
+    }, 1500);
+
+    // Continuous REST pricing fallback when WS drops, hangs, or is blocked by a proxy
+    const restPollInterval = window.setInterval(pollOandaPricingFallback, 2500);
+
+    // Force-recycle stalled WebSockets if neither ticks nor heartbeats arrive for 25s
+    const wsWatchdogInterval = window.setInterval(() => {
+      if (destroyed || authFailed || !ws) return;
+      if (ws.readyState === WebSocket.OPEN && lastWsActivityMs > 0 && Date.now() - lastWsActivityMs > 25_000) {
+        hadDisconnect = true;
+        try {
+          ws.close();
+        } catch {}
+      }
+    }, 10_000);
+
     cleanupCallbacks.push(() => {
+      window.clearTimeout(initialFallbackTimer);
+      window.clearInterval(restPollInterval);
+      window.clearInterval(wsWatchdogInterval);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (ws) {
         try {
