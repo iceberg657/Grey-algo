@@ -3,6 +3,7 @@ import { computeFullTechnicalFoundation } from './analyticsFoundation';
 import { analyzeRCA } from './rcaEngine';
 import { calculateVolumeProfile } from './quantEngine';
 import { detectFVG, detectOrderBlock } from './sharedEngine';
+import { computeRangeVolumeProfile, type VolumeProfileBin } from './chartSeriesTransforms';
 import type {
   ChartCandle,
   GreyAlphaCustomIndicatorConfig,
@@ -62,10 +63,17 @@ export const GREYALPHA_CUSTOM_INDICATOR_REGISTRY: Omit<GreyAlphaCustomIndicatorC
   },
   {
     id: 'volume_profile',
-    name: 'Volume Profile',
+    name: 'Volume Profile (Auto-Anchored)',
     shortLabel: 'Volume Profile',
-    description: 'POC, Value Area High (VAH), and Value Area Low (VAL) when genuine volume telemetry exists.',
+    description: 'Auto-anchored horizontal volume histogram with POC, VAH, and VAL over the active dealing range when genuine volume telemetry exists.',
     color: '#06b6d4',
+  },
+  {
+    id: 'auto_fib',
+    name: 'Auto Fib Retracement',
+    shortLabel: 'Auto Fib',
+    description: 'Automatically anchored Fibonacci retracement (0 – 1.0) between dominant recent confirmed swing high and swing low with Golden Pocket shading.',
+    color: '#eab308',
   },
   {
     id: 'sniper_signals',
@@ -113,9 +121,25 @@ export interface CustomOverlayZoneSpec {
   label?: string;
 }
 
+export interface CustomVolumeProfileSpec {
+  id: string;
+  indicatorId: GreyAlphaCustomIndicatorId;
+  fromTime: number;
+  toTime: number;
+  poc: number;
+  vah: number;
+  val: number;
+  totalVolume: number;
+  maxBinVolume: number;
+  isVolumeReal: boolean;
+  label?: string;
+  bins: VolumeProfileBin[];
+}
+
 export interface ComputedCustomOverlayBundle {
   priceLines: CustomPriceLineSpec[];
   zones: CustomOverlayZoneSpec[];
+  volumeProfiles: CustomVolumeProfileSpec[];
   markers: SeriesMarker<Time>[];
   telemetry: GreyAlphaIndicatorTelemetry[];
 }
@@ -131,6 +155,7 @@ export function computeGreyAlphaCustomOverlays(
 ): ComputedCustomOverlayBundle {
   const priceLines: CustomPriceLineSpec[] = [];
   const zones: CustomOverlayZoneSpec[] = [];
+  const volumeProfiles: CustomVolumeProfileSpec[] = [];
   const markers: SeriesMarker<Time>[] = [];
   const telemetry: GreyAlphaIndicatorTelemetry[] = [];
 
@@ -148,7 +173,7 @@ export function computeGreyAlphaCustomOverlays(
         });
       }
     }
-    return { priceLines, zones, markers, telemetry };
+    return { priceLines, zones, volumeProfiles, markers, telemetry };
   }
 
   const foundation = computeFullTechnicalFoundation(candles);
@@ -532,21 +557,22 @@ export function computeGreyAlphaCustomOverlays(
     }
   }
 
-  // 8. Volume Profile (Strictly gated on genuine volume!)
+  // 8. Auto-Anchored Volume Profile (Strictly gated on genuine volume!)
   if (enabledMap.volume_profile) {
     if (!foundation.volumeAvailable) {
       telemetry.push({
         id: 'volume_profile',
-        name: 'Volume Profile',
+        name: 'Volume Profile (Auto-Anchored)',
         available: false,
         statusLabel: 'Unavailable on feed',
         details: [foundation.volume.reason],
         metrics: { volumeAvailable: false },
       });
     } else {
+      const vpWindow = candles.slice(-Math.min(120, candles.length));
       const tickStep = Math.max(1e-5, rangeSpan / 120);
       const vp = calculateVolumeProfile(
-        candles.slice(-120).map((c) => ({
+        vpWindow.map((c) => ({
           epoch: c.time,
           open: c.open,
           high: c.high,
@@ -556,11 +582,33 @@ export function computeGreyAlphaCustomOverlays(
         })),
         tickStep
       );
+      const rangeProfile = computeRangeVolumeProfile(vpWindow, 30);
+      const poc = rangeProfile ? rangeProfile.poc : vp.poc;
+      const vah = rangeProfile ? rangeProfile.vah : vp.vah;
+      const val = rangeProfile ? rangeProfile.val : vp.val;
+
+      if (rangeProfile) {
+        volumeProfiles.push({
+          id: 'ga_vp_auto',
+          indicatorId: 'volume_profile',
+          fromTime: rangeProfile.fromTime,
+          toTime: rangeProfile.toTime,
+          poc: rangeProfile.poc,
+          vah: rangeProfile.vah,
+          val: rangeProfile.val,
+          totalVolume: rangeProfile.totalVolume,
+          maxBinVolume: rangeProfile.maxBinVolume,
+          isVolumeReal: rangeProfile.isVolumeReal,
+          label: `Auto VP (${vpWindow.length}b)`,
+          bins: rangeProfile.bins,
+        });
+      }
+
       priceLines.push({
         id: 'ga_vp_poc',
         indicatorId: 'volume_profile',
-        price: vp.poc,
-        title: `VP POC (${fmt(vp.poc)})`,
+        price: poc,
+        title: `VP POC (${fmt(poc)})`,
         color: '#06b6d4',
         lineStyle: 'solid',
         lineWidth: 2,
@@ -568,7 +616,7 @@ export function computeGreyAlphaCustomOverlays(
       priceLines.push({
         id: 'ga_vp_vah',
         indicatorId: 'volume_profile',
-        price: vp.vah,
+        price: vah,
         title: 'VP VAH',
         color: '#22d3ee',
         lineStyle: 'dotted',
@@ -577,7 +625,7 @@ export function computeGreyAlphaCustomOverlays(
       priceLines.push({
         id: 'ga_vp_val',
         indicatorId: 'volume_profile',
-        price: vp.val,
+        price: val,
         title: 'VP VAL',
         color: '#22d3ee',
         lineStyle: 'dotted',
@@ -585,11 +633,140 @@ export function computeGreyAlphaCustomOverlays(
       });
       telemetry.push({
         id: 'volume_profile',
-        name: 'Volume Profile',
+        name: 'Volume Profile (Auto-Anchored)',
         available: true,
-        statusLabel: `POC @ ${fmt(vp.poc)}`,
-        details: [`Value Area: ${fmt(vp.val)} – ${fmt(vp.vah)} (${foundation.volume.source})`],
-        metrics: { poc: vp.poc, vah: vp.vah, val: vp.val },
+        statusLabel: `POC @ ${fmt(poc)}`,
+        details: [
+          `Anchored Range: last ${vpWindow.length} bars`,
+          `Value Area: ${fmt(val)} – ${fmt(vah)} (${foundation.volume.source})`,
+        ],
+        metrics: { poc, vah, val, volumeAvailable: true },
+      });
+    }
+  }
+
+  // 8b. Auto-Anchored Fibonacci Retracement (dominant recent swing high <-> swing low)
+  if (enabledMap.auto_fib) {
+    const fibWindowStart = Math.max(0, candles.length - 120);
+    const recentSwHighs = foundation.structure.swingHighs.filter((s) => s.index >= fibWindowStart);
+    const recentSwLows = foundation.structure.swingLows.filter((s) => s.index >= fibWindowStart);
+
+    let anchorHigh: { price: number; time: number; index: number };
+    let anchorLow: { price: number; time: number; index: number };
+
+    if (recentSwHighs.length > 0 && recentSwLows.length > 0) {
+      anchorHigh = recentSwHighs.reduce((best, cur) => (cur.price >= best.price ? cur : best), recentSwHighs[0]);
+      anchorLow = recentSwLows.reduce((best, cur) => (cur.price <= best.price ? cur : best), recentSwLows[0]);
+    } else {
+      const slice = candles.slice(fibWindowStart);
+      let hi = slice[0].high;
+      let hiIdx = 0;
+      let lo = slice[0].low;
+      let loIdx = 0;
+      for (let i = 1; i < slice.length; i++) {
+        if (slice[i].high >= hi) {
+          hi = slice[i].high;
+          hiIdx = i;
+        }
+        if (slice[i].low <= lo) {
+          lo = slice[i].low;
+          loIdx = i;
+        }
+      }
+      anchorHigh = { price: hi, time: slice[hiIdx].time, index: fibWindowStart + hiIdx };
+      anchorLow = { price: lo, time: slice[loIdx].time, index: fibWindowStart + loIdx };
+    }
+
+    const span = anchorHigh.price - anchorLow.price;
+    if (span <= 0) {
+      telemetry.push({
+        id: 'auto_fib',
+        name: 'Auto Fib Retracement',
+        available: false,
+        statusLabel: 'Flat price range',
+        details: ['Unable to anchor Fibonacci levels on zero price range.'],
+        metrics: {},
+      });
+    } else {
+      // Bullish swing (low occurred before high): retracements measure down from 0 (high) to 1 (low).
+      // Bearish swing (high occurred before low): retracements measure up from 0 (low) to 1 (high).
+      const isUpImpulse = anchorLow.index <= anchorHigh.index;
+      const fibDirection = isUpImpulse ? 'UP' : 'DOWN';
+      const anchorStartTime = Math.min(anchorLow.time, anchorHigh.time);
+      const lastBarTime = candles[candles.length - 1].time;
+      const levelAt = (ratio: number) =>
+        isUpImpulse ? anchorHigh.price - span * ratio : anchorLow.price + span * ratio;
+
+      const fibSpecs: Array<{ ratio: number; color: string; lineStyle: 'solid' | 'dashed' | 'dotted'; lineWidth: number }> = [
+        { ratio: 0, color: '#94a3b8', lineStyle: 'dotted', lineWidth: 1 },
+        { ratio: 0.236, color: '#64748b', lineStyle: 'dotted', lineWidth: 1 },
+        { ratio: 0.382, color: '#38bdf8', lineStyle: 'dashed', lineWidth: 1 },
+        { ratio: 0.5, color: '#eab308', lineStyle: 'dashed', lineWidth: 1 },
+        { ratio: 0.618, color: '#10b981', lineStyle: 'solid', lineWidth: 2 },
+        { ratio: 0.786, color: '#818cf8', lineStyle: 'dashed', lineWidth: 1 },
+        { ratio: 1, color: '#94a3b8', lineStyle: 'dotted', lineWidth: 1 },
+      ];
+
+      for (const spec of fibSpecs) {
+        const lvlPrice = levelAt(spec.ratio);
+        priceLines.push({
+          id: `ga_autofib_${Math.round(spec.ratio * 1000)}`,
+          indicatorId: 'auto_fib',
+          price: lvlPrice,
+          title: `Fib ${spec.ratio.toFixed(spec.ratio === 0 || spec.ratio === 1 ? 1 : 3)}`,
+          color: spec.color,
+          lineStyle: spec.lineStyle,
+          lineWidth: spec.lineWidth,
+        });
+      }
+
+      const gp618 = levelAt(0.618);
+      const gp786 = levelAt(0.786);
+      zones.push({
+        id: 'ga_autofib_golden_pocket',
+        indicatorId: 'auto_fib',
+        fromTime: anchorStartTime,
+        toTime: lastBarTime,
+        topPrice: Math.max(gp618, gp786),
+        bottomPrice: Math.min(gp618, gp786),
+        fillColor: '#eab308',
+        fillOpacity: 0.12,
+        borderColor: '#eab308',
+        label: 'Golden Pocket (0.618–0.786)',
+      });
+
+      markers.push({
+        time: anchorHigh.time as Time,
+        position: 'aboveBar',
+        color: '#ef4444',
+        shape: 'circle',
+        text: isUpImpulse ? 'Fib 0' : 'Fib 1',
+      });
+      markers.push({
+        time: anchorLow.time as Time,
+        position: 'belowBar',
+        color: '#10b981',
+        shape: 'circle',
+        text: isUpImpulse ? 'Fib 1' : 'Fib 0',
+      });
+
+      telemetry.push({
+        id: 'auto_fib',
+        name: 'Auto Fib Retracement',
+        available: true,
+        statusLabel: `${isUpImpulse ? 'Bullish' : 'Bearish'} Swing | GP ${fmt(gp618)}`,
+        details: [
+          `Anchor High: ${fmt(anchorHigh.price)} • Anchor Low: ${fmt(anchorLow.price)}`,
+          `Golden Pocket: ${fmt(Math.min(gp618, gp786))} – ${fmt(Math.max(gp618, gp786))}`,
+        ],
+        metrics: {
+          direction: fibDirection,
+          swingHigh: anchorHigh.price,
+          swingLow: anchorLow.price,
+          goldenPocket618: gp618,
+          goldenPocket786: gp786,
+          fib50: levelAt(0.5),
+        },
       });
     }
   }
@@ -750,5 +927,5 @@ export function computeGreyAlphaCustomOverlays(
   // Lightweight Charts requires markers sorted strictly ascending by time
   markers.sort((a, b) => Number(a.time) - Number(b.time));
 
-  return { priceLines, zones, markers, telemetry };
+  return { priceLines, zones, volumeProfiles, markers, telemetry };
 }

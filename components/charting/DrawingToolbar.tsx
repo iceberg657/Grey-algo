@@ -20,6 +20,7 @@ import {
   PlayCircle,
   Palette,
   SlidersHorizontal,
+  BarChartHorizontal,
 } from 'lucide-react';
 import { useTheme } from '../contexts/ThemeContext';
 import {
@@ -59,6 +60,7 @@ export const TOOL_ITEMS: Array<{
   { id: 'rectangle', label: 'Rectangle Zone', shortcut: 'B', icon: Square },
   { id: 'fib_retracement', label: 'Fib Retracement', shortcut: 'F', icon: GitCommitHorizontal },
   { id: 'fib_extension', label: 'Fib Extension', shortcut: 'E', icon: GitFork },
+  { id: 'volume_profile', label: 'Volume Profile (Range)', shortcut: 'W', icon: BarChartHorizontal, accentClass: 'text-cyan-400' },
   { id: 'text', label: 'Text Annotation', shortcut: 'X', icon: Type },
   { id: 'price_label', label: 'Price Label', shortcut: 'P', icon: Tag },
 ];

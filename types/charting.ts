@@ -156,6 +156,7 @@ export type GreyAlphaCustomIndicatorId =
   | 'equilibrium'
   | 'reversal_probability'
   | 'volume_profile'
+  | 'auto_fib'
   | 'sniper_signals'
   | 'quant_signals'
   | 'rca_annotations';
@@ -190,6 +191,7 @@ export type DrawingToolType =
   | 'rectangle'
   | 'fib_retracement'
   | 'fib_extension'
+  | 'volume_profile'
   | 'text'
   | 'price_label';
 
@@ -259,7 +261,17 @@ export interface ChartDrawing {
   updatedAt: number;
 }
 
+export type ChartTypeId =
+  | 'candles'
+  | 'hollow_candles'
+  | 'heikin_ashi'
+  | 'line'
+  | 'line_markers'
+  | 'footprint'
+  | 'volume_profile';
+
 export interface ChartAppearanceSettings {
+  chartType?: ChartTypeId;
   backgroundColor: string;
   gridVisible: boolean;
   gridColor: string;
@@ -295,6 +307,7 @@ export function isLightColor(hex: string): boolean {
 }
 
 export const DEFAULT_CHART_APPEARANCE: ChartAppearanceSettings = {
+  chartType: 'candles',
   backgroundColor: '#0b101b',
   gridVisible: true,
   gridColor: 'rgba(148, 163, 184, 0.08)',

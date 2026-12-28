@@ -16,10 +16,17 @@ import {
   type ChartCandle,
   type ChartDrawing,
   type ChartInstrumentSpec,
+  type ChartTypeId,
   type DrawingAnchorPoint,
 } from '../types/charting';
 import { computePositionMetrics } from './positionSizingMath';
-import type { CustomOverlayZoneSpec } from './chartCustomIndicators';
+import type { CustomOverlayZoneSpec, CustomVolumeProfileSpec } from './chartCustomIndicators';
+import {
+  computeFootprintBar,
+  computeRangeVolumeProfile,
+  formatCompactVolume,
+  type RangeVolumeProfileResult,
+} from './chartSeriesTransforms';
 
 export interface PixelPoint {
   x: number;
@@ -171,6 +178,126 @@ function hexWithAlpha(color: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+function drawVolumeProfileHistogram(
+  ctx: CanvasRenderingContext2D,
+  series: ISeriesApi<SeriesType, Time>,
+  profile: RangeVolumeProfileResult | CustomVolumeProfileSpec,
+  anchorX: number,
+  maxWidth: number,
+  alignRight: boolean,
+  precision: number,
+  options?: {
+    showBox?: boolean;
+    boxLeft?: number;
+    boxWidth?: number;
+    boxColor?: string;
+    label?: string;
+    labelBelowPoc?: boolean;
+  }
+): void {
+  if (!profile.bins || profile.bins.length === 0 || profile.maxBinVolume <= 0) return;
+
+  const yMin = series.priceToCoordinate(profile.vah);
+  const yMax = series.priceToCoordinate(profile.val);
+  const yTopAll = series.priceToCoordinate(profile.bins[profile.bins.length - 1].priceTop);
+  const yBotAll = series.priceToCoordinate(profile.bins[0].priceBottom);
+
+  if (options?.showBox && yTopAll !== null && yBotAll !== null && options.boxLeft !== undefined && options.boxWidth !== undefined) {
+    const bt = Math.min(yTopAll, yBotAll);
+    const bh = Math.max(4, Math.abs(yBotAll - yTopAll));
+    ctx.save();
+    ctx.fillStyle = hexToRgba(options.boxColor || '#06b6d4', 0.06);
+    ctx.fillRect(options.boxLeft, bt, options.boxWidth, bh);
+    ctx.strokeStyle = hexToRgba(options.boxColor || '#06b6d4', 0.35);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.strokeRect(options.boxLeft, bt, options.boxWidth, bh);
+    ctx.restore();
+  }
+
+  ctx.save();
+  for (let i = 0; i < profile.bins.length; i++) {
+    const bin = profile.bins[i];
+    if (bin.totalVolume <= 0) continue;
+    const yt = series.priceToCoordinate(bin.priceTop);
+    const yb = series.priceToCoordinate(bin.priceBottom);
+    if (yt === null || yb === null) continue;
+
+    const top = Math.min(yt, yb);
+    const barH = Math.max(1.5, Math.abs(yb - yt) - 1);
+    const totalW = Math.max(1, (bin.totalVolume / profile.maxBinVolume) * maxWidth);
+    const buyW = (bin.buyVolume / bin.totalVolume) * totalW;
+    const sellW = Math.max(0, totalW - buyW);
+    const alpha = bin.inValueArea ? 0.56 : 0.24;
+
+    if (alignRight) {
+      // Bars grow leftward from anchorX
+      const sellX = anchorX - sellW;
+      const buyX = sellX - buyW;
+      ctx.fillStyle = `rgba(239, 68, 68, ${alpha})`;
+      ctx.fillRect(sellX, top, sellW, barH);
+      ctx.fillStyle = `rgba(16, 185, 129, ${alpha})`;
+      ctx.fillRect(buyX, top, buyW, barH);
+    } else {
+      // Bars grow rightward from anchorX
+      ctx.fillStyle = `rgba(16, 185, 129, ${alpha})`;
+      ctx.fillRect(anchorX, top, buyW, barH);
+      ctx.fillStyle = `rgba(239, 68, 68, ${alpha})`;
+      ctx.fillRect(anchorX + buyW, top, sellW, barH);
+    }
+  }
+
+  // Value Area High / Low dotted markers
+  const lineStart = alignRight ? anchorX - maxWidth : anchorX;
+  const lineEnd = options?.boxLeft !== undefined && options?.boxWidth !== undefined && !alignRight
+    ? options.boxLeft + options.boxWidth
+    : alignRight
+      ? anchorX
+      : anchorX + maxWidth;
+
+  if (yMin !== null) {
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.72)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(lineStart, yMin);
+    ctx.lineTo(lineEnd, yMin);
+    ctx.stroke();
+  }
+  if (yMax !== null) {
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.72)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(lineStart, yMax);
+    ctx.lineTo(lineEnd, yMax);
+    ctx.stroke();
+  }
+
+  // POC solid highlight line
+  const yPoc = series.priceToCoordinate(profile.poc);
+  if (yPoc !== null) {
+    ctx.strokeStyle = '#06b6d4';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(lineStart, yPoc);
+    ctx.lineTo(lineEnd, yPoc);
+    ctx.stroke();
+
+    const pocTag = `${options?.label ? `${options.label} • ` : ''}POC ${profile.poc.toFixed(precision)}${profile.isVolumeReal ? '' : ' (Est)'}`;
+    ctx.font = '600 10px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(pocTag).width + 10;
+    const tagX = alignRight ? Math.max(4, anchorX - tw - 4) : lineStart + 4;
+    const tagY = options?.labelBelowPoc ? yPoc + 3 : yPoc - 18;
+    ctx.fillStyle = 'rgba(8, 145, 178, 0.9)';
+    ctx.fillRect(tagX, tagY, tw, 15);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(pocTag, tagX + 5, tagY + 11);
+  }
+  ctx.restore();
+}
+
 class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
   constructor(
     private readonly getState: () => {
@@ -178,6 +305,8 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
       draftDrawing: ChartDrawing | null;
       selectedId: string | null;
       customZones: CustomOverlayZoneSpec[];
+      customVolumeProfiles: CustomVolumeProfileSpec[];
+      chartType: ChartTypeId;
       chart: IChartApi | null;
       series: ISeriesApi<SeriesType, Time> | null;
       candles: ChartCandle[];
@@ -189,11 +318,29 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
 
   draw(target: CanvasRenderingTarget2D): void {
     const state = this.getState();
-    const { chart, series, candles, granularitySec, precision, drawings, draftDrawing, selectedId, instrument, customZones } = state;
+    const {
+      chart,
+      series,
+      candles,
+      granularitySec,
+      precision,
+      drawings,
+      draftDrawing,
+      selectedId,
+      instrument,
+      customZones,
+      customVolumeProfiles,
+      chartType,
+    } = state;
     if (!chart || !series) return;
 
     const list = draftDrawing ? [...drawings, draftDrawing] : drawings;
-    if (list.length === 0 && (!customZones || customZones.length === 0)) return;
+    const hasCustomOverlays =
+      (customZones && customZones.length > 0) ||
+      (customVolumeProfiles && customVolumeProfiles.length > 0) ||
+      chartType === 'footprint' ||
+      chartType === 'volume_profile';
+    if (list.length === 0 && !hasCustomOverlays) return;
 
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
       const width = mediaSize.width;
@@ -242,6 +389,174 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
           }
           ctx.restore();
         }
+      }
+
+      // Render auto-anchored GreyAlpha Custom Volume Profile histograms
+      if (customVolumeProfiles && customVolumeProfiles.length > 0 && candles.length > 0) {
+        for (const vp of customVolumeProfiles) {
+          const x1 = resolveTimeToX(chart, candles, granularitySec, vp.fromTime);
+          const x2 = resolveTimeToX(chart, candles, granularitySec, vp.toTime);
+          if (x1 === null || x2 === null) continue;
+          const left = Math.min(x1, x2);
+          const spanPx = Math.max(80, Math.abs(x2 - x1));
+          const maxBarW = Math.min(Math.max(48, width * 0.18), spanPx * 0.42);
+          drawVolumeProfileHistogram(ctx, series, vp, Math.max(4, left), maxBarW, false, precision, {
+            showBox: true,
+            boxLeft: left,
+            boxWidth: spanPx,
+            boxColor: '#06b6d4',
+            label: vp.label || 'Auto VP',
+          });
+        }
+      }
+
+      // Integrated Volume Profile chart mode (visible-range right-edge histogram)
+      if (chartType === 'volume_profile' && candles.length > 0) {
+        const logicalRange = chart.timeScale().getVisibleLogicalRange();
+        const fromIdx = logicalRange ? Math.max(0, Math.floor(logicalRange.from)) : Math.max(0, candles.length - 120);
+        const toIdx = logicalRange ? Math.min(candles.length - 1, Math.ceil(logicalRange.to)) : candles.length - 1;
+        if (toIdx >= fromIdx) {
+          const visibleSlice = candles.slice(fromIdx, toIdx + 1);
+          const vp = computeRangeVolumeProfile(visibleSlice, 32);
+          if (vp) {
+            const maxBarW = Math.max(56, Math.min(180, width * 0.22));
+            drawVolumeProfileHistogram(ctx, series, vp, width - 4, maxBarW, true, precision, {
+              label: `VP (${visibleSlice.length}b)`,
+              labelBelowPoc: false,
+            });
+          }
+        }
+      }
+
+      // Footprint chart mode (OHLCV-derived price-bin buy/sell delta bars)
+      if (chartType === 'footprint' && candles.length > 0) {
+        const logicalRange = chart.timeScale().getVisibleLogicalRange();
+        const fromIdx = logicalRange ? Math.max(0, Math.floor(logicalRange.from) - 1) : Math.max(0, candles.length - 80);
+        const toIdx = logicalRange ? Math.min(candles.length - 1, Math.ceil(logicalRange.to) + 1) : candles.length - 1;
+
+        let barSpacingPx = 12;
+        if (toIdx > fromIdx) {
+          const firstX = resolveTimeToX(chart, candles, granularitySec, candles[fromIdx].time);
+          const lastX = resolveTimeToX(chart, candles, granularitySec, candles[toIdx].time);
+          if (firstX !== null && lastX !== null) {
+            barSpacingPx = Math.abs(lastX - firstX) / Math.max(1, toIdx - fromIdx);
+          }
+        }
+
+        const cellHalfW = Math.max(2, Math.min(44, barSpacingPx * 0.44));
+        const showNumbers = barSpacingPx >= 44;
+        const binsPerBar = barSpacingPx >= 64 ? 8 : barSpacingPx >= 36 ? 6 : 5;
+        let sawRealVol = false;
+
+        ctx.save();
+        for (let i = fromIdx; i <= toIdx; i++) {
+          const c = candles[i];
+          const cx = resolveTimeToX(chart, candles, granularitySec, c.time);
+          if (cx === null || cx < -cellHalfW - 4 || cx > width + cellHalfW + 4) continue;
+          const yHigh = series.priceToCoordinate(c.high);
+          const yLow = series.priceToCoordinate(c.low);
+          const yOpen = series.priceToCoordinate(c.open);
+          const yClose = series.priceToCoordinate(c.close);
+          if (yHigh === null || yLow === null || yOpen === null || yClose === null) continue;
+
+          const fp = computeFootprintBar(c, binsPerBar);
+          if (fp.isVolumeReal) sawRealVol = true;
+          const bullBar = c.close >= c.open;
+
+          // Center wick backbone
+          ctx.strokeStyle = bullBar ? 'rgba(16, 185, 129, 0.55)' : 'rgba(239, 68, 68, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(cx, yHigh);
+          ctx.lineTo(cx, yLow);
+          ctx.stroke();
+
+          if (barSpacingPx < 12) {
+            // Compact delta bar when zoomed far out
+            const bodyTop = Math.min(yOpen, yClose);
+            const bodyH = Math.max(2, Math.abs(yClose - yOpen));
+            ctx.fillStyle = fp.barDelta >= 0 ? 'rgba(16, 185, 129, 0.8)' : 'rgba(239, 68, 68, 0.8)';
+            ctx.fillRect(cx - cellHalfW, bodyTop, cellHalfW * 2, bodyH);
+            continue;
+          }
+
+          // Price-bin footprint cells
+          for (const cell of fp.cells) {
+            const ct = series.priceToCoordinate(cell.priceTop);
+            const cb = series.priceToCoordinate(cell.priceBottom);
+            if (ct === null || cb === null) continue;
+            const y0 = Math.min(ct, cb);
+            const h = Math.max(1.5, Math.abs(cb - ct) - 0.5);
+            const intensity = fp.maxCellVolume > 0 ? cell.totalVolume / fp.maxCellVolume : 0.4;
+            const isPos = cell.delta >= 0;
+
+            if (showNumbers && h >= 10) {
+              // Dual bid/ask column cell
+              const sellAlpha = Math.max(0.16, Math.min(0.68, (cell.sellVolume / Math.max(1e-6, fp.maxCellVolume)) * 0.85));
+              const buyAlpha = Math.max(0.16, Math.min(0.68, (cell.buyVolume / Math.max(1e-6, fp.maxCellVolume)) * 0.85));
+              ctx.fillStyle = `rgba(239, 68, 68, ${sellAlpha.toFixed(2)})`;
+              ctx.fillRect(cx - cellHalfW, y0, cellHalfW - 0.5, h);
+              ctx.fillStyle = `rgba(16, 185, 129, ${buyAlpha.toFixed(2)})`;
+              ctx.fillRect(cx + 0.5, y0, cellHalfW - 0.5, h);
+
+              ctx.font = '600 9px "JetBrains Mono", monospace';
+              ctx.fillStyle = '#f8fafc';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              const midY = y0 + h / 2;
+              ctx.fillText(formatCompactVolume(cell.sellVolume), cx - cellHalfW / 2, midY);
+              ctx.fillText(formatCompactVolume(cell.buyVolume), cx + cellHalfW / 2, midY);
+              ctx.textAlign = 'start';
+              ctx.textBaseline = 'alphabetic';
+            } else {
+              // Imbalance intensity bar centered on wick
+              const barW = Math.max(3, cellHalfW * 2 * Math.max(0.35, intensity));
+              ctx.fillStyle = isPos
+                ? `rgba(16, 185, 129, ${(0.28 + intensity * 0.52).toFixed(2)})`
+                : `rgba(239, 68, 68, ${(0.28 + intensity * 0.52).toFixed(2)})`;
+              ctx.fillRect(cx - barW / 2, y0, barW, h);
+            }
+
+            if (cell.isPoc) {
+              ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(cx - cellHalfW, y0, cellHalfW * 2, h);
+            }
+          }
+
+          // Open/Close notch markers so candle direction remains immediately readable
+          ctx.strokeStyle = bullBar ? '#34d399' : '#f87171';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx - cellHalfW - 2, yOpen);
+          ctx.lineTo(cx - cellHalfW + 2, yOpen);
+          ctx.moveTo(cx + cellHalfW - 2, yClose);
+          ctx.lineTo(cx + cellHalfW + 2, yClose);
+          ctx.stroke();
+
+          // Bar delta badge beneath low when zoomed in
+          if (barSpacingPx >= 28 && yLow + 15 < height - 4) {
+            const deltaText = `${fp.barDelta >= 0 ? '+' : ''}${formatCompactVolume(fp.barDelta)}`;
+            ctx.font = '600 9px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = fp.barDelta >= 0 ? '#34d399' : '#f87171';
+            ctx.fillText(deltaText, cx, yLow + 12);
+            ctx.textAlign = 'start';
+          }
+        }
+
+        // Honest footprint attribution note
+        const fpNote = sawRealVol
+          ? 'Est. OHLCV Footprint (bar-derived split)'
+          : 'Est. OHLC Footprint (no feed volume)';
+        ctx.font = '600 10px "JetBrains Mono", monospace';
+        const nw = ctx.measureText(fpNote).width + 12;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.fillRect(8, height - 24, nw, 17);
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(fpNote, 14, height - 12);
+        ctx.restore();
       }
 
       for (const d of list) {
@@ -580,6 +895,40 @@ class ChartDrawingPaneRenderer implements IPrimitivePaneRenderer {
             ctx.fillStyle = c;
             ctx.fillText(`EXT ${lvl.ratio.toFixed(3)} (${lvlPrice.toFixed(precision)})`, minX + 4, ly - 3);
           }
+        } else if (d.tool === 'volume_profile' && p1 && p2) {
+          const minT = Math.min(d.points[0].time, d.points[1].time);
+          const maxT = Math.max(d.points[0].time, d.points[1].time);
+          const rangeCandles = candles.filter((c) => c.time >= minT && c.time <= maxT);
+          const left = Math.min(p1.x, p2.x);
+          const right = Math.max(p1.x, p2.x);
+          const boxW = Math.max(24, right - left);
+
+          if (rangeCandles.length > 0) {
+            const vp = computeRangeVolumeProfile(rangeCandles, 28);
+            if (vp) {
+              const histW = Math.max(20, Math.min(boxW * 0.65, 190));
+              drawVolumeProfileHistogram(ctx, series, vp, left, histW, false, precision, {
+                showBox: true,
+                boxLeft: left,
+                boxWidth: boxW,
+                boxColor: d.color || '#06b6d4',
+                label: 'FRVP',
+              });
+            }
+          } else {
+            // Draft or empty range preview box
+            const top = Math.min(p1.y, p2.y);
+            const h = Math.max(12, Math.abs(p2.y - p1.y));
+            ctx.fillStyle = hexToRgba(d.color || '#06b6d4', 0.08);
+            ctx.fillRect(left, top, boxW, h);
+            ctx.strokeStyle = hexToRgba(d.color || '#06b6d4', 0.55);
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(left, top, boxW, h);
+            ctx.setLineDash([]);
+            ctx.font = '600 10px "JetBrains Mono", monospace';
+            ctx.fillStyle = d.color || '#06b6d4';
+            ctx.fillText('Volume Profile Range', left + 6, top + 14);
+          }
         } else if (d.tool === 'text' && p1) {
           ctx.setLineDash([]);
           const label = d.text || 'Annotation';
@@ -676,6 +1025,8 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
   private draftDrawing: ChartDrawing | null = null;
   private selectedId: string | null = null;
   private customZones: CustomOverlayZoneSpec[] = [];
+  private customVolumeProfiles: CustomVolumeProfileSpec[] = [];
+  private chartType: ChartTypeId = 'candles';
   private candles: ChartCandle[] = [];
   private granularitySec: number = 900;
   private precision: number = 2;
@@ -688,6 +1039,8 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
       draftDrawing: this.draftDrawing,
       selectedId: this.selectedId,
       customZones: this.customZones,
+      customVolumeProfiles: this.customVolumeProfiles,
+      chartType: this.chartType,
       chart: this.chart,
       series: this.series,
       candles: this.candles,
@@ -720,6 +1073,8 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
     draftDrawing?: ChartDrawing | null;
     selectedId?: string | null;
     customZones?: CustomOverlayZoneSpec[];
+    customVolumeProfiles?: CustomVolumeProfileSpec[];
+    chartType?: ChartTypeId;
     candles?: ChartCandle[];
     granularitySec?: number;
     precision?: number;
@@ -729,6 +1084,8 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
     if (params.draftDrawing !== undefined) this.draftDrawing = params.draftDrawing;
     if (params.selectedId !== undefined) this.selectedId = params.selectedId;
     if (params.customZones !== undefined) this.customZones = params.customZones;
+    if (params.customVolumeProfiles !== undefined) this.customVolumeProfiles = params.customVolumeProfiles;
+    if (params.chartType !== undefined) this.chartType = params.chartType;
     if (params.candles !== undefined) this.candles = params.candles;
     if (params.granularitySec !== undefined) this.granularitySec = params.granularitySec;
     if (params.precision !== undefined) this.precision = params.precision;
@@ -830,12 +1187,12 @@ export class ChartDrawingPrimitiveManager implements ISeriesPrimitive<Time> {
             return { drawingId: d.id, handleIndex: null };
           }
         }
-      } else if ((d.tool === 'fib_retracement' || d.tool === 'fib_extension') && d.points[1]) {
+      } else if ((d.tool === 'fib_retracement' || d.tool === 'fib_extension' || d.tool === 'volume_profile') && d.points[1]) {
         const p1 = toPx(d.points[0]);
         const p2 = toPx(d.points[1]);
         if (p1 && p2) {
           const minX = Math.min(p1.x, p2.x) - 6;
-          const maxX = Math.max(p1.x, p2.x, minX + 140) + 6;
+          const maxX = Math.max(p1.x, p2.x, d.tool === 'volume_profile' ? minX + 48 : minX + 140) + 6;
           const minY = Math.min(p1.y, p2.y) - 14;
           const maxY = Math.max(p1.y, p2.y) + 14;
           if (x >= minX && x <= maxX && y >= minY && y <= maxY) {

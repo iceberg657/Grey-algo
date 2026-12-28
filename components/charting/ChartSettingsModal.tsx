@@ -2,6 +2,7 @@ import React from 'react';
 import { X, RotateCcw, Sliders, Sun, Moon, Monitor } from 'lucide-react';
 import { useTheme } from '../contexts/ThemeContext';
 import { DEFAULT_CHART_APPEARANCE, isLightColor, type ChartAppearanceSettings } from '../../types/charting';
+import { CHART_TYPE_OPTIONS, resolveChartType } from '../../utils/chartSeriesTransforms';
 
 interface ChartSettingsModalProps {
   settings: ChartAppearanceSettings;
@@ -102,6 +103,37 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ settings
         </div>
 
         <div className="p-5 space-y-5 text-sm max-h-[75vh] overflow-y-auto">
+          {/* Chart Type Selector */}
+          <div className="space-y-1.5">
+            <span className={`font-semibold text-xs uppercase tracking-wider block ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>
+              Chart Type
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {CHART_TYPE_OPTIONS.map((opt) => {
+                const active = resolveChartType(settings.chartType) === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => update('chartType', opt.id)}
+                    title={opt.description}
+                    className={`py-2 px-2.5 rounded-xl border text-left text-xs font-semibold cursor-pointer transition-all ${
+                      active
+                        ? theme === 'light'
+                          ? 'bg-blue-50 border-blue-500 text-blue-700 shadow-sm'
+                          : 'bg-blue-600/20 border-blue-500 text-blue-300 shadow-sm'
+                        : theme === 'light'
+                          ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
+                          : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Quick Theme Presets */}
           <div className="space-y-1.5">
             <span className={`font-semibold text-xs uppercase tracking-wider block ${theme === 'light' ? 'text-slate-500' : 'text-slate-400'}`}>

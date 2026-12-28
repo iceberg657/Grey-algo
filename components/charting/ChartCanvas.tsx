@@ -45,6 +45,7 @@ import {
 } from '../../utils/technicalIndicators';
 import type { ComputedCustomOverlayBundle } from '../../utils/chartCustomIndicators';
 import { ChartDrawingPrimitiveManager, resolveTimeToX, resolveXToTime } from '../../utils/chartDrawingPrimitives';
+import { computeHeikinAshiCandles, resolveChartType } from '../../utils/chartSeriesTransforms';
 import { IndicatorLegendChips } from './IndicatorLegendChips';
 
 interface ChartCanvasProps {
@@ -170,6 +171,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick', Time> | null>(null);
+  const lineSeriesRef = useRef<ISeriesApi<'Line', Time> | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const primitiveRef = useRef<ChartDrawingPrimitiveManager | null>(null);
 
@@ -201,6 +203,9 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
   const onCrosshairTimeChangeRef = useRef<((timeSec: number | null) => void) | undefined>(onCrosshairTimeChange);
   onCrosshairTimeChangeRef.current = onCrosshairTimeChange;
   const isApplyingSyncedCrosshairRef = useRef<boolean>(false);
+  const chartType = resolveChartType(appearance.chartType);
+  const chartTypeRef = useRef(chartType);
+  chartTypeRef.current = chartType;
 
   useImperativeHandle(
     ref,
@@ -441,7 +446,12 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
           const top = Math.min(y0, y1);
           const bottom = Math.max(y0, y1);
           if (right >= -20 && left <= paneW + 20 && bottom >= -20 && top <= paneH + 20) {
-            if (d.tool === 'rectangle' || d.tool === 'fib_retracement' || d.tool === 'fib_extension') {
+            if (
+              d.tool === 'rectangle' ||
+              d.tool === 'fib_retracement' ||
+              d.tool === 'fib_extension' ||
+              d.tool === 'volume_profile'
+            ) {
               bx = Math.max(16, Math.min(paneW - 16, right - 12));
               by = Math.max(16, Math.min(paneH - 16, top + 12));
             } else {
@@ -688,12 +698,28 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       },
     });
 
+    const lineSeries = chart.addSeries(LineSeries, {
+      color: appearance.upColor || '#10b981',
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      pointMarkersVisible: false,
+      pointMarkersRadius: 3,
+      visible: false,
+      priceFormat: {
+        type: 'price',
+        precision,
+        minMove,
+      },
+    });
+
     const primitive = new ChartDrawingPrimitiveManager();
     candleSeries.attachPrimitive(primitive);
     const markersPlugin = createSeriesMarkers(candleSeries, []);
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
+    lineSeriesRef.current = lineSeries;
     primitiveRef.current = primitive;
     markersPluginRef.current = markersPlugin;
 
@@ -783,6 +809,7 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
+      lineSeriesRef.current = null;
       primitiveRef.current = null;
       if (snapFrameRef.current !== null) {
         window.cancelAnimationFrame(snapFrameRef.current);
@@ -895,17 +922,46 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     });
 
     const minMove = Number((1 / Math.pow(10, Math.min(6, Math.max(0, precision)))).toFixed(6));
+    const activeType = resolveChartType(appearance.chartType);
+    const isLineMode = activeType === 'line' || activeType === 'line_markers';
+    const isFootprintMode = activeType === 'footprint';
+    const isHollowMode = activeType === 'hollow_candles';
+    const hiddenColor = 'rgba(0, 0, 0, 0)';
+
     candleSeries.applyOptions({
-      upColor: appearance.upColor,
-      downColor: appearance.downColor,
-      wickUpColor: appearance.wickUpColor,
-      wickDownColor: appearance.wickDownColor,
+      upColor: isLineMode || isFootprintMode
+        ? hiddenColor
+        : isHollowMode
+          ? hiddenColor
+          : appearance.upColor,
+      downColor: isLineMode || isFootprintMode ? hiddenColor : appearance.downColor,
+      wickUpColor: isLineMode || isFootprintMode ? hiddenColor : appearance.wickUpColor,
+      wickDownColor: isLineMode || isFootprintMode ? hiddenColor : appearance.wickDownColor,
+      borderVisible: isHollowMode,
+      borderUpColor: isHollowMode ? appearance.upColor : hiddenColor,
+      borderDownColor: isHollowMode ? appearance.downColor : hiddenColor,
       priceFormat: {
         type: 'price',
         precision,
         minMove,
       },
     });
+
+    const lineSeries = lineSeriesRef.current;
+    if (lineSeries) {
+      lineSeries.applyOptions({
+        visible: isLineMode,
+        color: '#3b82f6',
+        lineWidth: 2,
+        pointMarkersVisible: activeType === 'line_markers',
+        pointMarkersRadius: 3,
+        priceFormat: {
+          type: 'price',
+          precision,
+          minMove,
+        },
+      });
+    }
   }, [appearance, precision]);
 
   // Toggle chart pan/drag depending on whether a drawing tool is active
@@ -926,9 +982,12 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     const candleSeries = candleSeriesRef.current;
     if (!chart || !candleSeries) return;
 
-    const datasetKey = `${symbol}|${timeframe}|${seriesRevision}`;
+    const lineSeries = lineSeriesRef.current;
+    const seriesModeKey = chartType === 'heikin_ashi' ? 'ha' : 'std';
+    const datasetKey = `${symbol}|${timeframe}|${seriesRevision}|${seriesModeKey}`;
     if (candles.length === 0) {
       candleSeries.setData([]);
+      lineSeries?.setData([]);
       lastDatasetKeyRef.current = datasetKey;
       renderedDatasetKeyRef.current = '';
       lastCandleCountRef.current = 0;
@@ -937,27 +996,32 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
       return;
     }
 
-    const firstBar = candles[0];
-    const latestBar = candles[candles.length - 1];
+    const displayBars = chartType === 'heikin_ashi' ? computeHeikinAshiCandles(candles) : candles;
+    const firstBar = displayBars[0];
+    const latestBar = displayBars[displayBars.length - 1];
     const isHistoryPrepended =
       renderedDatasetKeyRef.current === datasetKey &&
       lastFirstBarTimeRef.current > 0 &&
       firstBar.time < lastFirstBarTimeRef.current;
 
     const isNewDataset = renderedDatasetKeyRef.current !== datasetKey;
+    const isModeOnlySwitch =
+      lastDatasetKeyRef.current !== '' &&
+      lastDatasetKeyRef.current.split('|').slice(0, 3).join('|') === `${symbol}|${timeframe}|${seriesRevision}` &&
+      lastDatasetKeyRef.current !== datasetKey;
 
     const isFullReset =
       isNewDataset ||
       lastDatasetKeyRef.current !== datasetKey ||
       lastCandleCountRef.current === 0 ||
-      candles.length < lastCandleCountRef.current ||
-      candles.length - lastCandleCountRef.current > 1 ||
+      displayBars.length < lastCandleCountRef.current ||
+      displayBars.length - lastCandleCountRef.current > 1 ||
       latestBar.time < lastBarTimeRef.current ||
       isHistoryPrepended;
 
     if (isFullReset) {
       candleSeries.setData(
-        candles.map((c) => ({
+        displayBars.map((c) => ({
           time: c.time as Time,
           open: c.open,
           high: c.high,
@@ -965,7 +1029,13 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
           close: c.close,
         }))
       );
-      if (isNewDataset && !isHistoryPrepended) {
+      lineSeries?.setData(
+        candles.map((c) => ({
+          time: c.time as Time,
+          value: c.close,
+        }))
+      );
+      if (isNewDataset && !isHistoryPrepended && !isModeOnlySwitch) {
         const snapToCurrent = () => {
           const activeChart = chartRef.current;
           const liveData = candlesRef.current;
@@ -997,14 +1067,19 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         low: latestBar.low,
         close: latestBar.close,
       });
+      const rawLatest = candles[candles.length - 1];
+      lineSeries?.update({
+        time: rawLatest.time as Time,
+        value: rawLatest.close,
+      });
     }
 
-    lastCandleCountRef.current = candles.length;
+    lastCandleCountRef.current = displayBars.length;
     lastFirstBarTimeRef.current = firstBar.time;
     lastBarTimeRef.current = latestBar.time;
     syncNavState();
     scheduleDeleteBadgeSync();
-  }, [candles, symbol, timeframe, seriesRevision, compact, syncNavState, scheduleDeleteBadgeSync]);
+  }, [candles, symbol, timeframe, seriesRevision, chartType, compact, syncNavState, scheduleDeleteBadgeSync]);
 
   // 4. Sync Technical Indicators (Overlays on Pane 0 + Dynamic Oscillator Panes)
   useEffect(() => {
@@ -1310,20 +1385,34 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
     markersPlugin.setMarkers(customOverlays.markers);
   }, [customOverlays]);
 
-  // 6. Sync Custom Drawing Primitive state & overlay zones
+  // 6. Sync Custom Drawing Primitive state, chart type renderer & overlay zones/profiles
   useEffect(() => {
     primitiveRef.current?.setState({
       drawings,
       draftDrawing,
       selectedId: selectedDrawingId,
       customZones: customOverlays.zones,
+      customVolumeProfiles: customOverlays.volumeProfiles,
+      chartType,
       candles,
       granularitySec,
       precision,
       instrument,
     });
     scheduleDeleteBadgeSync();
-  }, [drawings, draftDrawing, selectedDrawingId, customOverlays.zones, candles, granularitySec, precision, instrument, scheduleDeleteBadgeSync]);
+  }, [
+    drawings,
+    draftDrawing,
+    selectedDrawingId,
+    customOverlays.zones,
+    customOverlays.volumeProfiles,
+    chartType,
+    candles,
+    granularitySec,
+    precision,
+    instrument,
+    scheduleDeleteBadgeSync,
+  ]);
 
   // Helper: convert pointer client coords into price/time anchor (with optional edge clamping during active drags)
   const coordsToAnchor = useCallback((clientX: number, clientY: number, clampToPane = false): {
@@ -1476,7 +1565,12 @@ export const ChartCanvas = forwardRef<ChartCanvasHandle, ChartCanvasProps>(({
         symbol,
         tool: activeTool,
         points: [anchor, anchor],
-        color: activeTool === 'fib_retracement' || activeTool === 'fib_extension' ? '#eab308' : '#3b82f6',
+        color:
+          activeTool === 'fib_retracement' || activeTool === 'fib_extension'
+            ? '#eab308'
+            : activeTool === 'volume_profile'
+              ? '#06b6d4'
+              : '#3b82f6',
         lineWidth: 2,
         lineStyle: 'solid',
         fillOpacity: activeTool === 'rectangle' ? 0.14 : undefined,

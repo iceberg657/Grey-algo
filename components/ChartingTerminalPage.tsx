@@ -19,6 +19,10 @@ import {
   Lock,
   LayoutGrid,
   Crosshair,
+  CandlestickChart,
+  Check,
+  SlidersHorizontal,
+  ChevronUp,
 } from 'lucide-react';
 import {
   fetchBinanceCryptoCatalogue,
@@ -48,6 +52,7 @@ import {
 import { detectRealVolumeAvailability } from '../utils/analyticsFoundation';
 import { computeGreyAlphaCustomOverlays } from '../utils/chartCustomIndicators';
 import { buildStructuredChartContext } from '../utils/chartContextBuilder';
+import { CHART_TYPE_OPTIONS, getChartTypeMeta, resolveChartType } from '../utils/chartSeriesTransforms';
 import { computePositionMetrics } from '../utils/positionSizingMath';
 import {
   computeBacktestStats,
@@ -396,6 +401,27 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
   const [activePaneIndex, setActivePaneIndex] = useState<number>(0);
   const [layoutMenuOpen, setLayoutMenuOpen] = useState<boolean>(false);
   const layoutPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [chartTypeMenuOpen, setChartTypeMenuOpen] = useState<boolean>(false);
+  const chartTypePopoverRef = useRef<HTMLDivElement | null>(null);
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem('greyalpha_desktop_tools_drawer_open') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const toggleToolsDrawer = useCallback(() => {
+    setToolsDrawerOpen((prev) => {
+      const next = !prev;
+      setChartTypeMenuOpen(false);
+      setLayoutMenuOpen(false);
+      try {
+        localStorage.setItem('greyalpha_desktop_tools_drawer_open', String(next));
+      } catch {}
+      return next;
+    });
+  }, []);
   const secondaryCaptureRefs = useRef<Record<number, (() => ChartVisualFrame | null) | null>>({});
 
   // Instrument Search Popover
@@ -410,6 +436,9 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       }
       if (layoutPopoverRef.current && !layoutPopoverRef.current.contains(e.target as Node)) {
         setLayoutMenuOpen(false);
+      }
+      if (chartTypePopoverRef.current && !chartTypePopoverRef.current.contains(e.target as Node)) {
+        setChartTypeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -458,6 +487,7 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
       b: 'rectangle',
       f: 'fib_retracement',
       e: 'fib_extension',
+      w: 'volume_profile',
       x: 'text',
       p: 'price_label',
     };
@@ -1396,191 +1426,45 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           })}
         </div>
 
-        {/* Right: History, Bar Replay, Indicators, Settings, Theme, Fullscreen, AI Toggle */}
+        {/* Right: Settings & Tools drawer toggle, Theme, Info, Fullscreen, AI Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {provider === 'oanda' && hasMoreHistory && !replayActive && (
-            <button
-              type="button"
-              onClick={handleLoadOlderHistory}
-              disabled={loadingOlderHistory}
-              title={isCryptoBinanceActive ? 'Load earlier historical candles (Binance Public API)' : 'Load earlier historical candles (up to 5+ years OANDA history)'}
-              className={`hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300'} border text-[11px] font-mono cursor-pointer whitespace-nowrap`}
-            >
-              <Database size={12} className={loadingOlderHistory ? 'animate-pulse text-blue-500' : (isLight ? 'text-slate-500' : 'text-slate-400')} />
-              <span>{loadingOlderHistory ? 'Loading...' : '+History'}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={replayActive ? exitReplayMode : enterReplayMode}
-            disabled={!replayActive && candles.length < 10}
-            title="Historical Bar Replay & Backtesting"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
-              replayActive
-                ? isLight ? 'bg-amber-100 border-amber-300 text-amber-800 hover:bg-amber-200' : 'bg-amber-500/20 border-amber-500/50 text-amber-300 hover:bg-amber-500/30'
-                : isLight
-                  ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 disabled:opacity-40'
-                  : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200 disabled:opacity-40'
-            }`}
-          >
-            <History size={14} className={replayActive ? (isLight ? 'text-amber-700' : 'text-amber-300') : 'text-blue-500'} />
-            <span>{replayActive ? 'Replay On' : 'Bar Replay'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowIndicatorModal(true)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'} border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap`}
-          >
-            <Activity size={14} className="text-blue-500" />
-            <span>Indicators</span>
-          </button>
-
-          {/* Multi-Chart Layout Selector (up to 4 charts side by side) */}
-          <div className="relative shrink-0" ref={layoutPopoverRef}>
-            <button
-              type="button"
-              onClick={() => setLayoutMenuOpen((o) => !o)}
-              title="Multi-chart layout (up to 4 charts)"
-              aria-label="Multi-chart layout"
-              aria-expanded={layoutMenuOpen}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
-                isMultiChart
-                  ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-400'
-                  : isLight
-                    ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
-                    : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
-              }`}
-            >
-              <LayoutGrid size={14} className={isMultiChart ? 'text-blue-500' : (isLight ? 'text-slate-600' : 'text-slate-400')} />
-              <span className="font-mono tabular-nums">{getMultiChartPaneCount(layout)}</span>
-            </button>
-
-            {layoutMenuOpen && (
-              <div
-                className={`absolute right-0 top-10 w-56 rounded-xl border p-1.5 z-50 shadow-2xl ${
-                  isLight
-                    ? 'bg-white border-slate-300 text-slate-900'
-                    : 'bg-[#0d1320] border-slate-700/90 text-slate-100'
+          {(() => {
+            const hasActiveToolState =
+              replayActive ||
+              isMultiChart ||
+              resolveChartType(prefs.appearance.chartType) !== 'candles';
+            return (
+              <button
+                type="button"
+                onClick={toggleToolsDrawer}
+                aria-expanded={toolsDrawerOpen}
+                aria-controls="desktop-settings-tools-drawer"
+                title={toolsDrawerOpen ? 'Collapse Settings & Tools drawer' : 'Expand Settings & Tools drawer'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  toolsDrawerOpen || hasActiveToolState
+                    ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-400'
+                    : isLight
+                      ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700'
+                      : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
                 }`}
               >
-                <div className={`px-2 py-1 text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                  Chart layout
-                </div>
-                {(
-                  [
-                    { id: '1' as MultiChartLayout, label: 'Single chart', count: '1' },
-                    { id: '2h' as MultiChartLayout, label: '2 side by side', count: '2' },
-                    { id: '2v' as MultiChartLayout, label: '2 stacked', count: '2' },
-                    { id: '3' as MultiChartLayout, label: '3 charts', count: '3' },
-                    { id: '4' as MultiChartLayout, label: '4 charts (2×2)', count: '4' },
-                  ]
-                ).map((opt) => {
-                  const selected = layout === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => handleSelectLayout(opt.id)}
-                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
-                        selected
-                          ? isLight
-                            ? 'bg-blue-50 text-blue-700'
-                            : 'bg-blue-600/20 text-blue-300'
-                          : isLight
-                            ? 'hover:bg-slate-100 text-slate-700'
-                            : 'hover:bg-slate-800/80 text-slate-200'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 whitespace-nowrap">
-                        <svg width="20" height="14" viewBox="0 0 20 14" aria-hidden="true" className="shrink-0">
-                          {opt.id === '1' && (
-                            <rect x="1" y="1" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-                          )}
-                          {opt.id === '2h' && (
-                            <>
-                              <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="11" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                            </>
-                          )}
-                          {opt.id === '2v' && (
-                            <>
-                              <rect x="1" y="1" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="1" y="8" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                            </>
-                          )}
-                          {opt.id === '3' && (
-                            <>
-                              <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                            </>
-                          )}
-                          {opt.id === '4' && (
-                            <>
-                              <rect x="1" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="1" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                              <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                            </>
-                          )}
-                        </svg>
-                        <span>{opt.label}</span>
-                      </span>
-                      <span className={`font-mono tabular-nums text-[11px] ${selected ? '' : 'text-slate-400'}`}>
-                        {opt.count}
-                      </span>
-                    </button>
-                  );
-                })}
-                <div className={`mt-1 pt-1.5 border-t ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
-                  <button
-                    type="button"
-                    onClick={handleToggleSyncCrosshair}
-                    className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
-                      syncCrosshair
-                        ? isLight
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'bg-blue-600/20 text-blue-300'
-                        : isLight
-                          ? 'hover:bg-slate-100 text-slate-700'
-                          : 'hover:bg-slate-800/80 text-slate-200'
+                <SlidersHorizontal size={14} className="shrink-0" />
+                <span>Settings &amp; Tools</span>
+                {hasActiveToolState && !toolsDrawerOpen && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      replayActive ? 'bg-amber-400' : 'bg-blue-500'
                     }`}
-                  >
-                    <span className="flex items-center gap-2 whitespace-nowrap">
-                      <Crosshair size={13} className={syncCrosshair ? 'text-blue-500' : 'text-slate-400'} />
-                      <span>Sync crosshair</span>
-                    </span>
-                    <span
-                      className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                        syncCrosshair
-                          ? 'bg-blue-600 text-white'
-                          : isLight
-                            ? 'bg-slate-200 text-slate-600'
-                            : 'bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {syncCrosshair ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                  <div className={`px-2 pt-1.5 pb-0.5 text-[10px] leading-snug ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                    Theme, indicators, and per-symbol drawings sync across panes.
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowSettingsModal(true)}
-            className={`p-2 rounded-lg ${isLight ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-700 hover:text-slate-900' : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'} border cursor-pointer transition-colors`}
-            title="Chart Settings"
-            aria-label="Chart Settings"
-          >
-            <Sliders size={14} />
-          </button>
+                  />
+                )}
+                {toolsDrawerOpen ? (
+                  <ChevronUp size={13} className="opacity-75 shrink-0" />
+                ) : (
+                  <ChevronDown size={13} className="opacity-75 shrink-0" />
+                )}
+              </button>
+            );
+          })()}
 
           {/* Theme Selector Toggle Button */}
           <ThemeToggleButton />
@@ -1628,6 +1512,314 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           )}
         </div>
       </header>
+      )}
+
+      {/* Desktop Expandable / Collapsible Settings & Tools Drawer */}
+      {!isMobileViewport && toolsDrawerOpen && (
+        <div
+          id="desktop-settings-tools-drawer"
+          role="region"
+          aria-label="Settings and Tools Drawer"
+          className={`shrink-0 border-b px-3 py-2 flex items-center justify-between gap-3 z-30 transition-colors ${
+            isLight
+              ? 'bg-slate-50 border-slate-200 text-slate-800'
+              : 'bg-[#0a0f1a] border-slate-800/80 text-slate-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className={`text-[10px] font-bold uppercase tracking-wider pr-2 border-r whitespace-nowrap ${
+                isLight ? 'text-slate-500 border-slate-300' : 'text-slate-400 border-slate-700'
+              }`}
+            >
+              Settings &amp; Tools
+            </span>
+
+            {/* Bar Replay */}
+            <button
+              type="button"
+              onClick={replayActive ? exitReplayMode : enterReplayMode}
+              disabled={!replayActive && candles.length < 10}
+              title="Historical Bar Replay & Backtesting"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                replayActive
+                  ? isLight ? 'bg-amber-100 border-amber-300 text-amber-800 hover:bg-amber-200' : 'bg-amber-500/20 border-amber-500/50 text-amber-300 hover:bg-amber-500/30'
+                  : isLight
+                    ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700 disabled:opacity-40'
+                    : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200 disabled:opacity-40'
+              }`}
+            >
+              <History size={14} className={replayActive ? (isLight ? 'text-amber-700' : 'text-amber-300') : 'text-blue-500'} />
+              <span>{replayActive ? 'Replay On' : 'Bar Replay'}</span>
+            </button>
+
+            {/* Candles / Chart Type Dropdown */}
+            <div className="relative shrink-0" ref={chartTypePopoverRef}>
+              <button
+                type="button"
+                onClick={() => setChartTypeMenuOpen((o) => !o)}
+                title="Change chart type"
+                aria-label="Chart type"
+                aria-expanded={chartTypeMenuOpen}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  resolveChartType(prefs.appearance.chartType) !== 'candles'
+                    ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-400'
+                    : isLight
+                      ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                      : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
+                }`}
+              >
+                <CandlestickChart size={14} className="text-blue-500 shrink-0" />
+                <span>{getChartTypeMeta(resolveChartType(prefs.appearance.chartType)).shortLabel}</span>
+                <ChevronDown size={12} className="opacity-70 shrink-0" />
+              </button>
+
+              {chartTypeMenuOpen && (
+                <div
+                  className={`absolute left-0 top-10 w-64 rounded-xl border p-1.5 z-50 shadow-2xl ${
+                    isLight
+                      ? 'bg-white border-slate-300 text-slate-900'
+                      : 'bg-[#0d1320] border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <div className={`px-2 py-1 text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Chart type
+                  </div>
+                  {CHART_TYPE_OPTIONS.map((opt) => {
+                    const active = resolveChartType(prefs.appearance.chartType) === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setPrefs((p) => ({
+                            ...p,
+                            appearance: { ...p.appearance, chartType: opt.id },
+                          }));
+                          setChartTypeMenuOpen(false);
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 text-left cursor-pointer transition-colors ${
+                          active
+                            ? isLight
+                              ? 'bg-blue-50 text-blue-700'
+                              : 'bg-blue-600/20 text-blue-300'
+                            : isLight
+                              ? 'hover:bg-slate-100 text-slate-700'
+                              : 'hover:bg-slate-800/80 text-slate-200'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold leading-tight">{opt.label}</div>
+                          <div className={`text-[10px] leading-snug mt-0.5 ${active ? 'opacity-80' : isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                            {opt.description}
+                          </div>
+                        </div>
+                        {active && <Check size={14} className="shrink-0 mt-0.5" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Indicators */}
+            <button
+              type="button"
+              onClick={() => setShowIndicatorModal(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                isLight
+                  ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                  : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
+              }`}
+            >
+              <Activity size={14} className="text-blue-500" />
+              <span>Indicators</span>
+            </button>
+
+            {/* Multi-Chart Layout */}
+            <div className="relative shrink-0" ref={layoutPopoverRef}>
+              <button
+                type="button"
+                onClick={() => setLayoutMenuOpen((o) => !o)}
+                title="Multi-chart layout (up to 4 charts)"
+                aria-label="Multi-chart layout"
+                aria-expanded={layoutMenuOpen}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                  isMultiChart
+                    ? 'bg-blue-600/15 border-blue-500/50 text-blue-600 dark:text-blue-400'
+                    : isLight
+                      ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                      : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200'
+                }`}
+              >
+                <LayoutGrid size={14} className={isMultiChart ? 'text-blue-500' : (isLight ? 'text-slate-600' : 'text-slate-400')} />
+                <span>Layout</span>
+                <span className="font-mono tabular-nums opacity-80">{getMultiChartPaneCount(layout)}</span>
+                <ChevronDown size={12} className="opacity-70 shrink-0" />
+              </button>
+
+              {layoutMenuOpen && (
+                <div
+                  className={`absolute left-0 top-10 w-56 rounded-xl border p-1.5 z-50 shadow-2xl ${
+                    isLight
+                      ? 'bg-white border-slate-300 text-slate-900'
+                      : 'bg-[#0d1320] border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <div className={`px-2 py-1 text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Chart layout
+                  </div>
+                  {(
+                    [
+                      { id: '1' as MultiChartLayout, label: 'Single chart', count: '1' },
+                      { id: '2h' as MultiChartLayout, label: '2 side by side', count: '2' },
+                      { id: '2v' as MultiChartLayout, label: '2 stacked', count: '2' },
+                      { id: '3' as MultiChartLayout, label: '3 charts', count: '3' },
+                      { id: '4' as MultiChartLayout, label: '4 charts (2×2)', count: '4' },
+                    ]
+                  ).map((opt) => {
+                    const selected = layout === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleSelectLayout(opt.id)}
+                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
+                          selected
+                            ? isLight
+                              ? 'bg-blue-50 text-blue-700'
+                              : 'bg-blue-600/20 text-blue-300'
+                            : isLight
+                              ? 'hover:bg-slate-100 text-slate-700'
+                              : 'hover:bg-slate-800/80 text-slate-200'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 whitespace-nowrap">
+                          <svg width="20" height="14" viewBox="0 0 20 14" aria-hidden="true" className="shrink-0">
+                            {opt.id === '1' && (
+                              <rect x="1" y="1" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                            )}
+                            {opt.id === '2h' && (
+                              <>
+                                <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="11" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              </>
+                            )}
+                            {opt.id === '2v' && (
+                              <>
+                                <rect x="1" y="1" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="1" y="8" width="18" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              </>
+                            )}
+                            {opt.id === '3' && (
+                              <>
+                                <rect x="1" y="1" width="8" height="12" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              </>
+                            )}
+                            {opt.id === '4' && (
+                              <>
+                                <rect x="1" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="11" y="1" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="1" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                                <rect x="11" y="8" width="8" height="5" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                              </>
+                            )}
+                          </svg>
+                          <span>{opt.label}</span>
+                        </span>
+                        <span className={`font-mono tabular-nums text-[11px] ${selected ? '' : 'text-slate-400'}`}>
+                          {opt.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  <div className={`mt-1 pt-1.5 border-t ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+                    <button
+                      type="button"
+                      onClick={handleToggleSyncCrosshair}
+                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors ${
+                        syncCrosshair
+                          ? isLight
+                            ? 'bg-blue-50 text-blue-700'
+                            : 'bg-blue-600/20 text-blue-300'
+                          : isLight
+                            ? 'hover:bg-slate-100 text-slate-700'
+                            : 'hover:bg-slate-800/80 text-slate-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 whitespace-nowrap">
+                        <Crosshair size={13} className={syncCrosshair ? 'text-blue-500' : 'text-slate-400'} />
+                        <span>Sync crosshair</span>
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          syncCrosshair
+                            ? 'bg-blue-600 text-white'
+                            : isLight
+                              ? 'bg-slate-200 text-slate-600'
+                              : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {syncCrosshair ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                    <div className={`px-2 pt-1.5 pb-0.5 text-[10px] leading-snug ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                      Theme, indicators, and per-symbol drawings sync across panes.
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Chart Settings */}
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                isLight
+                  ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700 hover:text-slate-900'
+                  : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-200 hover:text-white'
+              }`}
+              title="Chart Settings"
+            >
+              <Sliders size={14} className="text-blue-500" />
+              <span>Chart Settings</span>
+            </button>
+
+            {provider === 'oanda' && hasMoreHistory && !replayActive && (
+              <button
+                type="button"
+                onClick={handleLoadOlderHistory}
+                disabled={loadingOlderHistory}
+                title={isCryptoBinanceActive ? 'Load earlier historical candles (Binance Public API)' : 'Load earlier historical candles (up to 5+ years OANDA history)'}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono cursor-pointer whitespace-nowrap ${
+                  isLight
+                    ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                    : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-300'
+                }`}
+              >
+                <Database size={12} className={loadingOlderHistory ? 'animate-pulse text-blue-500' : (isLight ? 'text-slate-500' : 'text-slate-400')} />
+                <span>{loadingOlderHistory ? 'Loading...' : '+History'}</span>
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleToolsDrawer}
+            title="Collapse Settings & Tools drawer"
+            aria-label="Collapse Settings and Tools drawer"
+            className={`p-1.5 rounded-lg border cursor-pointer transition-colors shrink-0 ${
+              isLight
+                ? 'bg-white hover:bg-slate-200 border-slate-300 text-slate-600'
+                : 'bg-[#0e1526] hover:bg-slate-800 border-slate-800 text-slate-400 hover:text-white'
+            }`}
+          >
+            <ChevronUp size={14} />
+          </button>
+        </div>
       )}
 
       {/* Main Workspace Flex Row */}
@@ -1973,6 +2165,13 @@ export const ChartingTerminalPage: React.FC<ChartingTerminalPageProps> = ({
           candles={displayedCandles}
           indicators={prefs.indicators}
           customTelemetry={customOverlays.telemetry}
+          chartType={resolveChartType(prefs.appearance.chartType)}
+          onSelectChartType={(nextType) =>
+            setPrefs((p) => ({
+              ...p,
+              appearance: { ...p.appearance, chartType: nextType },
+            }))
+          }
           onBack={onBack}
           onSelectSymbol={(nextSymbol) => setPrefs((p) => ({ ...p, symbol: nextSymbol }))}
           onSelectTimeframe={(nextTf) => setPrefs((p) => ({ ...p, timeframe: nextTf }))}

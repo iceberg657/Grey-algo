@@ -25,11 +25,13 @@ import {
   type ChartInstrumentSpec,
   type ChartMarketProvider,
   type ChartTimeframeId,
+  type ChartTypeId,
   type DrawingToolType,
   type GreyAlphaIndicatorTelemetry,
   type MultiChartLayout,
   type TechnicalIndicatorConfig,
 } from '../../types/charting';
+import { CHART_TYPE_OPTIONS, resolveChartType } from '../../utils/chartSeriesTransforms';
 import { ThemeToggleButton } from '../ThemeToggleButton';
 import { TOOL_ITEMS } from './DrawingToolbar';
 import { IndicatorLegendChips } from './IndicatorLegendChips';
@@ -61,6 +63,8 @@ interface MobileChartControlsProps {
   candles?: ChartCandle[];
   indicators?: TechnicalIndicatorConfig[];
   customTelemetry?: GreyAlphaIndicatorTelemetry[];
+  chartType?: ChartTypeId;
+  onSelectChartType?: (chartType: ChartTypeId) => void;
   onBack: () => void;
   onSelectSymbol: (symbol: string) => void;
   onSelectTimeframe: (tf: ChartTimeframeId) => void;
@@ -113,6 +117,8 @@ export const MobileChartControls: React.FC<MobileChartControlsProps> = ({
   candles = [],
   indicators = [],
   customTelemetry = [],
+  chartType = 'candles',
+  onSelectChartType,
   onBack,
   onSelectSymbol,
   onSelectTimeframe,
@@ -730,6 +736,32 @@ export const MobileChartControls: React.FC<MobileChartControlsProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Chart Type */}
+                {onSelectChartType && (
+                  <div className="space-y-2">
+                    <div className={`text-xs font-semibold ${mutedText}`}>Chart Type</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {CHART_TYPE_OPTIONS.map((opt) => {
+                        const active = resolveChartType(chartType) === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onSelectChartType(opt.id)}
+                            className={`min-h-[40px] px-2.5 rounded-xl border text-xs font-semibold transition-colors ${
+                              active
+                                ? 'bg-blue-600 border-blue-500 text-white'
+                                : rowSurface
+                            }`}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Tools & Settings Actions */}
                 <div className="grid grid-cols-2 gap-2">

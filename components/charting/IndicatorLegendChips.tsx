@@ -117,6 +117,14 @@ export const IndicatorLegendChips: React.FC<IndicatorLegendChipsProps> = ({
           priceText = fmt(m.poc);
           break;
         }
+        case 'auto_fib': {
+          label = 'Auto Fib';
+          color = m.direction === 'DOWN' ? '#f59e0b' : '#eab308';
+          const gp = fmt(m.goldenPocket618);
+          priceText = gp ? `GP ${gp}` : null;
+          tooltip = m.direction === 'DOWN' ? 'Auto Fib (High → Low)' : 'Auto Fib (Low → High)';
+          break;
+        }
         case 'sniper_signals': {
           label = 'Sniper Signals';
           priceText = fmt(m.primaryPrice);
