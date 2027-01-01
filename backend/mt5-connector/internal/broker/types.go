@@ -383,13 +383,13 @@ const (
 
 // ExecutionReport is the normalized result of a submitted trade lifecycle operation.
 type ExecutionReport struct {
-	IdempotencyKey string          `json:"idempotencyKey"`
-	Status         ExecutionStatus `json:"status"`
-	BrokerRetcode  int             `json:"brokerRetcode,omitempty"`
-	BrokerCodeText string          `json:"brokerCodeText,omitempty"`
-	OrderID        string          `json:"orderId,omitempty"`
-	DealID         string          `json:"dealId,omitempty"`
-	PositionID     string          `json:"positionId,omitempty"`
+	IdempotencyKey  string          `json:"idempotencyKey"`
+	Status          ExecutionStatus `json:"status"`
+	BrokerRetcode   int             `json:"brokerRetcode,omitempty"`
+	BrokerCodeText  string          `json:"brokerCodeText,omitempty"`
+	OrderID         string          `json:"orderId,omitempty"`
+	DealID          string          `json:"dealId,omitempty"`
+	PositionID      string          `json:"positionId,omitempty"`
 	Symbol          string          `json:"symbol,omitempty"`
 	Volume          float64         `json:"volume,omitempty"`
 	RequestedVolume float64         `json:"requestedVolume,omitempty"`

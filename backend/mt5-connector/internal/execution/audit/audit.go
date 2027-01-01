@@ -59,23 +59,23 @@ const (
 
 // LedgerEvent is an immutable, append-only state transition record.
 type LedgerEvent struct {
-	Sequence       int64          `json:"sequence"`
-	Timestamp      time.Time      `json:"timestamp"`
-	OwnerUID       string         `json:"ownerUid"`
-	SessionID      string         `json:"sessionId"`
-	BrokerID       string         `json:"brokerId"`
-	Server         string         `json:"server"`
-	AccountMasked  string         `json:"accountMasked,omitempty"`
-	IdempotencyKey string         `json:"idempotencyKey"`
-	Operation      OperationType  `json:"operation"`
-	FromState      ExecutionState `json:"fromState,omitempty"`
-	ToState        ExecutionState `json:"toState"`
-	OrderID        string         `json:"orderId,omitempty"`
-	PositionID     string         `json:"positionId,omitempty"`
-	DealID         string         `json:"dealId,omitempty"`
-	Symbol         string         `json:"symbol,omitempty"`
-	Volume         float64        `json:"volume,omitempty"`
-	Price          float64        `json:"price,omitempty"`
+	Sequence          int64          `json:"sequence"`
+	Timestamp         time.Time      `json:"timestamp"`
+	OwnerUID          string         `json:"ownerUid"`
+	SessionID         string         `json:"sessionId"`
+	BrokerID          string         `json:"brokerId"`
+	Server            string         `json:"server"`
+	AccountMasked     string         `json:"accountMasked,omitempty"`
+	IdempotencyKey    string         `json:"idempotencyKey"`
+	Operation         OperationType  `json:"operation"`
+	FromState         ExecutionState `json:"fromState,omitempty"`
+	ToState           ExecutionState `json:"toState"`
+	OrderID           string         `json:"orderId,omitempty"`
+	PositionID        string         `json:"positionId,omitempty"`
+	DealID            string         `json:"dealId,omitempty"`
+	Symbol            string         `json:"symbol,omitempty"`
+	Volume            float64        `json:"volume,omitempty"`
+	Price             float64        `json:"price,omitempty"`
 	BrokerRetcode     int            `json:"brokerRetcode,omitempty"`
 	AttributionSource string         `json:"attributionSource,omitempty"`
 	HeuristicMatch    bool           `json:"heuristicMatch,omitempty"`
@@ -85,29 +85,29 @@ type LedgerEvent struct {
 // ExecutionRecord holds full durable execution state so ambiguous or crashed operations
 // can be reconciled cleanly across connector restarts without guessing or retrying.
 type ExecutionRecord struct {
-	IdempotencyKey string           `json:"idempotencyKey"`
-	RequestHash    string           `json:"requestHash"`
-	OwnerUID       string           `json:"ownerUid"`
-	SessionID      string           `json:"sessionId"`
-	BrokerID       string           `json:"brokerId"`
-	Server         string           `json:"server"`
-	AccountKey     string           `json:"accountKey"`
-	AccountMasked  string           `json:"accountMasked,omitempty"`
-	Operation      OperationType    `json:"operation"`
-	State          ExecutionState   `json:"state"`
-	Symbol         string           `json:"symbol"`
-	Side           broker.OrderSide `json:"side,omitempty"`
-	OrderType      broker.OrderType `json:"orderType,omitempty"`
-	Volume         float64          `json:"volume,omitempty"`
-	RequestedPrice float64          `json:"requestedPrice,omitempty"`
-	SL             *float64         `json:"sl,omitempty"`
-	TP             *float64         `json:"tp,omitempty"`
-	SLDisposition  string           `json:"slDisposition,omitempty"`
-	TPDisposition  string           `json:"tpDisposition,omitempty"`
-	TargetTicket   int64            `json:"targetTicket,omitempty"`
-	OrderID        string           `json:"orderId,omitempty"`
-	PositionID     string           `json:"positionId,omitempty"`
-	DealID         string           `json:"dealId,omitempty"`
+	IdempotencyKey    string           `json:"idempotencyKey"`
+	RequestHash       string           `json:"requestHash"`
+	OwnerUID          string           `json:"ownerUid"`
+	SessionID         string           `json:"sessionId"`
+	BrokerID          string           `json:"brokerId"`
+	Server            string           `json:"server"`
+	AccountKey        string           `json:"accountKey"`
+	AccountMasked     string           `json:"accountMasked,omitempty"`
+	Operation         OperationType    `json:"operation"`
+	State             ExecutionState   `json:"state"`
+	Symbol            string           `json:"symbol"`
+	Side              broker.OrderSide `json:"side,omitempty"`
+	OrderType         broker.OrderType `json:"orderType,omitempty"`
+	Volume            float64          `json:"volume,omitempty"`
+	RequestedPrice    float64          `json:"requestedPrice,omitempty"`
+	SL                *float64         `json:"sl,omitempty"`
+	TP                *float64         `json:"tp,omitempty"`
+	SLDisposition     string           `json:"slDisposition,omitempty"`
+	TPDisposition     string           `json:"tpDisposition,omitempty"`
+	TargetTicket      int64            `json:"targetTicket,omitempty"`
+	OrderID           string           `json:"orderId,omitempty"`
+	PositionID        string           `json:"positionId,omitempty"`
+	DealID            string           `json:"dealId,omitempty"`
 	FilledVolume      float64          `json:"filledVolume,omitempty"`
 	RequestedVolume   float64          `json:"requestedVolume,omitempty"`
 	RemainingVolume   float64          `json:"remainingVolume,omitempty"`
@@ -480,22 +480,22 @@ func (l *Ledger) appendEventLocked(rec ExecutionRecord, fromState, toState Execu
 		vol = rec.Volume
 	}
 	l.events = append(l.events, LedgerEvent{
-		Sequence:       l.nextSeq,
-		Timestamp:      time.Now().UTC(),
-		OwnerUID:       rec.OwnerUID,
-		SessionID:      rec.SessionID,
-		BrokerID:       rec.BrokerID,
-		Server:         rec.Server,
-		AccountMasked:  rec.AccountMasked,
-		IdempotencyKey: rec.IdempotencyKey,
-		Operation:      rec.Operation,
-		FromState:      fromState,
-		ToState:        toState,
-		OrderID:        rec.OrderID,
-		PositionID:     rec.PositionID,
-		DealID:         rec.DealID,
-		Symbol:         rec.Symbol,
-		Volume:         vol,
+		Sequence:          l.nextSeq,
+		Timestamp:         time.Now().UTC(),
+		OwnerUID:          rec.OwnerUID,
+		SessionID:         rec.SessionID,
+		BrokerID:          rec.BrokerID,
+		Server:            rec.Server,
+		AccountMasked:     rec.AccountMasked,
+		IdempotencyKey:    rec.IdempotencyKey,
+		Operation:         rec.Operation,
+		FromState:         fromState,
+		ToState:           toState,
+		OrderID:           rec.OrderID,
+		PositionID:        rec.PositionID,
+		DealID:            rec.DealID,
+		Symbol:            rec.Symbol,
+		Volume:            vol,
 		Price:             price,
 		BrokerRetcode:     rec.BrokerRetcode,
 		AttributionSource: rec.AttributionSource,

@@ -11,26 +11,26 @@ import (
 
 // Config holds runtime settings for the MT5 connector service.
 type Config struct {
-	Host                   string
-	Port                   int
-	InternalSecret         string
-	StateEncryptionKey     string
-	StateFilePath          string
-	ExecutionStateFilePath string
-	IsProduction           bool
-	DirectoryTTL           time.Duration
-	MaxDiscoveryCache      int
-	DefaultTimeout         time.Duration
-	LatencyConcurrency     int
-	LatencySampleTimeout   time.Duration
-	LatencyRequestTimeout  time.Duration
-	LatencyMaxEndpoints    int
-	SessionLeaseTTL        time.Duration // Configurable inactivity timeout (default 10 minutes)
-	SessionGracePeriod     time.Duration // Grace window for mobile suspension / transient loss (default 2 minutes)
-	TradingEnabled         bool          // Strictly false by default (explicit opt-in required)
-	DemoExecutionEnabled   bool          // Strictly false by default (explicit demo opt-in required)
-	TradingKillSwitch      bool          // Strictly true by default (fail-closed kill switch)
-	DemoExecutionAllowlist []string
+	Host                    string
+	Port                    int
+	InternalSecret          string
+	StateEncryptionKey      string
+	StateFilePath           string
+	ExecutionStateFilePath  string
+	IsProduction            bool
+	DirectoryTTL            time.Duration
+	MaxDiscoveryCache       int
+	DefaultTimeout          time.Duration
+	LatencyConcurrency      int
+	LatencySampleTimeout    time.Duration
+	LatencyRequestTimeout   time.Duration
+	LatencyMaxEndpoints     int
+	SessionLeaseTTL         time.Duration // Configurable inactivity timeout (default 10 minutes)
+	SessionGracePeriod      time.Duration // Grace window for mobile suspension / transient loss (default 2 minutes)
+	TradingEnabled          bool          // Strictly false by default (explicit opt-in required)
+	DemoExecutionEnabled    bool          // Strictly false by default (explicit demo opt-in required)
+	TradingKillSwitch       bool          // Strictly true by default (fail-closed kill switch)
+	DemoExecutionAllowlist  []string
 	MaxDemoOrderVolume      float64
 	ExecutionMaxQuoteAgeMs  int
 	BlockOnAmbiguousAccount bool
