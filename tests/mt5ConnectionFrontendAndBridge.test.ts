@@ -983,7 +983,7 @@ test('Express /api/trading/* bridge routes enforce safe defaults, auth, idempote
         return;
       }
 
-      if (req.method === 'DELETE' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/orders/9002/cancel') {
+      if (req.method === 'DELETE' && req.url === '/api/trading/sessions/sess_ftmo_demo_01/orders/9002') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'cancelled', orderId: '9002' }));
         return;
@@ -1031,7 +1031,7 @@ test('Express /api/trading/* bridge routes enforce safe defaults, auth, idempote
   app.post('/api/trading/sessions/:sessionId/orders', mockVerifyAuth, tightRateLimit, tradingSubmitOrderHandler);
   app.get('/api/trading/sessions/:sessionId/orders', mockVerifyAuth, tightRateLimit, tradingListPendingOrdersHandler);
   app.patch('/api/trading/sessions/:sessionId/orders/:ticket', mockVerifyAuth, tightRateLimit, tradingModifyPendingOrderHandler);
-  app.delete('/api/trading/sessions/:sessionId/orders/:ticket/cancel', mockVerifyAuth, tightRateLimit, tradingCancelPendingOrderHandler);
+  app.delete('/api/trading/sessions/:sessionId/orders/:ticket', mockVerifyAuth, tightRateLimit, tradingCancelPendingOrderHandler);
   app.get('/api/trading/sessions/:sessionId/positions', mockVerifyAuth, tightRateLimit, tradingListPositionsHandler);
   app.patch('/api/trading/sessions/:sessionId/positions/:ticket', mockVerifyAuth, tightRateLimit, tradingModifyPositionHandler);
   app.post('/api/trading/sessions/:sessionId/positions/:ticket/close', mockVerifyAuth, tightRateLimit, tradingClosePositionHandler);
@@ -1109,7 +1109,7 @@ test('Express /api/trading/* bridge routes enforce safe defaults, auth, idempote
     });
     assert.equal(closePos.status, 200);
 
-    const cancelOrd = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders/9002/cancel`, {
+    const cancelOrd = await fetch(`${baseUrl}/api/trading/sessions/sess_ftmo_demo_01/orders/9002`, {
       method: 'DELETE',
       headers: { Authorization: 'Bearer valid_uid_a', 'Idempotency-Key': 'idem-cancel-1' },
     });

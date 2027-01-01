@@ -129,8 +129,14 @@ func NewEngine(cfg *config.Config, ledgerPassphrase string) (*Engine, error) {
 	}
 	sw := kill_switch.New(cfg.TradingKillSwitch, "")
 	if cfg.TradingKillSwitch {
-		sw.Engage("configured TRADING_KILL_SWITCH=true")
+		sw.SetEnvLock(true, "configured TRADING_KILL_SWITCH=true")
+	} else {
+		sw.SetEnvLock(false, "")
+		if persisted, ok := ledger.KillSwitchState(); ok && persisted.Engaged {
+			sw.RestoreState(true, persisted.Reason, persisted.UpdatedAt)
+		}
 	}
+	sw.SetPersistHook(ledger.SetKillSwitchState)
 	maxAge := time.Duration(cfg.ExecutionMaxQuoteAgeMs) * time.Millisecond
 	if maxAge <= 0 {
 		maxAge = validator.DefaultMaxQuoteAge
@@ -192,6 +198,53 @@ func (e *Engine) Ledger() *audit.Ledger {
 		return nil
 	}
 	return e.ledger
+}
+
+// OperatorKillSwitchStatus returns the kill-switch and environment execution lock posture for operators.
+type OperatorKillSwitchStatus struct {
+	KillSwitch           kill_switch.Status `json:"killSwitch"`
+	TradingEnabled       bool               `json:"tradingEnabled"`
+	DemoExecutionEnabled bool               `json:"demoExecutionEnabled"`
+	EnvTradingKillSwitch bool               `json:"envTradingKillSwitch"`
+	CanReleaseRuntime    bool               `json:"canReleaseRuntime"`
+}
+
+// GetOperatorKillSwitchStatus returns current runtime and environment-level kill-switch restrictions.
+func (e *Engine) GetOperatorKillSwitchStatus() OperatorKillSwitchStatus {
+	if e == nil || e.cfg == nil {
+		return OperatorKillSwitchStatus{
+			KillSwitch: kill_switch.Status{Engaged: true, Reason: "engine unavailable (fail-closed)", UpdatedAt: time.Now().UTC()},
+		}
+	}
+	ks := e.killSwitch.Status()
+	return OperatorKillSwitchStatus{
+		KillSwitch:           ks,
+		TradingEnabled:       e.cfg.TradingEnabled,
+		DemoExecutionEnabled: e.cfg.DemoExecutionEnabled,
+		EnvTradingKillSwitch: e.cfg.TradingKillSwitch,
+		CanReleaseRuntime:    !e.cfg.TradingKillSwitch && !ks.EnvLocked,
+	}
+}
+
+// EngageKillSwitch immediately engages the kill switch in memory, drains in-flight dispatches,
+// and durably persists the state to the encrypted execution ledger. Never fails open.
+func (e *Engine) EngageKillSwitch(reason string) error {
+	if e == nil || e.killSwitch == nil {
+		return fmt.Errorf("%w: execution engine unavailable", broker.ErrKillSwitchActive)
+	}
+	return e.killSwitch.EngageChecked(reason)
+}
+
+// ReleaseKillSwitch disengages the runtime kill switch only when no environment lock is active
+// and durable persistence succeeds.
+func (e *Engine) ReleaseKillSwitch(reason string) error {
+	if e == nil || e.cfg == nil || e.killSwitch == nil {
+		return fmt.Errorf("%w: execution engine unavailable", broker.ErrKillSwitchActive)
+	}
+	if e.cfg.TradingKillSwitch {
+		return fmt.Errorf("%w: environment lock TRADING_KILL_SWITCH=true cannot be overridden at runtime", broker.ErrKillSwitchActive)
+	}
+	return e.killSwitch.ReleaseChecked(reason)
 }
 
 func (e *Engine) toGateIdentity(ctx SessionContext, acct broker.NormalizedAccount, adapter broker.BrokerAdapter) demo_gate.AccountIdentity {
@@ -428,6 +481,12 @@ func (e *Engine) SubmitOrder(ctx context.Context, sc SessionContext, adapter bro
 	}
 	if lockErr := e.GateCheck(); lockErr != nil {
 		return ExecutionOutcome{}, lockErr
+	}
+	if e.cfg.BlockOnAmbiguousAccount && e.ledger != nil {
+		unresolved := e.ledger.ListAmbiguousByOwnerAndAccount(sc.CallerOwnerUID, id.BrokerID, id.AccountID)
+		if len(unresolved) > 0 {
+			return ExecutionOutcome{}, fmt.Errorf("%w: account has %d unresolved ambiguous submission(s); reconcile before submitting new orders", broker.ErrAmbiguousOutcome, len(unresolved))
+		}
 	}
 
 	opType := audit.OpMarketOrder
@@ -1390,6 +1449,30 @@ func (e *Engine) Reconcile(ctx context.Context, sc SessionContext, adapter broke
 	return e.reconciler.ReconcileSession(ctx, sc.CallerOwnerUID, sc.SessionID, sc.BrokerID, sc.AccountID, adapter, since)
 }
 
+// LookupExecutionStatus performs a strictly read-only, owner-scoped lookup by idempotency key.
+// It never submits, retries, or modifies any broker order.
+func (e *Engine) LookupExecutionStatus(ownerUID, sessionID, idempotencyKey string) (audit.ExecutionRecord, bool, error) {
+	if e == nil || e.ledger == nil {
+		return audit.ExecutionRecord{}, false, errors.New("execution ledger unavailable")
+	}
+	owner := strings.TrimSpace(ownerUID)
+	key := strings.TrimSpace(idempotencyKey)
+	if owner == "" || key == "" {
+		return audit.ExecutionRecord{}, false, fmt.Errorf("%w: owner and idempotency key are required", broker.ErrInvalidOrder)
+	}
+	rec, ok := e.ledger.GetRecord(owner, key)
+	if !ok {
+		return audit.ExecutionRecord{}, false, nil
+	}
+	if rec.OwnerUID != owner {
+		return audit.ExecutionRecord{}, false, demo_gate.ErrOwnerForbidden
+	}
+	if sessionID != "" && rec.SessionID != "" && rec.SessionID != strings.TrimSpace(sessionID) {
+		return audit.ExecutionRecord{}, false, nil
+	}
+	return rec, true, nil
+}
+
 func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, report broker.ExecutionReport, callErr error) (ExecutionOutcome, error) {
 	if errors.Is(callErr, broker.ErrAmbiguousOutcome) || report.Status == broker.ExecutionStatusAmbiguous {
 		errMsg := "ambiguous broker response; manual or automatic reconciliation required before retry"
@@ -1438,9 +1521,33 @@ func (e *Engine) finalizeExecutionOutcome(ownerUID, idempotencyKey string, repor
 		er.OrderID = report.OrderID
 		er.DealID = report.DealID
 		er.PositionID = report.PositionID
-		if report.Volume > 0 && !math.IsNaN(report.Volume) {
-			er.FilledVolume = report.Volume
+		reqVol := report.RequestedVolume
+		if reqVol <= 0 || math.IsNaN(reqVol) {
+			reqVol = er.Volume
 		}
+		if reqVol > 0 && !math.IsNaN(reqVol) {
+			er.RequestedVolume = reqVol
+		}
+		filledVol := report.FilledVolume
+		if filledVol <= 0 || math.IsNaN(filledVol) {
+			filledVol = report.Volume
+		}
+		if filledVol > 0 && !math.IsNaN(filledVol) {
+			er.FilledVolume = filledVol
+		}
+		isPartial := report.PartialFill || report.Status == broker.ExecutionStatusPartial
+		if report.RemainingVolume > 0 && !math.IsNaN(report.RemainingVolume) {
+			er.RemainingVolume = report.RemainingVolume
+			isPartial = true
+		} else if isPartial && reqVol > 0 && filledVol > 0 && filledVol < reqVol {
+			er.RemainingVolume = reqVol - filledVol
+		} else if reqVol > 0 && filledVol > 0 && filledVol+1e-6 < reqVol {
+			er.RemainingVolume = reqVol - filledVol
+			isPartial = true
+		} else {
+			er.RemainingVolume = 0
+		}
+		er.PartialFill = isPartial
 		if report.Price > 0 && !math.IsNaN(report.Price) {
 			er.FilledPrice = report.Price
 		}

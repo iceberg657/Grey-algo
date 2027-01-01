@@ -997,6 +997,86 @@ export async function mt5SessionCandlesHandler(req: AuthenticatedRequest, res: R
 }
 
 const TICKET_RE = /^\d{1,20}$/;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+const MAX_TRADING_BODY_BYTES = 32 * 1024;
+const ALLOWED_SIDES = new Set(['buy', 'sell']);
+const ALLOWED_ORDER_TYPES = new Set([
+  'market',
+  'buy_limit',
+  'sell_limit',
+  'buy_stop',
+  'sell_stop',
+  'buy_stop_limit',
+  'sell_stop_limit',
+]);
+const ALLOWED_VOLUME_UNITS = new Set(['lots', 'units']);
+const ALLOWED_FILLING_MODES = new Set(['unknown', 'fok', 'ioc', 'return']);
+const ALLOWED_EXECUTION_MODES = new Set(['auto', 'market', 'instant', 'rest']);
+const ALLOWED_SIZING_MODES = new Set(['fixed', 'lots', 'units', 'percent_risk', 'risk_percent', 'auto']);
+
+const SUBMIT_ORDER_ALLOWLIST = new Set([
+  'idempotencyKey',
+  'sessionId',
+  'symbol',
+  'side',
+  'type',
+  'volume',
+  'volumeUnit',
+  'price',
+  'stopPrice',
+  'sl',
+  'tp',
+  'deviation',
+  'fillingMode',
+  'executionMode',
+  'magic',
+  'comment',
+  'expiresAt',
+  'createdAt',
+  'sizingMode',
+  'riskPercent',
+  'autoLotSize',
+]);
+
+const MODIFY_POSITION_ALLOWLIST = new Set([
+  'idempotencyKey',
+  'positionId',
+  'ticket',
+  'symbol',
+  'sl',
+  'tp',
+]);
+
+const CLOSE_POSITION_ALLOWLIST = new Set([
+  'idempotencyKey',
+  'positionId',
+  'ticket',
+  'symbol',
+  'volume',
+  'volumeUnit',
+  'deviation',
+  'fillingMode',
+  'comment',
+]);
+
+const MODIFY_ORDER_ALLOWLIST = new Set([
+  'idempotencyKey',
+  'orderId',
+  'ticket',
+  'symbol',
+  'price',
+  'stopPrice',
+  'sl',
+  'tp',
+  'expiresAt',
+]);
+
+const CANCEL_ORDER_ALLOWLIST = new Set([
+  'idempotencyKey',
+  'orderId',
+  'ticket',
+  'symbol',
+]);
 
 function parseTicketParam(req: AuthenticatedRequest): string | null {
   const raw = typeof req.params?.ticket === 'string' ? req.params.ticket.trim() : '';
@@ -1006,14 +1086,225 @@ function parseTicketParam(req: AuthenticatedRequest): string | null {
   return raw;
 }
 
-function extractIdempotencyKey(req: AuthenticatedRequest): string {
-  const fromBody = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
-  if (fromBody) return fromBody;
-  const fromHeader = req.headers?.['idempotency-key'];
-  if (typeof fromHeader === 'string' && fromHeader.trim()) {
-    return fromHeader.trim();
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteOptionalNumber(val: unknown): boolean {
+  return val === undefined || val === null || (typeof val === 'number' && Number.isFinite(val));
+}
+
+function isValidOptionalIsoDate(val: unknown): boolean {
+  if (val === undefined || val === null || val === '') return true;
+  if (typeof val !== 'string' || val.length > 64) return false;
+  return Number.isFinite(Date.parse(val));
+}
+
+function validateTradingBody(
+  body: unknown,
+  allowlist: Set<string>,
+  opts: { allowEmpty?: boolean; requireSymbol?: boolean } = {}
+): { ok: true; payload: Record<string, any> } | { ok: false; status: number; code: string; error: string } {
+  if (body === undefined || body === null) {
+    if (opts.allowEmpty) {
+      return { ok: true, payload: {} };
+    }
+    return { ok: false, status: 400, code: 'MALFORMED_JSON', error: 'A JSON object request body is required.' };
   }
-  return '';
+  if (!isPlainObject(body)) {
+    return { ok: false, status: 400, code: 'MALFORMED_JSON', error: 'Request body must be a JSON object.' };
+  }
+
+  const keys = Object.keys(body);
+  for (const key of keys) {
+    if (!allowlist.has(key)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'UNKNOWN_FIELD',
+        error: `Unsupported request field '${key}' is not allowed.`,
+      };
+    }
+  }
+
+  const payload: Record<string, any> = {};
+  for (const key of keys) {
+    payload[key] = body[key];
+  }
+
+  if (opts.requireSymbol) {
+    if (typeof payload.symbol !== 'string' || !MT5_SYMBOL_RE.test(payload.symbol.trim())) {
+      return { ok: false, status: 400, code: 'INVALID_SYMBOL', error: "Valid 'symbol' field is required." };
+    }
+    payload.symbol = payload.symbol.trim();
+  } else if (payload.symbol !== undefined && payload.symbol !== null && payload.symbol !== '') {
+    if (typeof payload.symbol !== 'string' || !MT5_SYMBOL_RE.test(payload.symbol.trim())) {
+      return { ok: false, status: 400, code: 'INVALID_SYMBOL', error: "Invalid 'symbol' format." };
+    }
+    payload.symbol = payload.symbol.trim();
+  }
+
+  if (payload.sessionId !== undefined && payload.sessionId !== null && payload.sessionId !== '') {
+    if (typeof payload.sessionId !== 'string' || !SESSION_ID_RE.test(payload.sessionId.trim())) {
+      return { ok: false, status: 400, code: 'INVALID_SESSION_ID', error: "Invalid 'sessionId' format." };
+    }
+    payload.sessionId = payload.sessionId.trim();
+  }
+
+  if (payload.idempotencyKey !== undefined && payload.idempotencyKey !== null && payload.idempotencyKey !== '') {
+    if (typeof payload.idempotencyKey !== 'string' || !IDEMPOTENCY_KEY_RE.test(payload.idempotencyKey.trim())) {
+      return { ok: false, status: 400, code: 'INVALID_IDEMPOTENCY_KEY', error: "Invalid 'idempotencyKey' format or length." };
+    }
+    payload.idempotencyKey = payload.idempotencyKey.trim();
+  }
+
+  if (payload.side !== undefined && payload.side !== null && payload.side !== '') {
+    const s = typeof payload.side === 'string' ? payload.side.trim().toLowerCase() : '';
+    if (!ALLOWED_SIDES.has(s)) {
+      return { ok: false, status: 400, code: 'INVALID_SIDE', error: "Field 'side' must be 'buy' or 'sell'." };
+    }
+    payload.side = s;
+  }
+
+  if (payload.type !== undefined && payload.type !== null && payload.type !== '') {
+    const t = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : '';
+    if (!ALLOWED_ORDER_TYPES.has(t)) {
+      return { ok: false, status: 400, code: 'INVALID_ORDER_TYPE', error: `Unsupported order type '${String(payload.type)}'.` };
+    }
+    payload.type = t;
+  }
+
+  if (payload.volumeUnit !== undefined && payload.volumeUnit !== null && payload.volumeUnit !== '') {
+    const u = typeof payload.volumeUnit === 'string' ? payload.volumeUnit.trim().toLowerCase() : '';
+    if (!ALLOWED_VOLUME_UNITS.has(u)) {
+      return { ok: false, status: 400, code: 'INVALID_VOLUME_UNIT', error: "Field 'volumeUnit' must be 'lots' or 'units'." };
+    }
+    payload.volumeUnit = u;
+  }
+
+  if (payload.fillingMode !== undefined && payload.fillingMode !== null && payload.fillingMode !== '') {
+    const f = typeof payload.fillingMode === 'string' ? payload.fillingMode.trim().toLowerCase() : '';
+    if (!ALLOWED_FILLING_MODES.has(f)) {
+      return { ok: false, status: 400, code: 'INVALID_FILLING_MODE', error: `Unsupported fillingMode '${String(payload.fillingMode)}'.` };
+    }
+    payload.fillingMode = f;
+  }
+
+  if (payload.executionMode !== undefined && payload.executionMode !== null && payload.executionMode !== '') {
+    const m = typeof payload.executionMode === 'string' ? payload.executionMode.trim().toLowerCase() : '';
+    if (!ALLOWED_EXECUTION_MODES.has(m)) {
+      return { ok: false, status: 400, code: 'INVALID_EXECUTION_MODE', error: `Unsupported executionMode '${String(payload.executionMode)}'.` };
+    }
+    payload.executionMode = m;
+  }
+
+  if (payload.sizingMode !== undefined && payload.sizingMode !== null && payload.sizingMode !== '') {
+    const sm = typeof payload.sizingMode === 'string' ? payload.sizingMode.trim().toLowerCase() : '';
+    if (!ALLOWED_SIZING_MODES.has(sm)) {
+      return { ok: false, status: 400, code: 'INVALID_SIZING_MODE', error: `Unsupported sizingMode '${String(payload.sizingMode)}'.` };
+    }
+    payload.sizingMode = sm;
+  }
+
+  for (const numField of ['volume', 'price', 'stopPrice', 'sl', 'tp', 'riskPercent']) {
+    if (!isFiniteOptionalNumber(payload[numField])) {
+      return { ok: false, status: 400, code: 'INVALID_NUMBER', error: `Field '${numField}' must be a finite number.` };
+    }
+  }
+
+  if (payload.deviation !== undefined && payload.deviation !== null) {
+    if (
+      typeof payload.deviation !== 'number' ||
+      !Number.isInteger(payload.deviation) ||
+      payload.deviation < 0 ||
+      payload.deviation > 500
+    ) {
+      return { ok: false, status: 400, code: 'INVALID_DEVIATION', error: "Field 'deviation' must be an integer between 0 and 500." };
+    }
+  }
+
+  if (payload.magic !== undefined && payload.magic !== null) {
+    if (typeof payload.magic !== 'number' || !Number.isSafeInteger(payload.magic) || payload.magic < 0) {
+      return { ok: false, status: 400, code: 'INVALID_MAGIC', error: "Field 'magic' must be a non-negative integer." };
+    }
+  }
+
+  if (payload.ticket !== undefined && payload.ticket !== null) {
+    if (typeof payload.ticket !== 'number' || !Number.isSafeInteger(payload.ticket) || payload.ticket <= 0) {
+      return { ok: false, status: 400, code: 'INVALID_TICKET', error: "Field 'ticket' must be a positive integer." };
+    }
+  }
+
+  if (payload.autoLotSize !== undefined && payload.autoLotSize !== null && typeof payload.autoLotSize !== 'boolean') {
+    return { ok: false, status: 400, code: 'INVALID_BOOLEAN', error: "Field 'autoLotSize' must be a boolean." };
+  }
+
+  for (const strField of ['comment', 'positionId', 'orderId']) {
+    if (payload[strField] !== undefined && payload[strField] !== null) {
+      if (typeof payload[strField] !== 'string' || payload[strField].length > 128) {
+        return { ok: false, status: 400, code: 'INVALID_STRING', error: `Field '${strField}' must be a string up to 128 characters.` };
+      }
+    }
+  }
+
+  if (!isValidOptionalIsoDate(payload.expiresAt)) {
+    return { ok: false, status: 400, code: 'INVALID_DATE', error: "Field 'expiresAt' must be a valid ISO-8601 timestamp." };
+  }
+  if (!isValidOptionalIsoDate(payload.createdAt)) {
+    return { ok: false, status: 400, code: 'INVALID_DATE', error: "Field 'createdAt' must be a valid ISO-8601 timestamp." };
+  }
+
+  const serializedLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (serializedLen > MAX_TRADING_BODY_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+      error: `Trading request payload exceeds the ${MAX_TRADING_BODY_BYTES}-byte limit.`,
+    };
+  }
+
+  return { ok: true, payload };
+}
+
+function resolveTradingIdempotencyKey(
+  req: AuthenticatedRequest
+): { ok: true; key: string } | { ok: false; status: number; code: string; error: string } {
+  const rawBodyVal = isPlainObject(req.body) ? req.body.idempotencyKey : undefined;
+  const fromBody = typeof rawBodyVal === 'string' ? rawBodyVal.trim() : '';
+  const rawHeader = req.headers?.['idempotency-key'];
+  const fromHeader = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+
+  if (fromBody && fromHeader && fromBody !== fromHeader) {
+    return {
+      ok: false,
+      status: 422,
+      code: 'IDEMPOTENCY_MISMATCH',
+      error: 'Idempotency-Key header conflicts with body idempotencyKey.',
+    };
+  }
+  const key = fromBody || fromHeader;
+  if (key && !IDEMPOTENCY_KEY_RE.test(key)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_IDEMPOTENCY_KEY',
+      error: 'Valid idempotencyKey (1-128 safe characters) is required.',
+    };
+  }
+  return { ok: true, key };
+}
+
+/**
+ * Fails closed on the legacy direct MetaApi trade endpoint so callers cannot bypass
+ * the gated /api/trading demo execution architecture.
+ */
+export async function legacyMetaApiTradeDisabledHandler(_req: AuthenticatedRequest, res: Response) {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(410).json({
+    error: 'Legacy /api/metaapi/trade execution is disabled. All demo orders must use the gated /api/trading execution endpoints.',
+    code: 'LEGACY_TRADE_ROUTE_DISABLED',
+  });
 }
 
 async function proxyTradingRequest(
@@ -1023,38 +1314,58 @@ async function proxyTradingRequest(
     method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     buildPath: (sessionId: string) => { path: string; error?: string };
     requireIdempotencyKey?: boolean;
+    mutating?: boolean;
     timeoutMs?: number;
     forwardBody?: boolean;
+    allowlist?: Set<string>;
+    allowEmptyBody?: boolean;
+    requireSymbol?: boolean;
   }
 ) {
-  const ownerUid = getAuthenticatedUid(req);
+  const ownerUid = getAuthenticatedUid(req, res);
   if (!ownerUid) {
     return res.status(401).json({ error: 'Authentication required' });
   }
   const sessionId = parseSessionIdParam(req);
   if (!sessionId) {
-    return res.status(400).json({ error: 'Invalid sessionId format' });
+    return res.status(400).json({ error: 'Invalid sessionId format', code: 'INVALID_SESSION_ID' });
   }
   const built = opts.buildPath(sessionId);
   if (built.error) {
     return res.status(400).json({ error: built.error });
   }
 
-  let idempotencyKey = '';
-  if (opts.requireIdempotencyKey) {
-    idempotencyKey = extractIdempotencyKey(req);
-    if (!idempotencyKey || idempotencyKey.length > 128) {
-      return res.status(400).json({
-        error: 'Valid idempotencyKey (1-128 characters) is required for every trade execution or modification request.',
-        code: 'INVALID_IDEMPOTENCY_KEY',
-      });
+  let validatedPayload: Record<string, any> | undefined;
+  if (opts.forwardBody && opts.method !== 'GET') {
+    const allowlist = opts.allowlist || SUBMIT_ORDER_ALLOWLIST;
+    const checked = validateTradingBody(req.body, allowlist, {
+      allowEmpty: opts.allowEmptyBody,
+      requireSymbol: opts.requireSymbol,
+    });
+    if (!checked.ok) {
+      return res.status(checked.status).json({ error: checked.error, code: checked.code });
     }
+    validatedPayload = checked.payload;
+  }
+
+  const resolvedIdem = resolveTradingIdempotencyKey(req);
+  if (!resolvedIdem.ok) {
+    return res.status(resolvedIdem.status).json({ error: resolvedIdem.error, code: resolvedIdem.code });
+  }
+  const idempotencyKey = resolvedIdem.key;
+  if (opts.requireIdempotencyKey && !idempotencyKey) {
+    return res.status(400).json({
+      error: 'Valid idempotencyKey (1-128 characters) is required for every trade execution or modification request.',
+      code: 'INVALID_IDEMPOTENCY_KEY',
+    });
   }
 
   const ready = await ensureMT5ConnectorRunning();
   if (!ready.ok || !ready.baseUrl || !ready.secret) {
     return res.status(503).json({ error: ready.error || 'MT5 connector unavailable' });
   }
+
+  const isMutating = Boolean(opts.mutating);
 
   try {
     const headers: Record<string, string> = {
@@ -1069,11 +1380,17 @@ async function proxyTradingRequest(
     let bodyStr: string | undefined;
     if (opts.forwardBody && opts.method !== 'GET') {
       headers['Content-Type'] = 'application/json';
-      const payload = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+      const payload = { ...(validatedPayload || {}) };
       if (idempotencyKey && !payload.idempotencyKey) {
         payload.idempotencyKey = idempotencyKey;
       }
       bodyStr = JSON.stringify(payload);
+      if (Buffer.byteLength(bodyStr, 'utf8') > MAX_TRADING_BODY_BYTES) {
+        return res.status(413).json({
+          error: `Trading request payload exceeds the ${MAX_TRADING_BODY_BYTES}-byte limit.`,
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
     }
 
     const upstream = await fetch(`${ready.baseUrl}${built.path}`, {
@@ -1085,6 +1402,7 @@ async function proxyTradingRequest(
 
     const contentType = upstream.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
+      res.setHeader('Cache-Control', 'no-store');
       return res.status(upstream.status === 404 ? 404 : 502).json({
         error:
           upstream.status === 404
@@ -1096,14 +1414,20 @@ async function proxyTradingRequest(
     const body = await upstream.json();
     res.setHeader('Cache-Control', 'no-store');
     return res.status(upstream.status).json(body);
-  } catch {
+  } catch (err: any) {
     res.setHeader('Cache-Control', 'no-store');
-    return res.status(opts.method === 'GET' ? 502 : 504).json({
-      error:
-        opts.method === 'GET'
-          ? 'Trading connector service unreachable.'
-          : 'Trading connector timed out or disconnected mid-request; reconcile order state before retrying.',
-      code: opts.method === 'GET' ? 'CONNECTOR_UNREACHABLE' : 'AMBIGUOUS_OUTCOME_RECONCILE',
+    if (isMutating) {
+      return res.status(504).json({
+        error: 'Trading connector timed out or disconnected mid-request; reconcile order state before retrying.',
+        code: 'AMBIGUOUS_OUTCOME_RECONCILE',
+      });
+    }
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return res.status(isTimeout ? 504 : 502).json({
+      error: isTimeout
+        ? 'Read-only trading request timed out before completing. No order was submitted.'
+        : 'Trading connector service unreachable.',
+      code: isTimeout ? 'READ_ONLY_TIMEOUT' : 'CONNECTOR_UNREACHABLE',
     });
   }
 }
@@ -1111,6 +1435,7 @@ async function proxyTradingRequest(
 export async function tradingExecutionStatusHandler(req: AuthenticatedRequest, res: Response) {
   return proxyTradingRequest(req, res, {
     method: 'GET',
+    mutating: false,
     buildPath: (sessionId) => ({
       path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/execution/status`,
     }),
@@ -1121,9 +1446,46 @@ export async function tradingPreflightHandler(req: AuthenticatedRequest, res: Re
   return proxyTradingRequest(req, res, {
     method: 'POST',
     forwardBody: true,
+    mutating: false,
+    allowlist: SUBMIT_ORDER_ALLOWLIST,
     timeoutMs: 15000,
     buildPath: (sessionId) => ({
       path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/preflight`,
+    }),
+  });
+}
+
+export async function tradingPreviewOrderHandler(req: AuthenticatedRequest, res: Response) {
+  return proxyTradingRequest(req, res, {
+    method: 'POST',
+    forwardBody: true,
+    mutating: false,
+    allowlist: SUBMIT_ORDER_ALLOWLIST,
+    timeoutMs: 15000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/preview`,
+    }),
+  });
+}
+
+export async function tradingOrderStatusLookupHandler(req: AuthenticatedRequest, res: Response) {
+  const rawKey = typeof req.params?.idempotencyKey === 'string'
+    ? req.params.idempotencyKey.trim()
+    : typeof req.query?.idempotencyKey === 'string'
+      ? req.query.idempotencyKey.trim()
+      : '';
+  if (!rawKey || !IDEMPOTENCY_KEY_RE.test(rawKey)) {
+    return res.status(400).json({
+      error: 'Valid idempotencyKey (1-128 safe characters) is required.',
+      code: 'INVALID_IDEMPOTENCY_KEY',
+    });
+  }
+  return proxyTradingRequest(req, res, {
+    method: 'GET',
+    mutating: false,
+    timeoutMs: 10000,
+    buildPath: (sessionId) => ({
+      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/status/${encodeURIComponent(rawKey)}`,
     }),
   });
 }
@@ -1132,6 +1494,8 @@ export async function tradingSubmitOrderHandler(req: AuthenticatedRequest, res: 
   return proxyTradingRequest(req, res, {
     method: 'POST',
     forwardBody: true,
+    mutating: true,
+    allowlist: SUBMIT_ORDER_ALLOWLIST,
     requireIdempotencyKey: true,
     timeoutMs: 25000,
     buildPath: (sessionId) => ({
@@ -1143,6 +1507,7 @@ export async function tradingSubmitOrderHandler(req: AuthenticatedRequest, res: 
 export async function tradingListPositionsHandler(req: AuthenticatedRequest, res: Response) {
   return proxyTradingRequest(req, res, {
     method: 'GET',
+    mutating: false,
     buildPath: (sessionId) => ({
       path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/positions`,
     }),
@@ -1152,11 +1517,13 @@ export async function tradingListPositionsHandler(req: AuthenticatedRequest, res
 export async function tradingModifyPositionHandler(req: AuthenticatedRequest, res: Response) {
   const ticket = parseTicketParam(req);
   if (!ticket) {
-    return res.status(400).json({ error: 'Invalid numeric position ticket' });
+    return res.status(400).json({ error: 'Invalid numeric position ticket', code: 'INVALID_TICKET' });
   }
   return proxyTradingRequest(req, res, {
     method: 'PATCH',
     forwardBody: true,
+    mutating: true,
+    allowlist: MODIFY_POSITION_ALLOWLIST,
     requireIdempotencyKey: true,
     timeoutMs: 25000,
     buildPath: (sessionId) => ({
@@ -1168,11 +1535,14 @@ export async function tradingModifyPositionHandler(req: AuthenticatedRequest, re
 export async function tradingClosePositionHandler(req: AuthenticatedRequest, res: Response) {
   const ticket = parseTicketParam(req);
   if (!ticket) {
-    return res.status(400).json({ error: 'Invalid numeric position ticket' });
+    return res.status(400).json({ error: 'Invalid numeric position ticket', code: 'INVALID_TICKET' });
   }
   return proxyTradingRequest(req, res, {
     method: 'POST',
     forwardBody: true,
+    mutating: true,
+    allowlist: CLOSE_POSITION_ALLOWLIST,
+    allowEmptyBody: true,
     requireIdempotencyKey: true,
     timeoutMs: 25000,
     buildPath: (sessionId) => ({
@@ -1184,6 +1554,7 @@ export async function tradingClosePositionHandler(req: AuthenticatedRequest, res
 export async function tradingListPendingOrdersHandler(req: AuthenticatedRequest, res: Response) {
   return proxyTradingRequest(req, res, {
     method: 'GET',
+    mutating: false,
     buildPath: (sessionId) => ({
       path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders`,
     }),
@@ -1193,11 +1564,13 @@ export async function tradingListPendingOrdersHandler(req: AuthenticatedRequest,
 export async function tradingModifyPendingOrderHandler(req: AuthenticatedRequest, res: Response) {
   const ticket = parseTicketParam(req);
   if (!ticket) {
-    return res.status(400).json({ error: 'Invalid numeric order ticket' });
+    return res.status(400).json({ error: 'Invalid numeric order ticket', code: 'INVALID_TICKET' });
   }
   return proxyTradingRequest(req, res, {
     method: 'PATCH',
     forwardBody: true,
+    mutating: true,
+    allowlist: MODIFY_ORDER_ALLOWLIST,
     requireIdempotencyKey: true,
     timeoutMs: 25000,
     buildPath: (sessionId) => ({
@@ -1209,15 +1582,21 @@ export async function tradingModifyPendingOrderHandler(req: AuthenticatedRequest
 export async function tradingCancelPendingOrderHandler(req: AuthenticatedRequest, res: Response) {
   const ticket = parseTicketParam(req);
   if (!ticket) {
-    return res.status(400).json({ error: 'Invalid numeric order ticket' });
+    return res.status(400).json({ error: 'Invalid numeric order ticket', code: 'INVALID_TICKET' });
   }
+  const isDelete = req.method === 'DELETE';
   return proxyTradingRequest(req, res, {
-    method: req.method === 'DELETE' ? 'DELETE' : 'POST',
-    forwardBody: req.method !== 'DELETE',
+    method: isDelete ? 'DELETE' : 'POST',
+    forwardBody: !isDelete,
+    mutating: true,
+    allowlist: CANCEL_ORDER_ALLOWLIST,
+    allowEmptyBody: true,
     requireIdempotencyKey: true,
     timeoutMs: 25000,
     buildPath: (sessionId) => ({
-      path: `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/${encodeURIComponent(ticket)}/cancel`,
+      path: isDelete
+        ? `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/${encodeURIComponent(ticket)}`
+        : `/api/trading/sessions/${encodeURIComponent(sessionId)}/orders/${encodeURIComponent(ticket)}/cancel`,
     }),
   });
 }
@@ -1225,8 +1604,15 @@ export async function tradingCancelPendingOrderHandler(req: AuthenticatedRequest
 export async function tradingHistoryHandler(req: AuthenticatedRequest, res: Response) {
   const from = typeof req.query?.from === 'string' ? req.query.from.trim() : '';
   const to = typeof req.query?.to === 'string' ? req.query.to.trim() : '';
+  if (from && !isValidOptionalIsoDate(from)) {
+    return res.status(400).json({ error: "Query parameter 'from' must be a valid ISO-8601 timestamp.", code: 'INVALID_DATE' });
+  }
+  if (to && !isValidOptionalIsoDate(to)) {
+    return res.status(400).json({ error: "Query parameter 'to' must be a valid ISO-8601 timestamp.", code: 'INVALID_DATE' });
+  }
   return proxyTradingRequest(req, res, {
     method: 'GET',
+    mutating: false,
     buildPath: (sessionId) => {
       const qs = new URLSearchParams();
       if (from) qs.set('from', from);
@@ -1241,9 +1627,13 @@ export async function tradingHistoryHandler(req: AuthenticatedRequest, res: Resp
 
 export async function tradingReconcileHandler(req: AuthenticatedRequest, res: Response) {
   const since = typeof req.query?.since === 'string' ? req.query.since.trim() : '';
+  if (since && !isValidOptionalIsoDate(since)) {
+    return res.status(400).json({ error: "Query parameter 'since' must be a valid ISO-8601 timestamp.", code: 'INVALID_DATE' });
+  }
   return proxyTradingRequest(req, res, {
     method: 'POST',
     forwardBody: false,
+    mutating: false,
     timeoutMs: 20000,
     buildPath: (sessionId) => {
       const suffix = since ? `?since=${encodeURIComponent(since)}` : '';
@@ -1253,6 +1643,7 @@ export async function tradingReconcileHandler(req: AuthenticatedRequest, res: Re
     },
   });
 }
+
 
 
 

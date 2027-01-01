@@ -31,8 +31,9 @@ type Config struct {
 	DemoExecutionEnabled   bool          // Strictly false by default (explicit demo opt-in required)
 	TradingKillSwitch      bool          // Strictly true by default (fail-closed kill switch)
 	DemoExecutionAllowlist []string
-	MaxDemoOrderVolume     float64
-	ExecutionMaxQuoteAgeMs int
+	MaxDemoOrderVolume      float64
+	ExecutionMaxQuoteAgeMs  int
+	BlockOnAmbiguousAccount bool
 }
 
 // LoadFromEnv loads configuration parameters from environment variables and fails closed if MT5_CONNECTOR_SECRET is missing.
@@ -168,28 +169,31 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
+	blockOnAmbiguousAccount := strings.EqualFold(strings.TrimSpace(os.Getenv("BLOCK_ON_AMBIGUOUS_ACCOUNT")), "true")
+
 	return &Config{
-		Host:                   host,
-		Port:                   port,
-		InternalSecret:         secret,
-		StateEncryptionKey:     stateEncKey,
-		StateFilePath:          filepath.Clean(stateFilePath),
-		ExecutionStateFilePath: filepath.Clean(execStateFilePath),
-		IsProduction:           isProd,
-		DirectoryTTL:           time.Duration(ttlHours) * time.Hour,
-		MaxDiscoveryCache:      maxCache,
-		DefaultTimeout:         15 * time.Second,
-		LatencyConcurrency:     concurrency,
-		LatencySampleTimeout:   time.Duration(sampleTimeoutMs) * time.Millisecond,
-		LatencyRequestTimeout:  time.Duration(reqTimeoutMs) * time.Millisecond,
-		LatencyMaxEndpoints:    maxEndpoints,
-		SessionLeaseTTL:        time.Duration(leaseSeconds) * time.Second,
-		SessionGracePeriod:     time.Duration(graceSeconds) * time.Second,
-		TradingEnabled:         tradingEnabled,
-		DemoExecutionEnabled:   demoExecEnabled,
-		TradingKillSwitch:      killSwitch,
-		DemoExecutionAllowlist: allowlist,
-		MaxDemoOrderVolume:     maxDemoVol,
-		ExecutionMaxQuoteAgeMs: maxQuoteAgeMs,
+		Host:                    host,
+		Port:                    port,
+		InternalSecret:          secret,
+		StateEncryptionKey:      stateEncKey,
+		StateFilePath:           filepath.Clean(stateFilePath),
+		ExecutionStateFilePath:  filepath.Clean(execStateFilePath),
+		IsProduction:            isProd,
+		DirectoryTTL:            time.Duration(ttlHours) * time.Hour,
+		MaxDiscoveryCache:       maxCache,
+		DefaultTimeout:          15 * time.Second,
+		LatencyConcurrency:      concurrency,
+		LatencySampleTimeout:    time.Duration(sampleTimeoutMs) * time.Millisecond,
+		LatencyRequestTimeout:   time.Duration(reqTimeoutMs) * time.Millisecond,
+		LatencyMaxEndpoints:     maxEndpoints,
+		SessionLeaseTTL:         time.Duration(leaseSeconds) * time.Second,
+		SessionGracePeriod:      time.Duration(graceSeconds) * time.Second,
+		TradingEnabled:          tradingEnabled,
+		DemoExecutionEnabled:    demoExecEnabled,
+		TradingKillSwitch:       killSwitch,
+		DemoExecutionAllowlist:  allowlist,
+		MaxDemoOrderVolume:      maxDemoVol,
+		ExecutionMaxQuoteAgeMs:  maxQuoteAgeMs,
+		BlockOnAmbiguousAccount: blockOnAmbiguousAccount,
 	}, nil
 }

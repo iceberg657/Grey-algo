@@ -390,12 +390,16 @@ type ExecutionReport struct {
 	OrderID        string          `json:"orderId,omitempty"`
 	DealID         string          `json:"dealId,omitempty"`
 	PositionID     string          `json:"positionId,omitempty"`
-	Symbol         string          `json:"symbol,omitempty"`
-	Volume         float64         `json:"volume,omitempty"`
-	VolumeUnit     VolumeUnit      `json:"volumeUnit,omitempty"`
-	Price          float64         `json:"price,omitempty"`
-	Comment        string          `json:"comment,omitempty"`
-	ExecutedAt     time.Time       `json:"executedAt"`
+	Symbol          string          `json:"symbol,omitempty"`
+	Volume          float64         `json:"volume,omitempty"`
+	RequestedVolume float64         `json:"requestedVolume,omitempty"`
+	FilledVolume    float64         `json:"filledVolume,omitempty"`
+	RemainingVolume float64         `json:"remainingVolume,omitempty"`
+	PartialFill     bool            `json:"partialFill,omitempty"`
+	VolumeUnit      VolumeUnit      `json:"volumeUnit,omitempty"`
+	Price           float64         `json:"price,omitempty"`
+	Comment         string          `json:"comment,omitempty"`
+	ExecutedAt      time.Time       `json:"executedAt"`
 }
 
 // ReconciliationResult summarizes a post-reconnect or post-ambiguity broker state check.

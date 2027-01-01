@@ -16,6 +16,40 @@ import (
 	"greyalpha/backend/mt5-connector/internal/security"
 )
 
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst interface{}, allowEmpty bool) error {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return errors.New("request body is required")
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	var trailing struct{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("request body must contain a single JSON object without trailing data")
+	}
+	return nil
+}
+
+func resolveIdempotencyKey(bodyKey, headerKey string) (string, error) {
+	b := strings.TrimSpace(bodyKey)
+	h := strings.TrimSpace(headerKey)
+	if b != "" && h != "" && b != h {
+		return "", broker.ErrIdempotencyMismatch
+	}
+	if b != "" {
+		return b, nil
+	}
+	return h, nil
+}
+
 func (s *Service) requireExecutionEngine(w http.ResponseWriter) bool {
 	if s.execution != nil {
 		return true
@@ -68,11 +102,16 @@ func (s *Service) handleTradingPreflight(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req execution.SubmitOrderRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if err := decodeStrictJSON(w, r, 32*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
+	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
 	if err != nil {
@@ -103,16 +142,16 @@ func (s *Service) handleTradingPreviewOrder(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req execution.SubmitOrderRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if err := decodeStrictJSON(w, r, 32*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		if hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key")); hdr != "" {
-			req.IdempotencyKey = hdr
-		}
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapter(ownerUID, sessionID, s.execution.GateCheck)
 	if err != nil {
@@ -131,6 +170,50 @@ func (s *Service) handleTradingPreviewOrder(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Service) handleTradingLookupOrderStatus(w http.ResponseWriter, r *http.Request) {
+	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	idempotencyKey := strings.TrimSpace(r.PathValue("key"))
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(r.URL.Query().Get("idempotencyKey"))
+	}
+	if ownerUID == "" || sessionID == "" || idempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, "missing required X-Owner-UID header, session ID, or idempotency key")
+		return
+	}
+	if len(idempotencyKey) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid idempotency key length")
+		return
+	}
+	if !s.requireExecutionEngine(w) {
+		return
+	}
+
+	rec, found, err := s.execution.LookupExecutionStatus(ownerUID, sessionID, idempotencyKey)
+	if err != nil {
+		writeTradingErr(w, err, nil)
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"error":          "execution record not found for owner and session",
+			"code":           "EXECUTION_NOT_FOUND",
+			"idempotencyKey": idempotencyKey,
+			"readOnly":       true,
+			"resubmitted":    false,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"sessionId":      sessionID,
+		"idempotencyKey": rec.IdempotencyKey,
+		"readOnly":       true,
+		"resubmitted":    false,
+		"record":         rec,
+		"checkedAt":      time.Now().UTC(),
+	})
+}
+
 func (s *Service) handleTradingSubmitOrder(w http.ResponseWriter, r *http.Request) {
 	ownerUID := strings.TrimSpace(r.Header.Get(OwnerUIDHeader))
 	sessionID := strings.TrimSpace(r.PathValue("id"))
@@ -143,16 +226,16 @@ func (s *Service) handleTradingSubmitOrder(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req execution.SubmitOrderRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if err := decodeStrictJSON(w, r, 32*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		if hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key")); hdr != "" {
-			req.IdempotencyKey = hdr
-		}
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
@@ -224,18 +307,20 @@ func (s *Service) handleTradingModifyPosition(w http.ResponseWriter, r *http.Req
 	}
 
 	var req broker.ModifyPositionRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if err := decodeStrictJSON(w, r, 16*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
 	req.Ticket = ticket
 	if req.PositionID == "" {
 		req.PositionID = ticketStr
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
@@ -272,20 +357,20 @@ func (s *Service) handleTradingClosePosition(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req broker.ClosePositionRequest
-	if r.Body != nil {
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
-		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid JSON payload")
-			return
-		}
+	if err := decodeStrictJSON(w, r, 16*1024, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
 	}
 	req.Ticket = ticket
 	if req.PositionID == "" {
 		req.PositionID = ticketStr
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
@@ -357,18 +442,20 @@ func (s *Service) handleTradingModifyPendingOrder(w http.ResponseWriter, r *http
 	}
 
 	var req broker.ModifyOrderRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+	if err := decodeStrictJSON(w, r, 16*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
 	req.Ticket = ticket
 	if req.OrderID == "" {
 		req.OrderID = ticketStr
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
@@ -405,20 +492,20 @@ func (s *Service) handleTradingCancelPendingOrder(w http.ResponseWriter, r *http
 	}
 
 	var req broker.CancelOrderRequest
-	if r.Body != nil {
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024))
-		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid JSON payload")
-			return
-		}
+	if err := decodeStrictJSON(w, r, 8*1024, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
 	}
 	req.Ticket = ticket
 	if req.OrderID == "" {
 		req.OrderID = ticketStr
 	}
-	if strings.TrimSpace(req.IdempotencyKey) == "" {
-		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemKey, idemErr := resolveIdempotencyKey(req.IdempotencyKey, r.Header.Get("Idempotency-Key"))
+	if idemErr != nil {
+		writeTradingErr(w, idemErr, nil)
+		return
 	}
+	req.IdempotencyKey = idemKey
 
 	adapter, sc, err := s.sessions.GetOwnedBrokerAdapterWithDispatch(ownerUID, sessionID, s.execution.GateCheck, s.execution.WithDispatchGate)
 	if err != nil {
@@ -510,6 +597,67 @@ func (s *Service) handleTradingReconcile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type operatorKillSwitchRequest struct {
+	Engaged *bool  `json:"engaged"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+func (s *Service) handleOperatorGetKillSwitch(w http.ResponseWriter, _ *http.Request) {
+	if !s.requireExecutionEngine(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.execution.GetOperatorKillSwitchStatus())
+}
+
+func (s *Service) handleOperatorSetKillSwitch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireExecutionEngine(w) {
+		return
+	}
+	var req operatorKillSwitchRequest
+	if err := decodeStrictJSON(w, r, 4*1024, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	if req.Engaged == nil {
+		writeError(w, http.StatusBadRequest, "field 'engaged' (boolean) is required")
+		return
+	}
+	if *req.Engaged {
+		if err := s.execution.EngageKillSwitch(req.Reason); err != nil {
+			status := s.execution.GetOperatorKillSwitchStatus()
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"error":     err.Error(),
+				"code":      "KILL_SWITCH_PERSIST_FAILED",
+				"persisted": false,
+				"status":    status,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.execution.GetOperatorKillSwitchStatus())
+		return
+	}
+
+	if err := s.execution.ReleaseKillSwitch(req.Reason); err != nil {
+		status := s.execution.GetOperatorKillSwitchStatus()
+		if errors.Is(err, broker.ErrKillSwitchActive) {
+			writeJSON(w, http.StatusLocked, map[string]interface{}{
+				"error":  err.Error(),
+				"code":   "KILL_SWITCH_ENV_LOCKED",
+				"status": status,
+			})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"error":     err.Error(),
+			"code":      "KILL_SWITCH_PERSIST_FAILED",
+			"persisted": false,
+			"status":    status,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.execution.GetOperatorKillSwitchStatus())
 }
 
 func writeTradingPreflightRejection(w http.ResponseWriter, err error, resp execution.PreflightResponse) {

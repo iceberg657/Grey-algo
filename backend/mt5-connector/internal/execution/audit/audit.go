@@ -46,6 +46,7 @@ const (
 	OpModifyPending    OperationType = "modify_pending"
 	OpCancelPending    OperationType = "cancel_pending"
 	OpPreflightBlocked OperationType = "preflight_blocked"
+	OpKillSwitch       OperationType = "kill_switch"
 )
 
 // StopDisposition classifies how SL/TP values were handled for a broker modification.
@@ -75,8 +76,10 @@ type LedgerEvent struct {
 	Symbol         string         `json:"symbol,omitempty"`
 	Volume         float64        `json:"volume,omitempty"`
 	Price          float64        `json:"price,omitempty"`
-	BrokerRetcode  int            `json:"brokerRetcode,omitempty"`
-	Message        string         `json:"message,omitempty"`
+	BrokerRetcode     int            `json:"brokerRetcode,omitempty"`
+	AttributionSource string         `json:"attributionSource,omitempty"`
+	HeuristicMatch    bool           `json:"heuristicMatch,omitempty"`
+	Message           string         `json:"message,omitempty"`
 }
 
 // ExecutionRecord holds full durable execution state so ambiguous or crashed operations
@@ -105,22 +108,35 @@ type ExecutionRecord struct {
 	OrderID        string           `json:"orderId,omitempty"`
 	PositionID     string           `json:"positionId,omitempty"`
 	DealID         string           `json:"dealId,omitempty"`
-	FilledVolume   float64          `json:"filledVolume,omitempty"`
-	FilledPrice    float64          `json:"filledPrice,omitempty"`
-	BrokerRetcode  int              `json:"brokerRetcode,omitempty"`
-	BrokerCodeText string           `json:"brokerCodeText,omitempty"`
-	Comment        string           `json:"comment,omitempty"`
-	Error          string           `json:"error,omitempty"`
-	Reconciled     bool             `json:"reconciled"`
-	CreatedAt      time.Time        `json:"createdAt"`
-	SubmittedAt    *time.Time       `json:"submittedAt,omitempty"`
-	UpdatedAt      time.Time        `json:"updatedAt"`
+	FilledVolume      float64          `json:"filledVolume,omitempty"`
+	RequestedVolume   float64          `json:"requestedVolume,omitempty"`
+	RemainingVolume   float64          `json:"remainingVolume,omitempty"`
+	PartialFill       bool             `json:"partialFill,omitempty"`
+	FilledPrice       float64          `json:"filledPrice,omitempty"`
+	BrokerRetcode     int              `json:"brokerRetcode,omitempty"`
+	BrokerCodeText    string           `json:"brokerCodeText,omitempty"`
+	AttributionSource string           `json:"attributionSource,omitempty"`
+	HeuristicMatch    bool             `json:"heuristicMatch,omitempty"`
+	Comment           string           `json:"comment,omitempty"`
+	Error             string           `json:"error,omitempty"`
+	Reconciled        bool             `json:"reconciled"`
+	CreatedAt         time.Time        `json:"createdAt"`
+	SubmittedAt       *time.Time       `json:"submittedAt,omitempty"`
+	UpdatedAt         time.Time        `json:"updatedAt"`
+}
+
+// KillSwitchRecord stores persisted kill-switch state inside the encrypted durable ledger.
+type KillSwitchRecord struct {
+	Engaged   bool      `json:"engaged"`
+	Reason    string    `json:"reason,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type persistedLedgerData struct {
 	NextSequence int64             `json:"nextSequence"`
 	Records      []ExecutionRecord `json:"records"`
 	Events       []LedgerEvent     `json:"events"`
+	KillSwitch   *KillSwitchRecord `json:"killSwitch,omitempty"`
 }
 
 type encryptedLedgerEnvelope struct {
@@ -139,12 +155,13 @@ const (
 
 // Ledger manages append-only execution audit events and durable execution records.
 type Ledger struct {
-	mu       sync.RWMutex
-	filePath string
-	key      []byte
-	nextSeq  int64
-	records  map[string]ExecutionRecord // keyed by "<ownerUID>|<idempotencyKey>"
-	events   []LedgerEvent              // strictly append-only
+	mu         sync.RWMutex
+	filePath   string
+	key        []byte
+	nextSeq    int64
+	records    map[string]ExecutionRecord // keyed by "<ownerUID>|<idempotencyKey>"
+	events     []LedgerEvent              // strictly append-only
+	killSwitch *KillSwitchRecord
 }
 
 // NewLedger constructs an execution audit ledger, optionally backed by AES-256-GCM encrypted persistence.
@@ -198,6 +215,81 @@ func (l *Ledger) GetRecord(ownerUID, idempotencyKey string) (ExecutionRecord, bo
 		return ExecutionRecord{}, false
 	}
 	return cloneRecord(rec), true
+}
+
+// KillSwitchState returns a copy of the persisted kill-switch state, if recorded.
+func (l *Ledger) KillSwitchState() (KillSwitchRecord, bool) {
+	if l == nil {
+		return KillSwitchRecord{}, false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.killSwitch == nil {
+		return KillSwitchRecord{}, false
+	}
+	return *l.killSwitch, true
+}
+
+// SetKillSwitchState atomically persists kill-switch state and an append-only audit event.
+// On persistence failure, the in-memory state and event sequence are rolled back and the error is returned.
+func (l *Ledger) SetKillSwitchState(engaged bool, reason string) error {
+	if l == nil {
+		return errors.New("audit: execution ledger unavailable")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now().UTC()
+	var prevKS *KillSwitchRecord
+	if l.killSwitch != nil {
+		cp := *l.killSwitch
+		prevKS = &cp
+	}
+	prevSeq := l.nextSeq
+	prevEventsLen := len(l.events)
+
+	cleanReason := strings.TrimSpace(reason)
+	nextKS := &KillSwitchRecord{
+		Engaged:   engaged,
+		Reason:    cleanReason,
+		UpdatedAt: now,
+	}
+	l.killSwitch = nextKS
+
+	fromState := StateConfirmed
+	if prevKS != nil && prevKS.Engaged {
+		fromState = StateAmbiguous
+	}
+	toState := StateConfirmed
+	msg := "operator released runtime kill switch"
+	if engaged {
+		toState = StateAmbiguous
+		msg = "operator engaged kill switch"
+	}
+	if cleanReason != "" {
+		msg = msg + ": " + cleanReason
+	}
+
+	l.nextSeq++
+	l.events = append(l.events, LedgerEvent{
+		Sequence:       l.nextSeq,
+		Timestamp:      now,
+		OwnerUID:       "operator",
+		SessionID:      "global",
+		IdempotencyKey: "operator:kill-switch",
+		Operation:      OpKillSwitch,
+		FromState:      fromState,
+		ToState:        toState,
+		Message:        msg,
+	})
+
+	if err := l.persistLocked(); err != nil {
+		l.killSwitch = prevKS
+		l.events = l.events[:prevEventsLen]
+		l.nextSeq = prevSeq
+		return err
+	}
+	return nil
 }
 
 // CreateRecord inserts an initial ExecutionRecord (typically in StateValidating) and appends its initial audit event.
@@ -331,6 +423,37 @@ func (l *Ledger) ListAmbiguousByOwner(ownerUID, sessionID string) []ExecutionRec
 	return out
 }
 
+// ListAmbiguousByOwnerAndAccount returns all AMBIGUOUS, RECONCILING, or SUBMITTED records
+// owned by ownerUID matching the given broker and account ID across sessions.
+func (l *Ledger) ListAmbiguousByOwnerAndAccount(ownerUID, brokerID, accountID string) []ExecutionRecord {
+	owner := strings.TrimSpace(ownerUID)
+	brokerClean := strings.TrimSpace(brokerID)
+	acctClean := strings.ToLower(strings.TrimSpace(accountID))
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	out := make([]ExecutionRecord, 0)
+	for _, r := range l.records {
+		if r.OwnerUID != owner {
+			continue
+		}
+		if r.State != StateAmbiguous && r.State != StateReconciling && r.State != StateSubmitted {
+			continue
+		}
+		if brokerClean != "" && !strings.EqualFold(strings.TrimSpace(r.BrokerID), brokerClean) {
+			continue
+		}
+		if acctClean != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSpace(r.AccountKey)), ":"+acctClean) {
+			continue
+		}
+		out = append(out, cloneRecord(r))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
 // ListEventsByOwner returns append-only audit events strictly scoped to ownerUID.
 func (l *Ledger) ListEventsByOwner(ownerUID string) []LedgerEvent {
 	owner := strings.TrimSpace(ownerUID)
@@ -373,9 +496,11 @@ func (l *Ledger) appendEventLocked(rec ExecutionRecord, fromState, toState Execu
 		DealID:         rec.DealID,
 		Symbol:         rec.Symbol,
 		Volume:         vol,
-		Price:          price,
-		BrokerRetcode:  rec.BrokerRetcode,
-		Message:        message,
+		Price:             price,
+		BrokerRetcode:     rec.BrokerRetcode,
+		AttributionSource: rec.AttributionSource,
+		HeuristicMatch:    rec.HeuristicMatch,
+		Message:           message,
 	})
 }
 
@@ -439,6 +564,12 @@ func (l *Ledger) loadLocked() error {
 	for _, r := range data.Records {
 		l.records[recordKey(r.OwnerUID, r.IdempotencyKey)] = cloneRecord(r)
 	}
+	if data.KillSwitch != nil {
+		cp := *data.KillSwitch
+		l.killSwitch = &cp
+	} else {
+		l.killSwitch = nil
+	}
 	return nil
 }
 
@@ -453,10 +584,16 @@ func (l *Ledger) persistLocked() error {
 	sort.Slice(records, func(i, j int) bool {
 		return records[i].CreatedAt.Before(records[j].CreatedAt)
 	})
+	var ksCopy *KillSwitchRecord
+	if l.killSwitch != nil {
+		cp := *l.killSwitch
+		ksCopy = &cp
+	}
 	payload := persistedLedgerData{
 		NextSequence: l.nextSeq,
 		Records:      records,
 		Events:       append([]LedgerEvent(nil), l.events...),
+		KillSwitch:   ksCopy,
 	}
 	pt, err := json.Marshal(payload)
 	if err != nil {

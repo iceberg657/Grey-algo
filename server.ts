@@ -69,6 +69,8 @@ import {
   mt5TradingRateLimit,
   tradingExecutionStatusHandler,
   tradingPreflightHandler,
+  tradingPreviewOrderHandler,
+  tradingOrderStatusLookupHandler,
   tradingSubmitOrderHandler,
   tradingListPositionsHandler,
   tradingModifyPositionHandler,
@@ -78,6 +80,7 @@ import {
   tradingCancelPendingOrderHandler,
   tradingHistoryHandler,
   tradingReconcileHandler,
+  legacyMetaApiTradeDisabledHandler,
   shutdownMT5Connector,
 } from './backend/mt5Bridge.js';
 import { fetchAssetSuggestions } from './services/suggestionService.js';
@@ -172,6 +175,25 @@ export async function createViteApp() {
         : undefined;
   const PORT = cliPort || (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000);
 
+  // Enforce strict 32KB payload limit and clean JSON error responses on all trading routes
+  app.use('/api/trading', express.json({ limit: '32kb' }));
+  app.use('/api/trading', (err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (!err) return next();
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({
+        error: 'Trading request payload exceeds the 32KB limit.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      return res.status(400).json({
+        error: 'Malformed JSON payload in trading request.',
+        code: 'MALFORMED_JSON',
+      });
+    }
+    return next(err);
+  });
+
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -238,6 +260,32 @@ export async function createViteApp() {
       return next();
     } catch (err: any) {
       return res.status(401).json({ error: 'Invalid or expired authentication token' });
+    }
+  };
+
+  // Strict Firebase Bearer verification with revocation check enabled for trading routes
+  const verifyFirebaseBearerStrict = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required (missing Bearer token)', code: 'UNAUTHORIZED' });
+    }
+    if (!admin.apps.length) {
+      return res.status(503).json({ error: 'Auth verifier unavailable' });
+    }
+    try {
+      const decoded = await admin.auth().verifyIdToken(token, true);
+      req.authUser = decoded;
+      return next();
+    } catch (err: any) {
+      if (err?.code === 'auth/id-token-revoked') {
+        return res.status(401).json({ error: 'Authentication token has been revoked. Please sign in again.', code: 'TOKEN_REVOKED' });
+      }
+      return res.status(401).json({ error: 'Invalid or expired authentication token', code: 'UNAUTHORIZED' });
     }
   };
 
@@ -666,19 +714,8 @@ export async function createViteApp() {
     }
   });
 
-  app.post('/api/metaapi/trade', verifyFirebaseBearer, async (req, res) => {
-    try {
-      const { accountId, tradeData } = req.body;
-      if (!accountId || !tradeData) {
-        return res.status(400).json({ error: 'Missing accountId or tradeData' });
-      }
-      const result = await metaApiFetch(`/users/current/accounts/${encodeURIComponent(accountId)}/trade`, 'POST', tradeData);
-      res.json(result);
-    } catch (error) {
-      console.error('Error executing trade:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to execute trade' });
-    }
-  });
+  // Legacy direct MetaApi trade endpoint disabled (fail-closed) so callers cannot bypass /api/trading safety gates
+  app.post('/api/metaapi/trade', verifyFirebaseBearerStrict, legacyMetaApiTradeDisabledHandler);
 
   app.post('/api/connect-mt5', verifyFirebaseBearer, async (req: AuthenticatedRequest, res) => {
     const { server, login, password, uid } = req.body;
@@ -797,19 +834,21 @@ export async function createViteApp() {
   app.get('/api/mt5/sessions/:sessionId/ticks', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionTicksHandler);
   app.get('/api/mt5/sessions/:sessionId/candles', verifyFirebaseBearer, mt5DiscoveryRateLimit, mt5SessionCandlesHandler);
 
-  // Unified Demo-Only Trade Execution Architecture (Firebase-authenticated, owner-isolated, fail-closed)
-  app.get('/api/trading/sessions/:sessionId/execution/status', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingExecutionStatusHandler);
-  app.post('/api/trading/sessions/:sessionId/preflight', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingPreflightHandler);
-  app.post('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearer, mt5TradingRateLimit, tradingSubmitOrderHandler);
-  app.get('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingListPendingOrdersHandler);
-  app.patch('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingModifyPendingOrderHandler);
-  app.post('/api/trading/sessions/:sessionId/orders/:ticket/cancel', verifyFirebaseBearer, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
-  app.delete('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
-  app.get('/api/trading/sessions/:sessionId/positions', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingListPositionsHandler);
-  app.patch('/api/trading/sessions/:sessionId/positions/:ticket', verifyFirebaseBearer, mt5TradingRateLimit, tradingModifyPositionHandler);
-  app.post('/api/trading/sessions/:sessionId/positions/:ticket/close', verifyFirebaseBearer, mt5TradingRateLimit, tradingClosePositionHandler);
-  app.get('/api/trading/sessions/:sessionId/history', verifyFirebaseBearer, mt5DiscoveryRateLimit, tradingHistoryHandler);
-  app.post('/api/trading/sessions/:sessionId/reconcile', verifyFirebaseBearer, mt5TradingRateLimit, tradingReconcileHandler);
+  // Unified Demo-Only Trade Execution Architecture (revocation-checked Firebase auth, owner-isolated, fail-closed)
+  app.get('/api/trading/sessions/:sessionId/execution/status', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingExecutionStatusHandler);
+  app.post('/api/trading/sessions/:sessionId/preflight', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingPreflightHandler);
+  app.post('/api/trading/sessions/:sessionId/orders/preview', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingPreviewOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/orders/status/:idempotencyKey', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingOrderStatusLookupHandler);
+  app.post('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingSubmitOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/orders', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingListPendingOrdersHandler);
+  app.patch('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingModifyPendingOrderHandler);
+  app.post('/api/trading/sessions/:sessionId/orders/:ticket/cancel', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
+  app.delete('/api/trading/sessions/:sessionId/orders/:ticket', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingCancelPendingOrderHandler);
+  app.get('/api/trading/sessions/:sessionId/positions', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingListPositionsHandler);
+  app.patch('/api/trading/sessions/:sessionId/positions/:ticket', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingModifyPositionHandler);
+  app.post('/api/trading/sessions/:sessionId/positions/:ticket/close', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingClosePositionHandler);
+  app.get('/api/trading/sessions/:sessionId/history', verifyFirebaseBearerStrict, mt5DiscoveryRateLimit, tradingHistoryHandler);
+  app.post('/api/trading/sessions/:sessionId/reconcile', verifyFirebaseBearerStrict, mt5TradingRateLimit, tradingReconcileHandler);
 
   // Gemini AI Proxy Routes (VPN-free server execution)
   app.post('/api/gemini/analyze', analyzeHandler);

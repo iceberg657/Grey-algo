@@ -245,9 +245,12 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("GET /api/brokers/profiles", s.handleBrokerProfiles)
 
 	// Broker-Independent Demo Execution Lifecycle Routes (authenticated, owner-isolated, fail-closed)
+	mux.HandleFunc("GET /api/trading/operator/kill-switch", s.handleOperatorGetKillSwitch)
+	mux.HandleFunc("POST /api/trading/operator/kill-switch", s.handleOperatorSetKillSwitch)
 	mux.HandleFunc("GET /api/trading/sessions/{id}/execution/status", s.handleTradingExecutionStatus)
 	mux.HandleFunc("POST /api/trading/sessions/{id}/preflight", s.handleTradingPreflight)
 	mux.HandleFunc("POST /api/trading/sessions/{id}/orders/preview", s.handleTradingPreviewOrder)
+	mux.HandleFunc("GET /api/trading/sessions/{id}/orders/status/{key}", s.handleTradingLookupOrderStatus)
 	mux.HandleFunc("POST /api/trading/sessions/{id}/orders", s.handleTradingSubmitOrder)
 	mux.HandleFunc("GET /api/trading/sessions/{id}/orders", s.handleTradingListPendingOrders)
 	mux.HandleFunc("PATCH /api/trading/sessions/{id}/orders/{ticket}", s.handleTradingModifyPendingOrder)
